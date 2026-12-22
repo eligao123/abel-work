@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "ext_id": "desktop-eye",
+  "version": "0.1.0",
+  "entrypoint": "desktop_eye.py",
+  "effect_tier": "gated",
+  "timeout_ms": 10000,
+  "capabilities": ["desktop_read"],
+  "description": "Read-only Linux desktop observer with sensitive-window Fail-Closed filtering"
+}

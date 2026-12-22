@@ -1,0 +1,382 @@
+name: Release Public Beta
+
+on:
+  push:
+    tags:
+      - "v*-beta.*"
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v3.3.0-beta.1 or v3.3.0"
+        required: true
+        type: string
+      version_code_override:
+        description: "Optional positive integer versionCode override (workflow_dispatch only)"
+        required: false
+        default: ""
+        type: string
+      allow_same_version_code:
+        description: "Allow new versionCode >= published OTA versionCode (workflow_dispatch only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: public-beta-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build and publish public Beta
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_VERSION_CODE_OVERRIDE: ${{ inputs.version_code_override }}
+        run: |
+          set -euo pipefail
+          tag="${REF_NAME}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          fi
+          python3 - <<'PY' "$tag"
+          import os
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          pattern = re.compile(
+              r"^v([0-9]+)\.([0-9]+)\.([0-9]+)(-beta\.([1-9][0-9]?))?$"
+          )
+          match = pattern.fullmatch(tag)
+          if not match:
+              raise SystemExit(
+                  "invalid release tag (expected vMAJOR.MINOR.PATCH or "
+                  f"vMAJOR.MINOR.PATCH-beta.N with 1 <= N <= 98): {tag!r}"
+              )
+          major, minor, patch = (int(part) for part in match.group(1, 2, 3))
+          beta_group = match.group(5)
+          if beta_group is None:
+              beta_num = 99
+          else:
+              beta_num = int(beta_group)
+              if not 1 <= beta_num <= 98:
+                  raise SystemExit(
+                      f"beta number must be between 1 and 98 (got {beta_num}): {tag!r}"
+                  )
+          formula_version_code = (
+              major * 1_000_000 + minor * 10_000 + patch * 100 + beta_num
+          )
+          override_raw = os.environ.get("INPUT_VERSION_CODE_OVERRIDE", "").strip()
+          event_name = os.environ.get("EVENT_NAME", "")
+          if override_raw:
+              if event_name != "workflow_dispatch":
+                  raise SystemExit(
+                      "version_code_override is only accepted for workflow_dispatch runs"
+                  )
+              if not re.fullmatch(r"[1-9][0-9]*", override_raw):
+                  raise SystemExit(
+                      f"version_code_override must be a positive integer: {override_raw!r}"
+                  )
+              version_code = int(override_raw)
+              version_code_source = "override"
+          else:
+              version_code = formula_version_code
+              version_code_source = "formula"
+          version_name = tag[1:]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"tag={tag}\n")
+              handle.write(f"version_name={version_name}\n")
+              handle.write(f"version_code={version_code}\n")
+              handle.write(f"version_code_source={version_code_source}\n")
+          print(
+              f"release tag={tag} version_name={version_name} "
+              f"version_code={version_code} source={version_code_source} "
+              f"formula={formula_version_code}"
+          )
+          PY
+
+      - name: Enforce monotonic versionCode against live OTA manifest
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          OTA_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/download/ota-public-beta-release/ota-manifest.json
+          MARS_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ALLOW_SAME_VERSION_CODE: ${{ inputs.allow_same_version_code }}
+        run: |
+          set -euo pipefail
+          manifest_url="${OTA_MANIFEST_URL}"
+          prev_manifest="/tmp/ota-public-beta-live-manifest.json"
+          rm -f "${prev_manifest}"
+          set +e
+          http_code="$(curl -fsSL --retry 2 --retry-delay 2 -o "${prev_manifest}" -w '%{http_code}' "${manifest_url}")"
+          curl_rc=$?
+          set -e
+          if [ "${curl_rc}" -ne 0 ]; then
+            if [ "${http_code}" = "404" ]; then
+              echo "No live OTA manifest yet (HTTP 404 at ${manifest_url}); first release allowed."
+              exit 0
+            fi
+            echo "Failed to fetch live OTA manifest from ${manifest_url} (curl exit=${curl_rc}, http=${http_code:-unknown})" >&2
+            exit 1
+          fi
+          prev_version_code="$(python3 - "${prev_manifest}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          manifest_path = Path(sys.argv[1])
+          try:
+              data = json.loads(manifest_path.read_text(encoding="utf-8"))
+          except Exception as error:
+              raise SystemExit(f"invalid live OTA manifest JSON: {error}")
+          value = data.get("version_code")
+          if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+              raise SystemExit(
+                  f"invalid live OTA manifest version_code: {value!r}"
+              )
+          print(value)
+          PY
+          )"
+          new_code="${MARS_VERSION_CODE}"
+          if ! [[ "${new_code}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid new versionCode: ${new_code}" >&2
+            exit 1
+          fi
+          allow_same="false"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${ALLOW_SAME_VERSION_CODE}" = "true" ]; then
+            allow_same="true"
+          fi
+          echo "OTA versionCode check: live=${prev_version_code} new=${new_code} allow_same=${allow_same} tag=${TAG}"
+          if [ "${allow_same}" = "true" ]; then
+            if [ "${new_code}" -lt "${prev_version_code}" ]; then
+              echo "Refusing versionCode downgrade: new=${new_code} < live=${prev_version_code}" >&2
+              exit 1
+            fi
+            echo "Same-or-higher versionCode accepted because workflow_dispatch allow_same_version_code=true."
+          else
+            if [ "${new_code}" -le "${prev_version_code}" ]; then
+              echo "Refusing non-increasing versionCode: new=${new_code} <= live=${prev_version_code} (set workflow_dispatch allow_same_version_code=true only for intentional same-version republish)" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build abel-hostd (Linux x86_64)
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path abel-hostd/Cargo.toml --features iroh-transport
+          mkdir -p dist/stage-hostd
+          cp abel-hostd/target/release/abel-hostd dist/stage-hostd/abel-hostd
+          chmod 0755 dist/stage-hostd/abel-hostd
+          tar -czf dist/abel-hostd-linux-x86_64.tar.gz -C dist/stage-hostd abel-hostd
+          rm -rf dist/stage-hostd
+          test -s dist/abel-hostd-linux-x86_64.tar.gz
+
+      - name: Package DesktopEye extension
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -czf dist/desktop-eye-v0.1.0.tar.gz -C extensions desktop-eye
+          test -s dist/desktop-eye-v0.1.0.tar.gz
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Android JNI library (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          jni_out="${GITHUB_WORKSPACE}/mobile-agent-v2/app/src/main/jniLibs"
+          mkdir -p "${jni_out}/arm64-v8a"
+          (
+            cd abel-tunnel-jni
+            cargo ndk -t arm64-v8a -P 31 -o "${jni_out}" build --release \
+              --manifest-path "${GITHUB_WORKSPACE}/abel-tunnel-jni/Cargo.toml"
+          )
+          test -s "${jni_out}/arm64-v8a/libabel_tunnel_jni.so"
+
+      - name: Cache sherpa-onnx AAR
+        uses: actions/cache@v4
+        with:
+          path: mobile-agent-v2/app/libs/sherpa-onnx-2.0.3.aar
+          key: sherpa-onnx-2.0.3-4c766e2e74c9
+
+      - name: Fetch sherpa-onnx AAR
+        env:
+          SHERPA_ONNX_AAR_URL: ${{ vars.SHERPA_ONNX_AAR_URL }}
+        run: bash scripts/fetch_sherpa_onnx.sh
+
+      - name: Build signed publicBeta APK
+        env:
+          ABEL_KEYSTORE_BASE64: ${{ secrets.ABEL_KEYSTORE_BASE64 }}
+          ABEL_KEYSTORE_PASSWORD: ${{ secrets.ABEL_KEYSTORE_PASSWORD }}
+          ABEL_KEY_ALIAS: ${{ secrets.ABEL_KEY_ALIAS }}
+          ABEL_KEY_PASSWORD: ${{ secrets.ABEL_KEY_PASSWORD }}
+          MARS_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          MARS_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for name in ABEL_KEYSTORE_BASE64 ABEL_KEYSTORE_PASSWORD ABEL_KEY_ALIAS ABEL_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "missing required release secret: ${name}" >&2
+              exit 1
+            fi
+          done
+          key_store="${RUNNER_TEMP}/abel-release.jks"
+          printf '%s' "${ABEL_KEYSTORE_BASE64}" | base64 -d > "${key_store}"
+          export ABEL_KEYSTORE_PATH="${key_store}"
+          (
+            cd mobile-agent-v2
+            ./gradlew :app:assemblePublicBetaRelease --no-daemon \
+              -Dorg.gradle.java.home="${JAVA_HOME}" \
+              -Dkotlin.daemon.jvmargs=-Xmx4g \
+              -Dorg.gradle.jvmargs=-Xmx2g
+          )
+          apk="$(find mobile-agent-v2/app/build/outputs/apk/publicBeta/release \
+            -maxdepth 1 -type f -name '*.apk' | sort | head -n 1)"
+          test -n "${apk}" && test -s "${apk}"
+          cp "${apk}" "dist/abel-work-${TAG}-arm64.apk"
+
+      - name: Generate SHA256SUMS.txt and ota-manifest.json
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          MARS_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          MARS_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          apk="abel-work-${TAG}-arm64.apk"
+          test -s "dist/${apk}"
+          test -s dist/abel-hostd-linux-x86_64.tar.gz
+          test -s dist/desktop-eye-v0.1.0.tar.gz
+          (
+            cd dist
+            sha256sum \
+              abel-hostd-linux-x86_64.tar.gz \
+              desktop-eye-v0.1.0.tar.gz \
+              "${apk}" > SHA256SUMS.txt
+          )
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import time
+          from pathlib import Path
+
+          dist = Path("dist")
+          tag = os.environ["TAG"]
+          apk_name = f"abel-work-{tag}-arm64.apk"
+          apk_path = dist / apk_name
+          digest = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+          git_sha = subprocess.check_output(
+              ["git", "rev-parse", "--short", "HEAD"], text=True
+          ).strip()
+          changelog = subprocess.check_output(
+              ["git", "log", "-n", "5", "--pretty=format:- %h %s"], text=True
+          ).strip()
+          manifest = {
+              "flavor": "public-beta",
+              "channel": "release",
+              "version_code": int(os.environ["MARS_VERSION_CODE"]),
+              "version_name": os.environ["MARS_VERSION_NAME"],
+              "apk_name": apk_name,
+              "filename": apk_name,
+              "sha256": digest,
+              "size_bytes": apk_path.stat().st_size,
+              "git_sha": git_sha,
+              "changelog": changelog,
+              "published_at_ms": int(time.time() * 1000),
+          }
+          (dist / "ota-manifest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Publish pre-release and rolling OTA release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## Abel Work ${TAG} (Public Beta)
+
+          - Android APK: abel-work-${TAG}-arm64.apk (applicationId work.abel.beta)
+          - Linux host: abel-hostd-linux-x86_64.tar.gz
+          - Optional extension: desktop-eye-v0.1.0.tar.gz
+          - OTA manifest: ota-manifest.json (flavor public-beta, channel release, tag ota-public-beta-release)
+          - Checksums: SHA256SUMS.txt
+
+          Public Beta software is provided as-is. Please report security issues privately per SECURITY.md.
+          EOF
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" \
+              --title "Abel Work ${TAG} (Public Beta)" \
+              --notes-file release-notes.md \
+              --prerelease
+          else
+            gh release create "${TAG}" dist/* \
+              --title "Abel Work ${TAG} (Public Beta)" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --verify-tag
+          fi
+
+          rolling_tag="ota-public-beta-release"
+          rolling_assets=(
+            "dist/abel-work-${TAG}-arm64.apk"
+            "dist/ota-manifest.json"
+          )
+          if gh release view "${rolling_tag}" >/dev/null 2>&1; then
+            gh release upload "${rolling_tag}" "${rolling_assets[@]}" --clobber
+            gh release edit "${rolling_tag}" \
+              --title "Abel Work OTA (public-beta/release)" \
+              --notes-file release-notes.md \
+              --prerelease
+          else
+            gh release create "${rolling_tag}" "${rolling_assets[@]}" \
+              --title "Abel Work OTA (public-beta/release)" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --target "${GITHUB_SHA}"
+          fi

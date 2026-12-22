@@ -1,0 +1,16 @@
+[package]
+name = "quant-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+crc32fast = "1.4"
+libm = "0.2"
+rhai = { version = "1.21", default-features = false, features = ["std", "sync", "only_i64", "no_module"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"

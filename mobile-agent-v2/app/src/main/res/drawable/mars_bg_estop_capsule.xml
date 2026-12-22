@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Top-bar emergency stop: solid danger fill + ripple; label uses @color/mars_on_fill (>= 4.5:1). -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="@color/mars_scrim">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/mars_danger_fill" />
+            <corners android:radius="999dp" />
+        </shape>
+    </item>
+</ripple>

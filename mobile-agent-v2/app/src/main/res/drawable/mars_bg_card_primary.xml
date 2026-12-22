@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Card with inset 3dp status rail (primary). Runtime code prefers MarsCardDrawable (clipped full-height rail). -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/mars_bg_surface" />
+            <stroke android:width="@dimen/mars_border_width" android:color="@color/mars_border_subtle" />
+            <corners android:radius="@dimen/mars_card_radius" />
+        </shape>
+    </item>
+    <item android:start="1dp" android:top="12dp" android:bottom="12dp" android:width="@dimen/mars_status_bar_width" android:gravity="start|fill_vertical">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/mars_accent_primary" />
+            <corners android:radius="2dp" />
+        </shape>
+    </item>
+</layer-list>

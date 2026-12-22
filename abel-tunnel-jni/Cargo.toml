@@ -1,0 +1,29 @@
+[package]
+name = "abel-tunnel-jni"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "JNI bridge exposing the Abel iroh tunnel client to Android"
+license = "MIT"
+publish = false
+
+[lib]
+name = "abel_tunnel_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jni = "0.21"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[patch.crates-io]
+netwatch = { path = "patches/netwatch" }

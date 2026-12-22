@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mirrors MarsDimens / MarsShape (pure Kotlin). Parity enforced by MarsThemeResourceParityTest. -->
+<resources>
+    <dimen name="mars_top_bar_height">48dp</dimen>
+    <dimen name="mars_composer_height">56dp</dimen>
+    <dimen name="mars_min_touch_target">48dp</dimen>
+    <dimen name="mars_screen_gutter">12dp</dimen>
+    <dimen name="mars_timeline_item_gap">10dp</dimen>
+    <dimen name="mars_card_padding_h">14dp</dimen>
+    <dimen name="mars_card_padding_v">12dp</dimen>
+    <dimen name="mars_status_bar_width">3dp</dimen>
+    <dimen name="mars_border_width">1dp</dimen>
+    <dimen name="mars_estop_capsule_height">32dp</dimen>
+    <dimen name="mars_estop_capsule_min_width">64dp</dimen>
+    <dimen name="mars_status_capsule_height">28dp</dimen>
+    <dimen name="mars_chip_height">28dp</dimen>
+    <dimen name="mars_table_row_height">36dp</dimen>
+    <dimen name="mars_table_first_col_min">96dp</dimen>
+    <dimen name="mars_table_col_min">76dp</dimen>
+    <dimen name="mars_card_radius">14dp</dimen>
+    <dimen name="mars_bubble_radius">16dp</dimen>
+    <dimen name="mars_bubble_tail_radius">4dp</dimen>
+    <dimen name="mars_chip_radius">14dp</dimen>
+    <dimen name="mars_composer_radius">28dp</dimen>
+    <dimen name="mars_table_radius">10dp</dimen>
+    <dimen name="mars_edge_docked_width">4dp</dimen>
+    <dimen name="mars_edge_docked_height">56dp</dimen>
+    <dimen name="mars_edge_breathing_width">8dp</dimen>
+    <dimen name="mars_edge_breathing_height">64dp</dimen>
+    <dimen name="mars_edge_dragging_width">10dp</dimen>
+    <dimen name="mars_edge_expanded_width">56dp</dimen>
+    <dimen name="mars_edge_hit_width">24dp</dimen>
+    <dimen name="mars_edge_hit_height">72dp</dimen>
+    <dimen name="mars_text_body">15sp</dimen>
+    <dimen name="mars_text_caption">12sp</dimen>
+    <dimen name="mars_text_badge">11sp</dimen>
+    <dimen name="mars_text_table">13sp</dimen>
+</resources>

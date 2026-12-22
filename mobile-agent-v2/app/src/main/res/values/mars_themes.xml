@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Opt-in eye-care theme (not yet applied in the manifest). values-night overrides the parent + bar icons. -->
+<resources>
+    <style name="Theme.Mars.EyeCare" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/mars_bg_canvas</item>
+        <item name="android:colorBackground">@color/mars_bg_canvas</item>
+        <item name="android:textColorPrimary">@color/mars_text_primary</item>
+        <item name="android:textColorSecondary">@color/mars_text_secondary</item>
+        <item name="android:colorAccent">@color/mars_accent_primary</item>
+        <item name="android:colorControlActivated">@color/mars_accent_primary</item>
+        <item name="android:colorControlNormal">@color/mars_text_secondary</item>
+        <item name="android:textColorHint">@color/mars_text_secondary</item>
+        <item name="android:statusBarColor">@color/mars_bg_canvas</item>
+        <item name="android:navigationBarColor">@color/mars_bg_canvas</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

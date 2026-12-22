@@ -1,0 +1,36 @@
+# Local machine configuration and secrets
+local.properties
+.env
+.env.*
+*.jks
+*.keystore
+*.pem
+*.key
+
+# Build outputs and caches
+.gradle/
+.kotlin/
+build/
+**/build/
+target/
+**/__pycache__/
+*.py[cod]
+*.class
+*.apk
+*.aab
+
+# Android binary dependency fetched on demand (SHA-256 verified by scripts/fetch_sherpa_onnx.sh)
+mobile-agent-v2/app/libs/*.aar
+mobile-agent-v2/app/libs/*.tmp.*
+
+# Local data and logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# IDE / OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

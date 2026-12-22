@@ -1,0 +1,85 @@
+name: Public Beta CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-beta-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-tests:
+    name: Rust tests (abel-hostd / abel-tunnel-jni)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test abel-hostd (default features)
+        run: cargo test --manifest-path abel-hostd/Cargo.toml
+
+      - name: Test abel-hostd (iroh-transport)
+        run: cargo test --manifest-path abel-hostd/Cargo.toml --features iroh-transport
+
+      - name: Test abel-tunnel-jni
+        run: cargo test --manifest-path abel-tunnel-jni/Cargo.toml
+
+  desktop-eye-tests:
+    name: DesktopEye Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run DesktopEye unit tests
+        run: python3 -m unittest discover -s extensions/desktop-eye/tests -v
+
+  android-public-beta-tests:
+    name: Android publicBeta unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache sherpa-onnx AAR
+        uses: actions/cache@v4
+        with:
+          path: mobile-agent-v2/app/libs/sherpa-onnx-2.0.3.aar
+          key: sherpa-onnx-2.0.3-4c766e2e74c9
+
+      - name: Fetch sherpa-onnx AAR
+        env:
+          SHERPA_ONNX_AAR_URL: ${{ vars.SHERPA_ONNX_AAR_URL }}
+        run: bash scripts/fetch_sherpa_onnx.sh
+
+      - name: Run publicBeta debug unit tests
+        working-directory: mobile-agent-v2
+        run: >-
+          ./gradlew :app:testPublicBetaDebugUnitTest --no-daemon
+          -Dorg.gradle.java.home="${JAVA_HOME}"
+          -Dkotlin.daemon.jvmargs=-Xmx4g
+          -Dorg.gradle.jvmargs=-Xmx2g

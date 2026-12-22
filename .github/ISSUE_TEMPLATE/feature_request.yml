@@ -1,0 +1,50 @@
+name: Feature Request
+description: 为 Abel Work 公开 Beta 提出功能建议或体验改进
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出建议！请描述使用场景与期望行为，不要附带真实配对票据、密钥或隐私日志。安全漏洞请按 SECURITY.md 私下报告。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 当前遇到了什么不便？涉及哪个平台或工作流？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 你希望看到怎样的行为或交互？可以给出示例命令或界面流程。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案或已有替代
+      description: 是否尝试过其他方式绕过该问题？
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: 相关模块
+      options:
+        - Android 应用
+        - abel-hostd 主机端
+        - DesktopEye 扩展
+        - 文档与安装体验
+        - 其他
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认内容中不包含配对票据、私钥、API Key 或未脱敏隐私信息。
+          required: true
