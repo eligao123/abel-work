@@ -1,0 +1,21 @@
+[package]
+name = "quant-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "mars_quant_engine"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+quant-core = { path = "../quant-core" }
+thiserror = "2"
+uniffi = "0.28"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+uniffi = { version = "0.28", features = ["cli"] }

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Low-glare warning status badge: 14% tint container + 1dp semantic border. Pair with @color/mars_ink_warning. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/mars_badge_warning_container" />
+    <stroke android:width="@dimen/mars_border_width" android:color="@color/mars_accent_warning" />
+    <corners android:radius="999dp" />
+</shape>

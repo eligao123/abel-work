@@ -1,0 +1,4 @@
+<resources>
+    <item type="id" name="emergency_stop_capsule" />
+    <item type="id" name="mars_panel_role" />
+</resources>

@@ -1,0 +1,48 @@
+[package]
+name = "abel-hostd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "Abel Work user-space host daemon with an optional iroh tunnel transport"
+license = "MIT"
+publish = false
+
+[lib]
+name = "abel_hostd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "abel-hostd"
+path = "src/main.rs"
+
+[features]
+default = []
+# The iroh transport backend stays isolated behind this feature so the CLI,
+# doctor, uninstall, and manifest contracts can be built and tested offline
+# with zero external dependencies.
+iroh-transport = [
+    "dep:iroh",
+    "dep:tokio",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:subtle",
+    "dep:rand",
+    "dep:sha2",
+    "dep:qrcodegen",
+]
+
+[dependencies]
+iroh = { version = "1.7", optional = true, default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+serde = { version = "1", optional = true, features = ["derive"] }
+serde_json = { version = "1", optional = true }
+subtle = { version = "2", optional = true }
+rand = { version = "0.8", optional = true }
+sha2 = { version = "0.10", optional = true }
+qrcodegen = { version = "1.8", optional = true }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"

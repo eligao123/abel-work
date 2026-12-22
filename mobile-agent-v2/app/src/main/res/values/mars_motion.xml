@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mirrors MarsMotion durations (ms). -->
+<resources>
+    <integer name="mars_card_enter_ms">220</integer>
+    <integer name="mars_card_expand_ms">200</integer>
+    <integer name="mars_composer_morph_ms">240</integer>
+    <integer name="mars_composer_crossfade_ms">120</integer>
+    <integer name="mars_edge_expand_ms">160</integer>
+    <integer name="mars_edge_snap_ms">180</integer>
+    <integer name="mars_edge_auto_collapse_ms">18000</integer>
+    <integer name="mars_breathing_period_ms">2400</integer>
+    <integer name="mars_warning_breathing_period_ms">1600</integer>
+    <integer name="mars_theme_crossfade_ms">180</integer>
+</resources>

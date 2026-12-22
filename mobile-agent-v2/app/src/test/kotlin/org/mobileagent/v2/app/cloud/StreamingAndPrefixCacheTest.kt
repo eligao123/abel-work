@@ -1,0 +1,329 @@
+package org.mobileagent.v2.app.cloud
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.mobileagent.v2.app.MarsDiagLog
+import org.mobileagent.v2.app.EmergencyStopBus
+import org.mobileagent.v2.app.EmergencyStopSource
+import org.mobileagent.v2.app.HttpsCloudSlowBrain
+import org.mobileagent.v2.app.ProtocolChannel
+import org.mobileagent.v2.app.StreamingChatRequest
+import org.mobileagent.v2.app.model.TokenUsageSnapshot
+import org.mobileagent.v2.spi.ExecutionMode
+import org.mobileagent.v2.spi.ObservedSurface
+import org.mobileagent.v2.kernel.StrictJsonCodec
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.URL
+import java.security.Principal
+import java.net.SocketTimeoutException
+import java.security.cert.Certificate
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLPeerUnverifiedException
+
+class StreamingAndPrefixCacheTest {
+    @Test
+    fun stablePrefixSurvivesChangingStepContextAndCorrection() {
+        val governor = PromptPrefixCacheGovernor("session-1", "model-a")
+        val prompts = listOf(
+            "FAST_BRAIN_CAPABILITIES tap\nDEVICE_ENV locale=en\nINSTALLED_APPS\nMaps\nTASK_GOAL\nBuy tea\nTASK_PLAN\nstep one\nRECENT_ACTION_HISTORY\n<SURFACE_DATA_a>one</SURFACE_DATA_a>",
+            "FAST_BRAIN_CAPABILITIES tap\nDEVICE_ENV locale=en\nINSTALLED_APPS\nMaps\nTASK_GOAL\nBuy tea\nTASK_PLAN\nstep one\nRECENT_ACTION_HISTORY\nSURFACE_META package=other steps_left=2 tokens_used=90\n<SURFACE_DATA_b>two</SURFACE_DATA_b>",
+            "FAST_BRAIN_CAPABILITIES tap\nDEVICE_ENV locale=en\nINSTALLED_APPS\nMaps\nTASK_GOAL\nBuy tea\nTASK_PLAN\nstep one\nRECENT_ACTION_HISTORY\n<SURFACE_DATA_c>three</SURFACE_DATA_c>\nACTION_JSON_CORRECTION",
+        )
+        val prefixes = prompts.map { governor.splitMode1Prompt(it).stablePrefix }
+        assertEquals(1, prefixes.distinct().size)
+        assertTrue(governor.splitMode1Prompt(prompts.last()).dynamicTail.endsWith("ACTION_JSON_CORRECTION"))
+        val embeddedHeader = PromptPrefixCacheGovernor("session-header", "model")
+            .splitMode1Prompt("TASK_GOAL\nBuy tea\nRECENT_ACTION_HISTORY\n${org.mobileagent.v2.app.CloudSlowBrainProtocol.ACTION_JSON_CORRECTION_HEADER}<SURFACE_DATA_x>screen</SURFACE_DATA_x>")
+        assertFalse(embeddedHeader.stablePrefix.contains(org.mobileagent.v2.app.CloudSlowBrainProtocol.ACTION_JSON_CORRECTION_HEADER))
+        assertFalse(embeddedHeader.dynamicTail.contains(org.mobileagent.v2.app.CloudSlowBrainProtocol.ACTION_JSON_CORRECTION_HEADER))
+        assertTrue(embeddedHeader.dynamicTail.endsWith(org.mobileagent.v2.app.CloudSlowBrainProtocol.ACTION_JSON_CORRECTION))
+    }
+
+    @Test
+    fun canonicalEncodingSortsMapsAndKeepsListOrder() {
+        val first = linkedMapOf<String, Any?>("z" to 1, "a" to linkedMapOf("y" to 2, "b" to 3), "tools" to listOf("second", "first"))
+        val second = linkedMapOf<String, Any?>("tools" to listOf("second", "first"), "a" to linkedMapOf("b" to 3, "y" to 2), "z" to 1)
+        assertEquals(CanonicalJsonSerializer.encode(first), CanonicalJsonSerializer.encode(second))
+    }
+
+    @Test
+    fun historyCompactsOnceAtEpochBoundaryAndKeepsStaticPrefix() {
+        val governor = PromptPrefixCacheGovernor("session-2", "model-b", epochCompactionThresholdTokens = 1, maxEpochTurns = 8)
+        val prompt = "TASK_GOAL\nGoal\nRECENT_ACTION_HISTORY\n<SURFACE_DATA_x>screen</SURFACE_DATA_x>"
+        val initial = governor.buildMessages("static rules", prompt)[1]["content"]
+        governor.recordCompletedTurn("brief result", "done")
+        assertEquals(1, governor.epoch)
+        val next = governor.buildMessages("static rules", prompt)
+        assertEquals(initial, next[1]["content"])
+        assertTrue(next.any { (it["content"] as? String)?.startsWith("EPOCH_CHECKPOINT epoch=1") == true })
+        assertEquals(1, governor.epoch)
+    }
+
+    @Test
+    fun changedStablePrefixDropsHistoryAndCheckpointFromThePreviousPrefix() {
+        val governor = PromptPrefixCacheGovernor("session-prefix-change", "model", epochCompactionThresholdTokens = 1)
+        val first = "DEVICE_ENV locale=en\nTASK_GOAL\nGoal\nRECENT_ACTION_HISTORY\n<SURFACE_DATA_a>screen</SURFACE_DATA_a>"
+        governor.buildMessages("rules", first)
+        governor.recordCompletedTurn("old prefix result", "completed")
+        assertTrue(governor.buildMessages("rules", first).any { (it["content"] as? String)?.contains("old prefix result") == true })
+
+        val changed = first.replace("locale=en", "locale=zh-CN")
+        val messages = governor.buildMessages("rules", changed)
+        assertEquals("DEVICE_ENV locale=zh-CN\nTASK_GOAL\nGoal\n", messages[1]["content"])
+        assertFalse(messages.any { (it["content"] as? String)?.contains("old prefix result") == true })
+        assertFalse(messages.any { (it["content"] as? String)?.startsWith("EPOCH_CHECKPOINT") == true })
+    }
+
+    @Test
+    fun completedTurnHistorySkipsEmptySummariesAndRepeatedTurns() {
+        val governor = PromptPrefixCacheGovernor("session-history-filter", "model")
+        val prompt = "TASK_GOAL\nGoal\nRECENT_ACTION_HISTORY\n<SURFACE_DATA_x>screen</SURFACE_DATA_x>"
+        governor.buildMessages("rules", prompt)
+        governor.recordCompletedTurn("  ", "completed")
+        governor.recordCompletedTurn("useful result", "completed")
+        governor.recordCompletedTurn("useful result", "completed")
+
+        val messages = governor.buildMessages("rules", prompt)
+        assertEquals(1, messages.count { it["role"] == "assistant" && it["content"] == "useful result" })
+    }
+
+    @Test
+    fun sseAssemblesUtf8ToolCallsAndTrailingUsage() {
+        val events = listOf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\",\"type\":\"function\",\"function\":{\"name\":\"tap\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"1\",\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\n",
+            "data: [DONE]\n\n",
+        ).joinToString("").toByteArray(Charsets.UTF_8)
+        var callbacks = 0
+        val stream = StreamingChatRequest("{}", onTextDelta = {}, onFirstDelta = { callbacks++ })
+        val result = stream.readAutoDetect(ChunkedInputStream(events, 1), "text/event-stream", { 200L }, 100L) { error("fallback not expected") }
+        val envelope = StrictJsonCodec().parseObject(result.rawJson)
+        val message = ((envelope["choices"] as List<*>).first() as Map<*, *>)["message"] as Map<*, *>
+        assertEquals("你", message["content"])
+        assertEquals(1, callbacks)
+        assertEquals(true, result.usedSse)
+        assertEquals(7, TokenUsageSnapshot.fromProvider(envelope["usage"])?.cachedTokens)
+        val alias = TokenUsageSnapshot.fromProvider(mapOf("prompt_tokens" to 10, "completion_tokens" to 1, "cache_read_input_tokens" to 4))
+        assertEquals(4, alias?.cachedTokens)
+        assertEquals("{\"x\":1}", (((message["tool_calls"] as List<*>).first() as Map<*, *>)["function"] as Map<*, *>)["arguments"])
+    }
+
+    @Test
+    fun taskSessionKeepsSystemAndFrozenPrefixBytesStableAcrossMode1Steps() {
+        EndpointCapabilityCache.clearForTesting()
+        val requests = mutableListOf<FakeHttpsURLConnection>()
+        val base = HttpsCloudSlowBrain("https://provider.test/v1", "model", "fixture", connectionFactory = { url ->
+            FakeHttpsURLConnection(url, successResponse()).also(requests::add)
+        })
+        val brain = base.withTaskSession("session-stable", EmergencyStopBus())
+        val prompts = listOf(
+            mode1Prompt("one", "com.example.one", 3, 10),
+            mode1Prompt("two", "com.example.two", 2, 120),
+            mode1Prompt("three", "com.example.three", 1, 240),
+        )
+        prompts.forEachIndexed { index, prompt -> brain.invoke(surface(index, "com.example.$index"), prompt, System.nanoTime() + 10_000_000_000L) }
+        assertEquals(3, requests.size)
+
+        val stableMessages = requests.map { connection ->
+            val fields = StrictJsonCodec().parseObject(connection.requestBody.toString(Charsets.UTF_8))
+            val messages = fields["messages"] as List<*>
+            assertTrue(fields["prompt_cache_key"] is String)
+            val cacheKey = fields["prompt_cache_key"] as String
+            assertTrue(cacheKey.startsWith("mars_"))
+            assertFalse(listOf("com.example", "SURFACE_DATA", "packageName", "steps_left").any(cacheKey::contains))
+            messages.take(2).map { CanonicalJsonSerializer.encode(it).encodeToByteArray() }
+        }
+        assertArrayEquals(stableMessages[0][0], stableMessages[1][0])
+        assertArrayEquals(stableMessages[1][0], stableMessages[2][0])
+        assertArrayEquals(stableMessages[0][1], stableMessages[1][1])
+        assertArrayEquals(stableMessages[1][1], stableMessages[2][1])
+    }
+
+    @Test
+    fun unsupportedCacheExtensionsAreDowngradedAndRememberedPerEndpoint() {
+        EndpointCapabilityCache.clearForTesting()
+        val requests = mutableListOf<FakeHttpsURLConnection>()
+        val base = HttpsCloudSlowBrain("https://provider.test/v1", "model", "fixture", connectionFactory = { url ->
+            FakeHttpsURLConnection(url, if (requests.isEmpty()) "unsupported prompt_cache_key" else successResponse(), if (requests.isEmpty()) 400 else 200,
+                if (requests.isEmpty()) "application/json" else "application/json").also(requests::add)
+        })
+        val brain = base.withTaskSession("cache-downgrade", EmergencyStopBus())
+        brain.invoke(surface(1), mode1Prompt("a", "pkg.a", 3, 1), System.nanoTime() + 10_000_000_000L)
+        brain.invoke(surface(2), mode1Prompt("b", "pkg.b", 2, 2), System.nanoTime() + 10_000_000_000L)
+        assertEquals(3, requests.size)
+        assertTrue("prompt_cache_key" in StrictJsonCodec().parseObject(requests[0].requestBody.toString(Charsets.UTF_8)))
+        assertFalse("prompt_cache_key" in StrictJsonCodec().parseObject(requests[1].requestBody.toString(Charsets.UTF_8)))
+        assertFalse("prompt_cache_key" in StrictJsonCodec().parseObject(requests[2].requestBody.toString(Charsets.UTF_8)))
+
+        EndpointCapabilityCache.clearForTesting()
+        val anthropicRequests = mutableListOf<FakeHttpsURLConnection>()
+        val anthropic = HttpsCloudSlowBrain("https://anthropic.test/v1/messages", "model", "fixture", connectionFactory = { url ->
+            FakeHttpsURLConnection(url, if (anthropicRequests.isEmpty()) "unsupported cache_control" else successResponse(), if (anthropicRequests.isEmpty()) 400 else 200)
+                .also(anthropicRequests::add)
+        }).withTaskSession("anthropic-downgrade", EmergencyStopBus(), dialect = CacheProtocolDialect.ANTHROPIC_COMPATIBLE)
+        anthropic.invoke(surface(1), mode1Prompt("a", "pkg.a", 3, 1), System.nanoTime() + 10_000_000_000L)
+        val firstAnthropic = StrictJsonCodec().parseObject(anthropicRequests[0].requestBody.toString(Charsets.UTF_8))
+        assertTrue("cache_control" in CanonicalJsonSerializer.encode(firstAnthropic))
+        assertEquals(true, firstAnthropic["stream"])
+        val stableAndDynamicMessages = firstAnthropic["messages"] as List<*>
+        assertTrue("cache_control" in CanonicalJsonSerializer.encode(stableAndDynamicMessages[0]))
+        assertFalse("cache_control" in CanonicalJsonSerializer.encode(stableAndDynamicMessages.last()))
+        val anthropicRetry = StrictJsonCodec().parseObject(anthropicRequests[1].requestBody.toString(Charsets.UTF_8))
+        assertFalse("cache_control" in CanonicalJsonSerializer.encode(anthropicRetry))
+        assertEquals(true, anthropicRetry["stream"])
+        anthropic.invoke(surface(2), mode1Prompt("b", "pkg.b", 2, 2), System.nanoTime() + 10_000_000_000L)
+        val downgraded = StrictJsonCodec().parseObject(anthropicRequests[2].requestBody.toString(Charsets.UTF_8))
+        assertFalse("cache_control" in CanonicalJsonSerializer.encode(downgraded))
+        assertEquals(true, downgraded["stream"])
+    }
+
+    @Test
+    fun emergencyStopDuringHttpsSseDisconnectsAndThrowsTimeout() {
+        val bus = EmergencyStopBus()
+        var firstDelta = false
+        lateinit var connection: FakeHttpsURLConnection
+        val brain = HttpsCloudSlowBrain("https://provider.test/v1", "model", "fixture", connectionFactory = { url ->
+            FakeHttpsURLConnection(url, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n", mime = "text/event-stream")
+                .also { connection = it }
+        }).withTaskSession("estop-stream", bus, onFirstStreamDelta = {
+            firstDelta = true
+            bus.triggerKill(EmergencyStopSource.VOICE_ESTOP)
+        })
+        try {
+            assertThrows(SocketTimeoutException::class.java) {
+                brain.invoke(surface(1), mode1Prompt("a", "pkg.a", 1, 1), System.nanoTime() + 10_000_000_000L)
+            }
+        } finally {
+            Thread.interrupted()
+        }
+        assertTrue(connection.disconnectCount > 0)
+        assertTrue(firstDelta)
+    }
+
+    private fun mode1Prompt(nonce: String, packageName: String, stepsLeft: Int, tokensUsed: Int): String =
+        """FAST_BRAIN_CAPABILITIES tap
+           DEVICE_ENV locale=en
+           INSTALLED_APPS
+           Maps
+           TASK_GOAL
+           Buy tea
+           TASK_PLAN
+           step one
+           SURFACE_META package=$packageName steps_left=$stepsLeft tokens_used=$tokensUsed
+           RECENT_ACTION_HISTORY
+           <SURFACE_DATA_$nonce>screen $nonce</SURFACE_DATA_$nonce>""".trimIndent()
+
+    private fun surface(index: Int, packageName: String = "pkg.test") = ObservedSurface(
+        captureId = "capture-$index",
+        monotonicNanos = index.toLong(),
+        mode = ExecutionMode.MODE_1_ACCESSIBILITY,
+        packageName = packageName,
+        viewportWidthPx = 100,
+        viewportHeightPx = 100,
+        isSecureFlagSuspected = false,
+        surfaceFingerprint = "fingerprint-$index",
+    )
+
+    private fun successResponse() = """{"choices":[{"finish_reason":"stop","message":{"content":"{\"actionKind\":\"TAP\",\"nodeId\":null,\"xPx\":1,\"yPx\":1,\"endXPx\":null,\"endYPx\":null,\"text\":null,\"done\":false,\"summary\":null}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"""
+
+    private class FakeHttpsURLConnection(
+        url: URL,
+        private val response: String,
+        private val status: Int = 200,
+        private val mime: String = "application/json",
+    ) : HttpsURLConnection(url) {
+        var disconnectCount = 0
+        val requestBody = ByteArrayOutputStream()
+        override fun connect() = Unit
+        override fun disconnect() { disconnectCount++ }
+        override fun usingProxy() = false
+        override fun getOutputStream() = requestBody
+        override fun getInputStream(): InputStream = ByteArrayInputStream(response.toByteArray())
+        override fun getErrorStream(): InputStream? = if (status >= 400) ByteArrayInputStream(response.toByteArray()) else null
+        override fun getResponseCode() = status
+        override fun getContentType() = mime
+        override fun getCipherSuite() = "TLS_FAKE"
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        override fun getServerCertificates(): Array<Certificate> = throw SSLPeerUnverifiedException("fake")
+        override fun getPeerPrincipal(): Principal = Principal { "fake" }
+        override fun getLocalPrincipal(): Principal = Principal { "fake" }
+    }
+
+    @Test
+    fun truncatedSseIsMarkedIncompleteAndJsonFallbackIsSmooth() {
+        val stream = StreamingChatRequest("{}", onTextDelta = {})
+        val truncated = stream.read(ByteArrayInputStream("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"action\\\":\\\"tap\\\"\"}}]}\n\n".toByteArray()))
+        val choice = (StrictJsonCodec().parseObject(truncated)["choices"] as List<*>).first() as Map<*, *>
+        assertEquals("incomplete", choice["finish_reason"])
+        var fallbackCalled = false
+        val jsonResult = stream.readAutoDetect(ByteArrayInputStream(" {\"ok\":true}".toByteArray()), "application/json", { 1L }, 0L) {
+            fallbackCalled = true
+            it.readBytes().toString(Charsets.UTF_8)
+        }
+        assertTrue(fallbackCalled)
+        assertFalse(jsonResult.usedSse)
+        assertEquals(" {\"ok\":true}", jsonResult.rawJson)
+    }
+
+    @Test
+    fun explicitExtensionRejectionsDowngradeEndpointAndMetricsContainNoPrompt() {
+        val governor = PromptPrefixCacheGovernor("s", "m")
+        val fields = listOf(
+            "reasoning_effort", "prompt_cache_key", "stream_options include_usage", "cache_control", "response_format",
+        )
+        val expected = listOf(
+            CacheExtensionField.REASONING_EFFORT,
+            CacheExtensionField.PROMPT_CACHE_KEY,
+            CacheExtensionField.STREAM_OPTIONS,
+            CacheExtensionField.CACHE_CONTROL,
+            CacheExtensionField.RESPONSE_FORMAT,
+        )
+        fields.zip(expected).forEach { (field, type) -> assertEquals(type, governor.detectUnsupportedExtension(400, "unsupported $field")) }
+        assertNull(governor.detectUnsupportedExtension(500, "unsupported prompt_cache_key"))
+        val key = Triple("example", 443, "/v1/chat/completions")
+        EndpointCapabilityCache.clearForTesting()
+        EndpointCapabilityCache.markUnsupported(key, CacheExtensionField.PROMPT_CACHE_KEY)
+        assertFalse(EndpointCapabilityCache.get(key).supportsPromptCacheKey)
+        EndpointCapabilityCache.markUnsupported(key, CacheExtensionField.REASONING_EFFORT)
+        assertFalse(EndpointCapabilityCache.get(key).supportsReasoningEffort)
+        var logged = ""
+        MarsDiagLog.sinkForTesting = { _, line -> logged = line }
+        MarsDiagLog.llmStreamMetrics(ProtocolChannel.MODE1, 5, 20, 10, 4, 3, true, false)
+        MarsDiagLog.sinkForTesting = null
+        assertTrue("event=LLM_STREAM_METRICS" in logged)
+        assertFalse("screen plaintext" in logged)
+    }
+
+    @Test
+    fun cancellationAtFirstDeltaStopsBeforeReturningAnyActionEnvelope() {
+        val data = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".toByteArray()
+        var cancelled = false
+        var firstDelta = false
+        val request = StreamingChatRequest("{}", onTextDelta = {}, onFirstDelta = { firstDelta = true; cancelled = true }, isCancelled = { cancelled })
+        assertThrows(SocketTimeoutException::class.java) {
+            request.readAutoDetect(ByteArrayInputStream(data), "text/event-stream", { 2L }, 1L) { error("unexpected fallback") }
+        }
+        assertTrue(firstDelta)
+    }
+
+    private class ChunkedInputStream(private val bytes: ByteArray, private val chunkSize: Int) : InputStream() {
+        private var offset = 0
+        override fun read(): Int = if (offset >= bytes.size) -1 else bytes[offset++].toInt() and 0xff
+        override fun read(buffer: ByteArray, start: Int, length: Int): Int {
+            if (offset >= bytes.size) return -1
+            val count = minOf(length, chunkSize, bytes.size - offset)
+            bytes.copyInto(buffer, start, offset, offset + count)
+            offset += count
+            return count
+        }
+    }
+}

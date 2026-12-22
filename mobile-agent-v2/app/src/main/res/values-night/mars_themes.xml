@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Mars.EyeCare" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/mars_bg_canvas</item>
+        <item name="android:colorBackground">@color/mars_bg_canvas</item>
+        <item name="android:textColorPrimary">@color/mars_text_primary</item>
+        <item name="android:textColorSecondary">@color/mars_text_secondary</item>
+        <item name="android:colorAccent">@color/mars_accent_primary</item>
+        <item name="android:colorControlActivated">@color/mars_accent_primary</item>
+        <item name="android:colorControlNormal">@color/mars_text_secondary</item>
+        <item name="android:textColorHint">@color/mars_text_secondary</item>
+        <item name="android:statusBarColor">@color/mars_bg_canvas</item>
+        <item name="android:navigationBarColor">@color/mars_bg_canvas</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

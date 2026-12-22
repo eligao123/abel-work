@@ -1,0 +1,36 @@
+Mobile Agent Workstation (v1.0)
+Copyright 2026 Mobile Agent Workstation Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+This NOTICE and the accompanying M10 compliance artifacts are engineering
+release gates, NOT legal advice; formal distribution requires legal review
+against the pinned commit, target jurisdiction, and actual distribution form.
+
+1. First-Party v1.0 Runtime Scope (Clean-Room, Apache-2.0)
+   - mobile-agent-prototype/ (Python safety kernel, bounded router/reviewer,
+     durable SQLite ledgers, Host RPC) — zero third-party runtime dependencies
+     (Python standard library only).
+   - mobile-agent-host/ (Host-only ECDSA P-256 approval signing bridge) —
+     zero third-party runtime dependencies (Python standard library + local
+     OpenSSL / ADB CLI).
+   - mobile-agent-android/ v1.0 surfaces (m5 read-only accessibility app,
+     m6Demo approval/submit client, demoTarget cross-UID target provider) —
+     zero third-party runtime dependencies (Android Framework APIs only).
+
+2. Out-of-Scope / Excluded Component (NOT shipped in v1.0)
+   - com.google.ai.edge.litertlm:litertlm-android:0.19.1 (Apache-2.0) is
+     strictly confined to the non-v1 `localM8` flavor. Local Gemma R2 remains
+     DEFERRED_PENDING_HARDWARE / OUT_OF_SCOPE_FOR_V1 and `phaseR2Live` is
+     fail-closed (R2_LIVE_BUILD_REFUSED).
+
+3. External Hosted Model Service (No Weights Bundled)
+   - M7/M8/M9 live evaluations invoked AMD TokenFactory HTTPS endpoint
+     (`self-dploy/Gemma-4-31B-IT`) strictly over verified TLS. No model
+     weights, tokenizers, or third-party branding assets are bundled in this
+     repository or any APK. Use of external endpoints/models remains subject
+     to the respective provider and Gemma terms of use.
+
+4. Non-Contamination Attestation
+   - No AGPL or GPL third-party source code (including Mika PRoot, talloc,
+     Alpine rootfs packages, or AGPL-licensed dsh-Go main program sources) is
+     included in or linked into v1.0 core runtime modules.

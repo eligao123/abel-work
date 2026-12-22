@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mars monochrome paper eye-care palette (light). Generated from MarsThemeTokens; MarsThemeAndResourceParityTest keeps both in sync. -->
+<resources>
+    <color name="mars_bg_canvas">#F7F7F5</color>
+    <color name="mars_bg_surface">#EFEFED</color>
+    <color name="mars_bg_surface_alt">#E5E5E2</color>
+    <color name="mars_bg_user_bubble">#E5E5E2</color>
+    <color name="mars_surface_input">#EFEFED</color>
+    <color name="mars_surface_elevated">#EFEFED</color>
+    <color name="mars_primary_action_fill">#E5E5E2</color>
+    <color name="mars_border_subtle">#D4D4D0</color>
+    <color name="mars_text_primary">#181817</color>
+    <color name="mars_text_secondary">#5C5C58</color>
+    <color name="mars_text_hint">#8A8A85</color>
+    <color name="mars_accent_primary">#181817</color>
+    <color name="mars_accent_secondary">#5C5C58</color>
+    <color name="mars_accent_success">#181817</color>
+    <color name="mars_accent_warning">#181817</color>
+    <color name="mars_accent_danger">#181817</color>
+    <color name="mars_ink_primary">#181817</color>
+    <color name="mars_ink_secondary">#5C5C58</color>
+    <color name="mars_ink_success">#181817</color>
+    <color name="mars_ink_warning">#181817</color>
+    <color name="mars_ink_danger">#181817</color>
+    <color name="mars_danger_fill">#181817</color>
+    <color name="mars_on_fill">#F5F5F3</color>
+    <color name="mars_scrim">#66181817</color>
+    <color name="mars_badge_primary_container">#1C181817</color>
+    <color name="mars_badge_success_container">#1C181817</color>
+    <color name="mars_badge_warning_container">#1C181817</color>
+    <color name="mars_badge_danger_container">#1C181817</color>
+    <color name="mars_text_primary_warm_night">#E5E5E2</color>
+</resources>

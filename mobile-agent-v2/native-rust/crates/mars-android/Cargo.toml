@@ -1,0 +1,29 @@
+[package]
+name = "mars-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "mars_native"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+quant-core = { path = "../quant-core" }
+terminal-core = { path = "../terminal-core" }
+thiserror = "2"
+uniffi = "0.28"
+# libsqlite3-sys enables SQLITE_ENABLE_FTS5 for bundled builds.
+rusqlite = { version = "=0.32.1", features = ["bundled"] }
+roxmltree = "=0.20.0"
+sha2 = "0.10"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+uniffi = { version = "0.28", features = ["cli"] }
+
+[dev-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
