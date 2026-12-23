@@ -81,6 +81,8 @@ object VariantToolPolicy {
     const val TOOL_SEARCH_KNOWLEDGE_BASE = "search_knowledge_base"
     const val TOOL_READ_WORKSPACE_DOCUMENT = "read_workspace_document"
     const val TOOL_LIST_GUI_PLAYBOOKS = "list_gui_playbooks"
+    const val TOOL_MEMORY_SEARCH = "memory_search"
+    const val TOOL_HOST_RAG_SEARCH = "host_rag_search"
     const val TOOL_ACTIVATE_SPECIALIST = "activate_specialist"
     const val TOOL_DISCOVER_TOOLS = "discover_tools"
     const val TOOL_RECALL_MEMORY = "recall_memory"
@@ -100,6 +102,8 @@ object VariantToolPolicy {
         TOOL_SEARCH_KNOWLEDGE_BASE,
         TOOL_READ_WORKSPACE_DOCUMENT,
         TOOL_LIST_GUI_PLAYBOOKS,
+        TOOL_MEMORY_SEARCH,
+        TOOL_HOST_RAG_SEARCH,
     )
 
     val AUDITED_EXTERNAL_TOOLS: Set<String> = setOf(

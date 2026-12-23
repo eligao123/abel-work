@@ -1,5 +1,7 @@
 package org.mobileagent.v2.app.chat.tool
 
+import org.mobileagent.v2.app.rag.MemorySearchToolHandler
+import org.mobileagent.v2.app.rag.HostRagToolHandler
 import org.mobileagent.v2.app.screen.ScreenRepresentation
 import org.mobileagent.v2.app.terminal.AuditedNodeChatTool
 import org.mobileagent.v2.app.terminal.AuditedNodeChatTurn
@@ -157,6 +159,8 @@ internal object CoreChatTools {
         knowledgeBaseSearcher: ((query: String, limit: Int) -> List<KnowledgeBaseToolMatch>)? = null,
         workspaceReader: ((relativePath: String, maxChars: Int) -> String?)? = null,
         playbookLister: ((query: String?, limit: Int) -> List<GuiPlaybookToolItem>)? = null,
+        memorySearchHandler: MemorySearchToolHandler? = null,
+        hostRagSearchHandler: HostRagToolHandler? = null,
     ) {
         registry.register(
             spec = AuditedNodeChatTool.spec,
@@ -192,6 +196,40 @@ internal object CoreChatTools {
             spec = LIST_GUI_PLAYBOOKS_SPEC,
             availabilityCheck = { playbookLister != null },
             executor = listGuiPlaybooksExecutor(playbookLister),
+        )
+        registry.register(
+            spec = MemorySearchToolHandler.SPEC,
+            availabilityCheck = { memorySearchHandler != null },
+            executor = ChatToolExecutor { call, context ->
+                val handler = memorySearchHandler
+                if (handler == null) {
+                    ChatToolExecutionResult.Immediate(
+                        status = "unavailable",
+                        body = "memory_search 当前不可用",
+                        normalizedArgsJson = "{}",
+                        extraFields = mapOf("reason" to "unavailable"),
+                    )
+                } else {
+                    handler.execute(call.arguments, context.secrets)
+                }
+            },
+        )
+        registry.register(
+            spec = HostRagToolHandler.SPEC,
+            availabilityCheck = { hostRagSearchHandler != null },
+            executor = ChatToolExecutor { call, context ->
+                val handler = hostRagSearchHandler
+                if (handler == null) {
+                    ChatToolExecutionResult.Immediate(
+                        status = "unavailable",
+                        body = "host_rag_search 当前不可用",
+                        normalizedArgsJson = "{}",
+                        extraFields = mapOf("reason" to "unavailable"),
+                    )
+                } else {
+                    handler.execute(call.arguments, context.secrets)
+                }
+            },
         )
     }
 

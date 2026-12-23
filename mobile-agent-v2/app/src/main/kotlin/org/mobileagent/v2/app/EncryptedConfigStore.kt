@@ -15,6 +15,9 @@ import org.mobileagent.v2.app.model.ModelPoolConfig
 import org.mobileagent.v2.app.model.ModelPoolProfile
 import org.mobileagent.v2.app.model.ModelProviderPreset
 import org.mobileagent.v2.app.model.ProviderModelSettings
+import org.mobileagent.v2.app.rag.EmbeddingConfig
+import org.mobileagent.v2.app.rag.EmbeddingConfigResolver
+import org.mobileagent.v2.app.rag.EmbeddingEndpointCooldown
 import org.mobileagent.v2.app.variant.ModelRoleSlot
 import java.io.FileNotFoundException
 import java.net.URI
@@ -84,8 +87,26 @@ class EncryptedConfigStore internal constructor(
         val githubOtaRepo: String = DEFAULT_GITHUB_OTA_REPO,
         val githubOtaToken: String? = null,
         val trajectoryCollectionEnabled: Boolean = true,
+        /** Independent BYOK embedding settings for hybrid memory recall; reuse flag inherits primary chat auth when enabled. */
+        val embeddingEnabled: Boolean = false,
+        val embeddingBaseUrl: String = "",
+        val embeddingModel: String = "",
+        val embeddingApiKey: String = "",
+        val embeddingTimeoutMs: Int = EmbeddingConfig.DEFAULT_TIMEOUT_MS,
+        val embeddingMaxBatchSize: Int = EmbeddingConfig.DEFAULT_MAX_BATCH_SIZE,
+        val embeddingReusePrimaryAuth: Boolean = true,
     ) {
         val perTaskTokenBudget: Int get() = taskTokenBudgetTier.tokenLimit
+
+        fun toEmbeddingConfig(): EmbeddingConfig = EmbeddingConfig(
+            enabled = embeddingEnabled,
+            baseUrl = embeddingBaseUrl.trim(),
+            model = embeddingModel.trim(),
+            apiKey = embeddingApiKey.trim(),
+            timeoutMs = embeddingTimeoutMs,
+            maxBatchSize = embeddingMaxBatchSize,
+            reusePrimaryAuth = embeddingReusePrimaryAuth,
+        ).normalized().withPrimaryEndpoint(baseUrl, EmbeddingConfigResolver.primaryHostLabel(baseUrl))
 
         fun resolvedFlashBaseUrl(): String = flashBaseUrl.trim().ifEmpty { baseUrl }
 
@@ -102,6 +123,7 @@ class EncryptedConfigStore internal constructor(
         override fun toString() =
             "CloudSettings(keyPresent=${!apiKey.isNullOrEmpty()}, flashKeyPresent=${!flashApiKey.isNullOrEmpty()}, " +
                 "searchKeyPresent=${!webSearchApiKey.isNullOrEmpty()}, remoteTokenPresent=${!remoteNodeToken.isNullOrEmpty()}, " +
+                "embeddingKeyPresent=${embeddingApiKey.isNotBlank()}, " +
                 "otaSource=${otaSource.wire}, githubTokenPresent=${!githubOtaToken.isNullOrEmpty()})"
     }
 
@@ -193,6 +215,42 @@ class EncryptedConfigStore internal constructor(
     }
 
     fun load(): CloudSettings = synchronized(lock) { loadStored().active }
+
+    fun loadEmbeddingConfig(): EmbeddingConfig = synchronized(lock) { loadStored().active.toEmbeddingConfig() }
+
+    /**
+     * Persists the independent embedding configuration without touching conversation profiles.
+     * A blank incoming key always keeps the previously stored key (even when the Base URL or
+     * Model changes); pass [clearApiKey] or set [EmbeddingConfig.clearStoredApiKey] to remove it
+     * explicitly. Secret values never appear in errors or logs.
+     */
+    fun updateEmbeddingConfig(config: EmbeddingConfig, clearApiKey: Boolean = false): CloudSettings = synchronized(lock) {
+        val cleanBaseUrl = config.baseUrl.trim()
+        val cleanModel = config.model.trim()
+        val cleanIncomingKey = config.apiKey.trim()
+        require(cleanBaseUrl.none(Char::isISOControl)) { "embedding base URL contains invalid control characters" }
+        require(cleanModel.none(Char::isISOControl)) { "embedding model contains invalid control characters" }
+        require(cleanIncomingKey.none(Char::isISOControl)) { "embedding API key contains invalid control characters" }
+        val existing = loadStored()
+        val resolvedKey = when {
+            clearApiKey || config.clearStoredApiKey -> ""
+            cleanIncomingKey.isNotEmpty() -> cleanIncomingKey
+            else -> existing.active.embeddingApiKey
+        }
+        val normalized = config.normalized()
+        val updated = existing.active.copy(
+            embeddingEnabled = normalized.enabled,
+            embeddingBaseUrl = cleanBaseUrl,
+            embeddingModel = cleanModel,
+            embeddingApiKey = resolvedKey,
+            embeddingTimeoutMs = normalized.effectiveTimeoutMs,
+            embeddingMaxBatchSize = normalized.effectiveMaxBatchSize,
+            embeddingReusePrimaryAuth = normalized.reusePrimaryAuth,
+        )
+        write(existing.copy(active = updated))
+        EmbeddingEndpointCooldown.GLOBAL.clear()
+        updated
+    }
 
     fun peekCached(): CloudSettings? = synchronized(lock) { cachedStored?.active }
 
@@ -297,6 +355,7 @@ class EncryptedConfigStore internal constructor(
         val profiles = existing.profiles + (existing.active.provider to existing.active.providerSettings()) +
             (settings.provider to normalized.providerSettings())
         write(existing.copy(active = normalized, profiles = profiles))
+        EmbeddingEndpointCooldown.GLOBAL.clear()
     }
 
     internal fun saveTaskTokenBudgetTier(tier: TaskTokenBudgetTier): CloudSettings = synchronized(lock) {
@@ -344,6 +403,7 @@ class EncryptedConfigStore internal constructor(
         val target = provider ?: current.active.provider
         val active = if (target == current.active.provider) current.active.copy(apiKey = null) else current.active
         write(current.copy(active = active, profiles = current.profiles + (target to current.profile(target).copy(apiKey = null))))
+        EmbeddingEndpointCooldown.GLOBAL.clear()
     }
 
     private fun loadStored(): StoredSettings {
@@ -399,6 +459,10 @@ class EncryptedConfigStore internal constructor(
         } else {
             rawDailyStepLimit
         }
+        val decodedEmbeddingBaseUrl = values["embeddingBaseUrl"]?.takeIf { it.isNotEmpty() }?.let(::decodeField).orEmpty()
+        val decodedEmbeddingApiKey = values["embeddingApiKey"]?.takeIf { it.isNotEmpty() }?.let(::decodeField).orEmpty()
+        val decodedEmbeddingReusePrimaryAuth = values["embeddingReusePrimaryAuth"]?.let { it == "true" }
+            ?: (decodedEmbeddingBaseUrl.isBlank() && decodedEmbeddingApiKey.isBlank())
         val active = CloudSettings(
             baseUrl = baseUrl,
             model = model,
@@ -448,6 +512,17 @@ class EncryptedConfigStore internal constructor(
                 ?: DEFAULT_GITHUB_OTA_REPO,
             githubOtaToken = values["githubOtaToken"]?.takeIf { it.isNotEmpty() }?.let(::decodeField),
             trajectoryCollectionEnabled = values["trajectoryCollectionEnabled"] != "false",
+            embeddingEnabled = values["embeddingEnabled"] == "true",
+            embeddingBaseUrl = decodedEmbeddingBaseUrl,
+            embeddingModel = values["embeddingModel"]?.takeIf { it.isNotEmpty() }?.let(::decodeField).orEmpty(),
+            embeddingApiKey = decodedEmbeddingApiKey,
+            embeddingTimeoutMs = values["embeddingTimeoutMs"]?.toIntOrNull()
+                ?.coerceIn(EmbeddingConfig.MIN_TIMEOUT_MS, EmbeddingConfig.MAX_TIMEOUT_MS)
+                ?: EmbeddingConfig.DEFAULT_TIMEOUT_MS,
+            embeddingMaxBatchSize = values["embeddingMaxBatchSize"]?.toIntOrNull()
+                ?.coerceIn(EmbeddingConfig.MIN_BATCH_SIZE, EmbeddingConfig.MAX_BATCH_SIZE)
+                ?: EmbeddingConfig.DEFAULT_MAX_BATCH_SIZE,
+            embeddingReusePrimaryAuth = decodedEmbeddingReusePrimaryAuth,
         )
         val profiles = ModelProviderPreset.entries.mapNotNull { provider ->
             val fields = values["profile.${provider.id}"]?.split(',') ?: return@mapNotNull null
@@ -504,6 +579,13 @@ class EncryptedConfigStore internal constructor(
         "githubOtaRepo=${encodeField(githubOtaRepo)}",
         "githubOtaToken=${githubOtaToken?.let(::encodeField).orEmpty()}",
         "trajectoryCollectionEnabled=$trajectoryCollectionEnabled",
+        "embeddingEnabled=$embeddingEnabled",
+        "embeddingReusePrimaryAuth=$embeddingReusePrimaryAuth",
+        "embeddingBaseUrl=${encodeField(embeddingBaseUrl.trim())}",
+        "embeddingModel=${encodeField(embeddingModel.trim())}",
+        "embeddingApiKey=${encodeField(embeddingApiKey.trim())}",
+        "embeddingTimeoutMs=${embeddingTimeoutMs.coerceIn(EmbeddingConfig.MIN_TIMEOUT_MS, EmbeddingConfig.MAX_TIMEOUT_MS)}",
+        "embeddingMaxBatchSize=${embeddingMaxBatchSize.coerceIn(EmbeddingConfig.MIN_BATCH_SIZE, EmbeddingConfig.MAX_BATCH_SIZE)}",
         "agyAcpBaseUrl=${encodeField(stored.agyAcp.baseUrl)}",
         "agyAcpToken=${encodeField(stored.agyAcp.token)}",
         "agyAcpEnabled=${stored.agyAcp.enabled}",

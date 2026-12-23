@@ -56,6 +56,10 @@ import org.mobileagent.v2.app.location.AndroidUserLocationProvider
 import org.mobileagent.v2.app.location.UserLocationProvider
 import org.mobileagent.v2.app.memory.AgentLessonStore
 import org.mobileagent.v2.app.memory.MemoryRuntimeModule
+import org.mobileagent.v2.app.rag.MemorySearchToolHandler
+import org.mobileagent.v2.app.rag.HostRagE1Invoker
+import org.mobileagent.v2.app.rag.HostRagE1Result
+import org.mobileagent.v2.app.rag.HostRagToolHandler
 import org.mobileagent.v2.app.mode1.Mode1RunState
 import org.mobileagent.v2.app.node.DefaultEmbeddedNodeClient
 import org.mobileagent.v2.app.office.OfficeMeetingRuntime
@@ -232,6 +236,8 @@ internal class RuntimeCoreAssembler(
                     poolModel ?: serviceRegistry.config.load().primaryModel.trim().takeIf { it.isNotEmpty() }
                 }.getOrNull()
             },
+            embeddingConfigProvider = { serviceRegistry.config.loadEmbeddingConfig() },
+            embeddingSettingsProvider = { serviceRegistry.config.load() },
         ).also(org.mobileagent.v2.app.memory.MemoryRuntimeLocator::register)
     }
     val knowledgeBase get() = memoryRuntime.knowledgeBase
@@ -286,7 +292,12 @@ internal class RuntimeCoreAssembler(
             },
             languageMode = { speechPreferences.languageMode() },
             soulProfile = { soulDocument.promptSummary() },
-            lessonMemory = { query -> memoryRuntime.lessonRecallContext(org.mobileagent.v2.app.memory.LessonScope.CHAT, queryText = query, limit = 3, charBudget = 900) },
+            lessonMemory = { query ->
+                val lessons = memoryRuntime.lessonRecallContext(
+                    org.mobileagent.v2.app.memory.LessonScope.CHAT, queryText = query, limit = 3, charBudget = 900,
+                )
+                memoryRuntime.combinedLessonAndHybridMemory(lessons, query) ?: ""
+            },
             capabilitySummaryProvider = { card, sid -> capabilitySummary(card, sid) },
         )
     }
@@ -667,6 +678,31 @@ internal class RuntimeCoreAssembler(
                     .getOrDefault("")
             },
             emergencyStopBus = EmergencyStopBus.GLOBAL,
+        )
+        val memorySearchHandler = MemorySearchToolHandler(
+            indexService = memoryRuntime.memoryRagIndexService,
+            coordinator = memoryRuntime.hybridMemoryRecallCoordinator,
+            providerProvider = memoryRuntime::currentEmbeddingProvider,
+        )
+        serviceRegistry.chatToolRegistry.register(
+            spec = MemorySearchToolHandler.SPEC,
+            availabilityCheck = { true },
+            executor = memorySearchHandler.executor(),
+        )
+        val hostRagSearchHandler = HostRagToolHandler(
+            invoker = HostRagE1Invoker { input ->
+                val provider = AbelHostCapabilityBridge.current()
+                    ?: return@HostRagE1Invoker HostRagE1Result.Unavailable(
+                        errorCode = "HOST_UNPAIRED",
+                        message = "尚未配对电脑主机",
+                    )
+                provider.invokeLocalRagSearch(input)
+            },
+        )
+        serviceRegistry.chatToolRegistry.register(
+            spec = HostRagToolHandler.SPEC,
+            availabilityCheck = { true },
+            executor = hostRagSearchHandler.executor(),
         )
         progressiveController.refresh()
         MarsDiagLog.autoReportHook = { entry -> feedbackRuntime.autoDiagnosticsReporter.observeDiagEntry(entry) }

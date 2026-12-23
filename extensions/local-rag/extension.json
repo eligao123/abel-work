@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "ext_id": "local-rag",
+  "version": "0.1.0",
+  "entrypoint": "local_rag.py",
+  "effect_tier": "gated",
+  "timeout_ms": 55000,
+  "capabilities": [],
+  "description": "Host-local incremental file index with FTS5 and loopback-only hybrid retrieval"
+}

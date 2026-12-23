@@ -1,10 +1,21 @@
 package org.mobileagent.v2.app.memory
 
 import org.mobileagent.v2.app.EmergencyStopBus
+import org.mobileagent.v2.app.EncryptedConfigStore
 import org.mobileagent.v2.app.chat.ChatMessageKind
 import org.mobileagent.v2.app.chat.SoulDocumentStore
 import org.mobileagent.v2.app.office.KnowledgeBaseStore
 import org.mobileagent.v2.app.orchestration.IntentClarifier
+import org.mobileagent.v2.app.rag.ByokHttpEmbeddingProvider
+import org.mobileagent.v2.app.rag.EmbeddingConfig
+import org.mobileagent.v2.app.rag.EmbeddingConfigResolver
+import org.mobileagent.v2.app.rag.EmbeddingProvider
+import org.mobileagent.v2.app.rag.EmbeddingResolution
+import org.mobileagent.v2.app.rag.UnavailableEmbeddingProvider
+import org.mobileagent.v2.app.rag.HybridMemoryRecallCoordinator
+import org.mobileagent.v2.app.rag.HybridRagStore
+import org.mobileagent.v2.app.rag.MemoryRagIndexService
+import org.mobileagent.v2.app.rag.RagSourceType
 import org.mobileagent.v2.app.skill.SqliteSkillRegistryStore
 import org.mobileagent.v2.app.voice.VoiceMemoryTurn
 import org.mobileagent.v2.app.voice.plugins.TtsVoiceBinding
@@ -39,10 +50,58 @@ internal class MemoryRuntimeModule(
     private val defaultMemoryNamespace: String = "ns_general",
     private val activeHostIdProvider: () -> String? = { null },
     private val activeModelIdProvider: () -> String? = { null },
+    private val embeddingConfigProvider: () -> EmbeddingConfig = { EmbeddingConfig() },
+    private val embeddingSettingsProvider: (() -> EncryptedConfigStore.CloudSettings)? = null,
 ) {
     val agentLessonStore: AgentLessonStore by lazy { AgentLessonStore(store) }
     val agentLessonDistiller: AgentLessonDistiller by lazy { AgentLessonDistiller() }
     val knowledgeBase: KnowledgeBaseStore by lazy { KnowledgeBaseStore(store) }
+    private val embeddingProviderLock = Any()
+    @Volatile private var cachedEmbeddingConfig: EmbeddingConfig? = null
+    @Volatile private var cachedEmbeddingProvider: EmbeddingProvider? = null
+    val hybridRagStore: HybridRagStore by lazy { HybridRagStore(store) }
+    val memoryRagIndexService: MemoryRagIndexService by lazy {
+        MemoryRagIndexService(store, hybridRagStore)
+    }
+    val hybridMemoryRecallCoordinator: HybridMemoryRecallCoordinator by lazy {
+        HybridMemoryRecallCoordinator(
+            indexService = memoryRagIndexService,
+            providerProvider = { currentEmbeddingProvider() },
+        )
+    }
+
+    /** Resolves primary-auth reuse / BYOK credentials and rebuilds the provider only on change. */
+    fun currentEmbeddingProvider(): EmbeddingProvider {
+        val resolution = runCatching {
+            embeddingSettingsProvider?.let { EmbeddingConfigResolver.resolve(it()) }
+                ?: EmbeddingConfigResolver.resolve(embeddingConfigProvider())
+        }.getOrElse { EmbeddingResolution.Unavailable(EmbeddingConfig(), "config_exception") }
+        when (resolution) {
+            is EmbeddingResolution.Unavailable -> return UnavailableEmbeddingProvider(resolution.config, resolution.reason)
+            is EmbeddingResolution.Ready -> {
+                val config = resolution.config
+                cachedEmbeddingProvider?.takeIf { cachedEmbeddingConfig == config }?.let { return it }
+                synchronized(embeddingProviderLock) {
+                    cachedEmbeddingProvider?.takeIf { cachedEmbeddingConfig == config }?.let { return it }
+                    val provider = ByokHttpEmbeddingProvider(config)
+                    cachedEmbeddingConfig = config
+                    cachedEmbeddingProvider = provider
+                    return provider
+                }
+            }
+        }
+    }
+
+    fun hybridMemoryRecall(
+        query: String,
+        topK: Int = HybridMemoryRecallCoordinator.MAX_TOP_K,
+        sourceTypes: Set<RagSourceType>? = null,
+    ): String = runCatching {
+        hybridMemoryRecallCoordinator.recallForPrompt(query, topK = topK, sourceTypes = sourceTypes)
+    }.getOrDefault("")
+
+    fun combinedLessonAndHybridMemory(lessons: String?, query: String, topK: Int = 3): String? =
+        HybridMemoryRecallCoordinator.composeLessonMemory(lessons, hybridMemoryRecall(query, topK = topK))
     val soulDocument: SoulDocumentStore by lazy {
         val registry = skillRegistryProvider()
         SoulDocumentStore(

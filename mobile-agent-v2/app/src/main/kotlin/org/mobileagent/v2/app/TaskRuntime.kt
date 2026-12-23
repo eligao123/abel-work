@@ -90,6 +90,8 @@ import org.mobileagent.v2.app.orchestration.OrchestrationRequest
 import org.mobileagent.v2.app.orchestration.OrchestrationTask
 import org.mobileagent.v2.app.voice.plugins.TtsVoiceBinding
 import org.mobileagent.v2.app.orchestration.SemanticRouteContext
+import org.mobileagent.v2.app.rag.HybridMemoryRecallCoordinator
+import org.mobileagent.v2.app.rag.PrimaryChatRagRecallHelper
 import org.mobileagent.v2.app.quant.CloudStrategyDiffGenerator
 import org.mobileagent.v2.app.quant.MkbStreamImporter
 import org.mobileagent.v2.app.quant.NativeQuantEngineGateway
@@ -320,6 +322,16 @@ internal class TaskRuntime private constructor(context: Context) {
         limit: Int = 4,
         charBudget: Int = 1_200,
     ): String = memoryRuntime.lessonRecallContext(scope, appPackage, queryText, limit, charBudget)
+
+    fun hybridMemoryRecall(query: String, topK: Int = HybridMemoryRecallCoordinator.MAX_TOP_K): String =
+        memoryRuntime.hybridMemoryRecall(query, topK = topK)
+
+    private val primaryChatRagRecall by lazy {
+        PrimaryChatRagRecallHelper(recall = { query, topK -> hybridMemoryRecall(query, topK) })
+    }
+
+    private fun combinedRecallMemory(lessons: String?, query: String): String? =
+        primaryChatRagRecall.recallForChat(query, lessons).takeIf { it.isNotBlank() }
 
     fun distillLessonAsync(observation: LessonObservation) = memoryRuntime.distillLessonAsync(observation)
 
@@ -611,6 +623,7 @@ internal class TaskRuntime private constructor(context: Context) {
                             val kbCtx = runCatching { knowledgeBase.buildPromptContext(goal) }.getOrNull()
                             val mergedResearch = listOfNotNull(webResearch?.text, kbCtx).joinToString("\n\n").ifBlank { null }
                             val lessons = lessonRecallContext(LessonScope.CHAT, queryText = goal, limit = 3, charBudget = 900)
+                            val combinedLessons = combinedRecallMemory(lessons, goal)
                             val reply = try {
                                 textConversation.reply(
                                     id, goal, { current() && currentTextTurn() }, history, spokenReply = false, onTextDelta = onDelta, attachment = attached,
@@ -618,7 +631,7 @@ internal class TaskRuntime private constructor(context: Context) {
                                     navigationGuide = navigationGuide,
                                     webResearch = mergedResearch, recentModuleActivity = activity, persona = persona,
                                     languageMode = speechPreferences.languageMode(),
-                                    lessonMemory = lessons.takeIf { it.isNotBlank() }, auditedTurn = scope?.turn,
+                                    lessonMemory = combinedLessons, auditedTurn = scope?.turn,
                                 )
                             } finally {
                                 if (scope != null && !scope.publishing) dropAuditedChat(sessionId, scope)
@@ -676,7 +689,7 @@ internal class TaskRuntime private constructor(context: Context) {
                             }
                             val kbCtx = runCatching { knowledgeBase.buildPromptContext(goal) }.getOrNull()
                             val mergedResearch = listOfNotNull(webResearch?.text, kbCtx).joinToString("\n\n").ifBlank { null }
-                            val mergedLessons = mergedVariantLessonMemory(goal, resolvedVariant)
+                            val mergedLessons = combinedRecallMemory(mergedVariantLessonMemory(goal, resolvedVariant), goal)
                             val reply = try {
                                 textConversation.reply(
                                     taskId = id,
@@ -936,12 +949,15 @@ internal class TaskRuntime private constructor(context: Context) {
             return OrchestrationDecision.DirectReply("远端受审工作站当前不可用，命令未提交。", zeroToken = true)
         }
         val web = sessionId?.let(::webResearchSnapshot)
+        val voiceLessons = lessonRecallContext(LessonScope.CHAT, queryText = text, limit = 3, charBudget = 900)
+        val combinedVoiceMemory = combinedRecallMemory(voiceLessons, text)
         val reply = try {
             textConversation.reply(
                 conversationTaskId, text, isCurrent, voiceOrchestrator.conversationMemory.snapshot(), onTextDelta = onDelta,
                 attachment = attachment, webResearch = web?.text,
                 recentModuleActivity = activityBoard.promptData(sessionId, web?.messageIds.orEmpty()),
-                persona = conversationPersona(), languageMode = speechPreferences.languageMode(), auditedTurn = scope?.turn,
+                persona = conversationPersona(), languageMode = speechPreferences.languageMode(),
+                lessonMemory = combinedVoiceMemory, auditedTurn = scope?.turn,
             )
         } finally {
             if (scope != null && !scope.publishing) dropAuditedChat(sessionId, scope)
@@ -977,7 +993,7 @@ internal class TaskRuntime private constructor(context: Context) {
             return OrchestrationDecision.DirectReply("远端受审工作站当前不可用，命令未提交。", zeroToken = true)
         }
         val web = sessionId?.let(::webResearchSnapshot)
-        val mergedLessons = mergedVariantLessonMemory(text, resolvedVariant)
+        val mergedLessons = combinedRecallMemory(mergedVariantLessonMemory(text, resolvedVariant), text)
         val reply = try {
             textConversation.reply(
                 taskId = conversationTaskId, utterance = text, isCurrentTurn = isCurrent,

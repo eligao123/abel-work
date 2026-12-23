@@ -6,6 +6,7 @@ import org.mobileagent.v2.app.fastbrain.PurchasePreparation
 import org.mobileagent.v2.app.chat.ChatAttachment
 import org.mobileagent.v2.app.orchestration.conversationIdentity
 import org.mobileagent.v2.app.orchestration.conversationUserContent
+import org.mobileagent.v2.app.rag.HybridMemoryRecallCoordinator
 
 import java.net.URI
 import java.util.Locale
@@ -996,7 +997,14 @@ object CloudSlowBrainProtocol {
             normalizeSingleLineSummary(capabilitiesSummary)?.let { append("CHANNELS ").appendLine(it) }
             append("INSTALLED_APPS ").appendLine(DeviceEnvironmentProfile.formatInstalledAppLabels(semanticAppLabels(installedApps)))
             if (generalProfile.isNotBlank()) append("SOUL_PROFILE ").appendLine(StrictJsonCodec.quote(generalProfile))
-            if (lessonMemory.isNotBlank()) append("LESSON_MEMORY\n").appendLine(lessonMemory.take(1_200))
+            val combinedMemory = HybridMemoryRecallCoordinator.splitCombinedMemory(lessonMemory)
+            if (combinedMemory.lessons.isNotBlank()) append("LESSON_MEMORY\n").appendLine(combinedMemory.lessons.take(1_200))
+            val safeHybridRecall = HybridMemoryRecallCoordinator.fitFormattedRecallToBudget(
+                combinedMemory.hybridRecall, HybridMemoryRecallCoordinator.MAX_CONTEXT_CHARS,
+            )
+            if (safeHybridRecall.isNotBlank()) {
+                append("${HybridMemoryRecallCoordinator.BLOCK_NAME}\n").appendLine(safeHybridRecall)
+            }
             append("UTTERANCE\n").append(utterance)
         }
         val correction = when (correctionField) {
@@ -1227,8 +1235,17 @@ object CloudSlowBrainProtocol {
             recentModuleActivity?.text?.takeIf(String::isNotBlank)?.let { activity ->
                 append(",{\"role\":\"user\",\"content\":").append(quote(activity.take(PromptBudgetPolicy.ACTIVITY_CHARS).trimEnd(Char::isHighSurrogate))).append('}')
             }
-            lessonMemory?.takeIf(String::isNotBlank)?.let { lessons ->
+            val combinedLessonMemory = HybridMemoryRecallCoordinator.splitCombinedMemory(lessonMemory)
+            combinedLessonMemory.lessons.takeIf(String::isNotBlank)?.let { lessons ->
                 append(",{\"role\":\"user\",\"content\":").append(quote("LOCAL_LESSON_MEMORY\n${lessons.take(1_200)}")).append('}')
+            }
+            val safeHybridRecall = HybridMemoryRecallCoordinator.fitFormattedRecallToBudget(
+                combinedLessonMemory.hybridRecall, HybridMemoryRecallCoordinator.MAX_CONTEXT_CHARS,
+            )
+            if (safeHybridRecall.isNotBlank()) {
+                append(",{\"role\":\"user\",\"content\":").append(
+                    quote("${HybridMemoryRecallCoordinator.BLOCK_NAME}\n$safeHybridRecall"),
+                ).append('}')
             }
             localTeachingPlaybook?.takeIf {
                 it.startsWith(GuiTeachingRecall.GUIDANCE) && it.length <= GuiTeachingRecall.MAX_CHARS

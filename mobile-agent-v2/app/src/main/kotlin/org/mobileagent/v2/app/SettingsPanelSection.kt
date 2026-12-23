@@ -74,6 +74,7 @@ import org.mobileagent.v2.app.remote.tunnel.AbelWorkTunnelUiState
 import org.mobileagent.v2.app.ui.input.DynamicIslandConfig
 import org.mobileagent.v2.app.ui.input.KeyBindingAction
 import org.mobileagent.v2.app.ui.input.MarsControlPrefsStore
+import org.mobileagent.v2.app.ui.settings.EmbeddingSettingsCard
 import org.mobileagent.v2.app.ui.input.MarsSettingsLayoutState
 import org.mobileagent.v2.app.ui.input.MarsSettingsOptions
 import org.mobileagent.v2.app.ui.input.MarsSettingsSection
@@ -2181,6 +2182,20 @@ internal class SettingsPanelSection(
             modelActions += effortRow
         }
         addView(modelCard, cardLayout())
+
+        val embeddingCard = EmbeddingSettingsCard(
+            context = activity,
+            palette = palette,
+            runBackground = runtime::runIo,
+            postMain = { task -> mainHandler.post { task() } },
+            isUiAlive = { !activity.isDestroyed && !activity.isFinishing },
+            loadConfig = { runtime.config.loadEmbeddingConfig() },
+            saveConfig = { config ->
+                runtime.config.updateEmbeddingConfig(config).embeddingApiKey.isNotBlank()
+            },
+        )
+        addView(embeddingCard, cardLayout())
+        cardsForBuildingSection() += embeddingCard
 
         val poolCard = buildModelPoolSection()
         modelPoolCard = poolCard

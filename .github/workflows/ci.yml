@@ -49,6 +49,23 @@ jobs:
       - name: Run DesktopEye unit tests
         run: python3 -m unittest discover -s extensions/desktop-eye/tests -v
 
+  local-rag-tests:
+    name: LocalRAG Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run LocalRAG unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s extensions/local-rag -p "test_*.py" -v
+
   android-public-beta-tests:
     name: Android publicBeta unit tests
     runs-on: ubuntu-latest

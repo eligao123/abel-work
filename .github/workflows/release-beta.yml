@@ -214,6 +214,16 @@ jobs:
           tar -czf dist/desktop-eye-v0.1.0.tar.gz -C extensions desktop-eye
           test -s dist/desktop-eye-v0.1.0.tar.gz
 
+      - name: Package LocalRAG extension
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -czf dist/local-rag-v0.1.0.tar.gz \
+            --exclude='__pycache__' --exclude='*/__pycache__' --exclude='*/__pycache__/*' \
+            --exclude='*.pyc' --exclude='*.pyo' --exclude='*.db' \
+            -C extensions local-rag
+          test -s dist/local-rag-v0.1.0.tar.gz
+
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
@@ -285,11 +295,13 @@ jobs:
           test -s "dist/${apk}"
           test -s dist/abel-hostd-linux-x86_64.tar.gz
           test -s dist/desktop-eye-v0.1.0.tar.gz
+          test -s dist/local-rag-v0.1.0.tar.gz
           (
             cd dist
             sha256sum \
               abel-hostd-linux-x86_64.tar.gz \
               desktop-eye-v0.1.0.tar.gz \
+              local-rag-v0.1.0.tar.gz \
               "${apk}" > SHA256SUMS.txt
           )
           python3 - <<'PY'
@@ -343,6 +355,7 @@ jobs:
           - Android APK: abel-work-${TAG}-arm64.apk (applicationId work.abel.beta)
           - Linux host: abel-hostd-linux-x86_64.tar.gz
           - Optional extension: desktop-eye-v0.1.0.tar.gz
+          - Optional extension: local-rag-v0.1.0.tar.gz
           - OTA manifest: ota-manifest.json (flavor public-beta, channel release, tag ota-public-beta-release)
           - Checksums: SHA256SUMS.txt
 

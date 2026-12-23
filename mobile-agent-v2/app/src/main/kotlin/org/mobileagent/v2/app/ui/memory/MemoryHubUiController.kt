@@ -3,6 +3,7 @@ package org.mobileagent.v2.app.ui.memory
 import android.app.AlertDialog
 import android.content.Context
 import android.os.Handler
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import org.mobileagent.v2.app.MainDialogHost
 import org.mobileagent.v2.app.TaskRuntime
@@ -16,6 +17,7 @@ import org.mobileagent.v2.app.memory.WorkstreamDraft
 import org.mobileagent.v2.app.memory.WorkstreamState
 import org.mobileagent.v2.app.memory.WorkstreamStatus
 import org.mobileagent.v2.app.memory.WorkstreamWriteResult
+import org.mobileagent.v2.app.rag.MemoryRagSearchController
 import org.mobileagent.v2.app.ui.widget.MarsSoulArchiveView
 
 internal interface MemoryHubUiHost {
@@ -244,9 +246,33 @@ internal class MemoryHubUiController(
             workstreamCallbacks = workstreamCallbacks,
             handoffContent = handoffView,
         )
+        val searchSection = MemoryRagSearchSection(
+            context = context,
+            palette = palette,
+            searchRunner = { query ->
+                val module = currentModule() ?: error("memory runtime unavailable")
+                module.memoryRagIndexService.search(
+                    query = query,
+                    provider = module.currentEmbeddingProvider(),
+                    topK = MemoryRagSearchController.DEFAULT_TOP_K,
+                )
+            },
+            syncRunner = {
+                val module = currentModule() ?: error("memory runtime unavailable")
+                module.memoryRagIndexService.syncIndex(provider = module.currentEmbeddingProvider())
+            },
+            runBackground = { task -> runtime.runChatIo(task) },
+            postMain = { task -> mainHandler.post { task() } },
+            isUiAlive = { host.isUiAlive() && hubDialog?.isShowing == true },
+        )
+        val hubContent = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(searchSection, LinearLayout.LayoutParams(-1, -2))
+            addView(view, LinearLayout.LayoutParams(-1, -2))
+        }
         val dialog = dialogHost.panelDialog()
             .setTitle("记忆中枢")
-            .setView(ScrollView(context).apply { addView(view) })
+            .setView(ScrollView(context).apply { addView(hubContent) })
             .setPositiveButton("关闭", null)
         hubView = view
         hubDialog = dialogHost.showThemed(dialog, onDismiss = {

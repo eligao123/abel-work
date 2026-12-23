@@ -1,5 +1,7 @@
 package org.mobileagent.v2.app.remote.tunnel
 
+import org.mobileagent.v2.app.rag.HostRagE1Result
+import org.mobileagent.v2.app.rag.HostRagToolHandler
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CopyOnWriteArrayList
@@ -57,6 +59,11 @@ internal fun redactFeedbackText(raw: String): String = raw
 internal interface AbelHostCapabilityProvider {
     fun inspectPairedHost(): AbelHostInspectionSummary?
     fun activeHostId(): String? = null
+    fun invokeLocalRagSearch(input: Map<String, Any?>): HostRagE1Result =
+        HostRagE1Result.Unavailable(
+            errorCode = "HOST_CHANNEL_UNAVAILABLE",
+            message = "宿主机 E1 通道暂不可用",
+        )
 }
 
 /** Process-local wiring point between MainActivity's paired-host controller and the orchestrator. */
@@ -327,6 +334,11 @@ internal class AbelChatHostJobCoordinator(
         nowMs = nowMs,
         requestIdPrefix = "abel-chat-job",
     )
+    private val hostRagExtensionClient = AbelHostExtensionClient(
+        tunnelClient = tunnelClient,
+        nowMs = nowMs,
+        requestIdPrefix = "abel-host-rag",
+    )
 
     @Volatile
     private var closed: Boolean = false
@@ -564,6 +576,102 @@ internal class AbelChatHostJobCoordinator(
                 manifest = manifest,
                 doctor = doctor,
                 pendingCount = hostJobUiController.state.pendingCount,
+            )
+        }
+    }
+
+    /**
+     * Host E1 bridge for host_rag_search. The local-rag extension is gated; without an explicit
+     * user approval/preview token this returns a structured pending state and never auto-approves.
+     */
+    override fun invokeLocalRagSearch(input: JSONObject): HostRagE1Result {
+        val host = resolvePairedHostId()
+            ?: return HostRagE1Result.Unavailable(
+                errorCode = "HOST_UNPAIRED",
+                message = "尚未配对电脑主机，请先在设置中完成配对后再试。",
+            )
+        return try {
+            val manifest = executeSerialized { jobClient.fetchHostManifest(host) }
+            val extension = manifest.extensions.firstOrNull { it.extId == HostRagToolHandler.EXT_ID_LOCAL_RAG }
+                ?: return HostRagE1Result.Unavailable(
+                    errorCode = "EXT_NOT_INSTALLED",
+                    message = "电脑主机尚未安装 local-rag 扩展。",
+                )
+            when (EffectTier.fromWire(extension.effectTier) ?: EffectTier.GATED) {
+                EffectTier.GATED -> HostRagE1Result.PendingApproval(
+                    "local-rag 检索属于受控扩展操作（gated），需用户确认审批后执行。",
+                )
+                EffectTier.DRY_RUN -> HostRagE1Result.PendingApproval(
+                    "local-rag 检索需要完成预览审批后执行。",
+                )
+                EffectTier.READ_ONLY -> {
+                    val result = hostRagExtensionClient.invokeExtension(
+                        hostNodeId = host,
+                        extId = extension.extId,
+                        input = input,
+                        previewToken = null,
+                        effectTier = EffectTier.READ_ONLY,
+                    )
+                    when {
+                        !result.ok -> HostRagE1Result.Failed(
+                            errorCode = "EXT_EXEC_FAILED",
+                            message = "电脑主机未能完成 local-rag 检索。",
+                        )
+                        result.exitCode != 0 -> HostRagE1Result.Failed(
+                            errorCode = "EXT_EXIT_${result.exitCode.coerceAtLeast(0)}",
+                            message = "电脑主机 local-rag 扩展返回非零退出码。",
+                            exitCode = result.exitCode,
+                        )
+                        else -> HostRagE1Result.Success(
+                            output = result.output,
+                            exitCode = result.exitCode,
+                        )
+                    }
+                }
+            }
+        } catch (e: AbelTunnelException) {
+            when (e.errorCode) {
+                AbelTunnelErrors.PREVIEW_TOKEN_REQUIRED,
+                AbelTunnelErrors.PREVIEW_MISMATCH,
+                -> HostRagE1Result.PendingApproval("宿主机 local-rag 扩展需要审批确认后才能检索。")
+                AbelExtensionErrors.EXT_NOT_FOUND,
+                AbelExtensionErrors.EXT_INVALID,
+                AbelExtensionErrors.EXT_INTEGRITY_FAILED,
+                -> HostRagE1Result.Unavailable(
+                    errorCode = "EXT_NOT_INSTALLED",
+                    message = "电脑主机 local-rag 扩展不可用。",
+                )
+                AbelTunnelErrors.PEER_UNAUTHORIZED,
+                AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                AbelTunnelErrors.CONNECT_TIMEOUT,
+                AbelTunnelErrors.STREAM_RESET,
+                AbelTunnelErrors.STALE_CONNECTION,
+                AbelTunnelErrors.BACKEND_NOT_LINKED,
+                -> HostRagE1Result.Unavailable(
+                    errorCode = e.errorCode,
+                    message = "暂时无法连接电脑主机，请检查网络后重试。",
+                )
+                AbelTunnelErrors.CANCELLED,
+                AbelTunnelErrors.ESTOP_TRIGGERED,
+                -> HostRagE1Result.Denied(
+                    errorCode = e.errorCode,
+                    message = "检索已中止，未执行 local-rag。",
+                )
+                else -> HostRagE1Result.Failed(
+                    errorCode = e.errorCode,
+                    message = "宿主机 local-rag 检索失败。",
+                )
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            HostRagE1Result.Unavailable(
+                errorCode = "CANCELLED",
+                message = "检索已取消。",
+            )
+        } catch (_: Exception) {
+            HostRagE1Result.Unavailable(
+                errorCode = "TRANSPORT_UNAVAILABLE",
+                message = "暂时无法连接电脑主机，请稍后重试。",
             )
         }
     }
