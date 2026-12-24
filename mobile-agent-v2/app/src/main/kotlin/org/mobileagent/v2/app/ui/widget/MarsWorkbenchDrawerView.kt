@@ -7,7 +7,9 @@ import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.provider.Settings
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -16,6 +18,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -50,14 +53,14 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
     private val headerArea = LinearLayout(context)
     private val headerTitle = TextView(context)
     private val headerSubtitle = TextView(context)
-    private val closeButton = TextView(context)
+    private val closeButton = ImageView(context)
     private val orbitBadge = HorizonMiniOrbitBadgeView(context)
     private val bodyScroll = ScrollView(context)
     private val bodyContent = LinearLayout(context)
     private val sessionsTitle = TextView(context)
     private val searchInput = EditText(context)
     private val searchButton = TextView(context)
-    private val clearSearchButton = TextView(context)
+    private val clearSearchButton = ImageView(context)
     private val searchResultsBox = LinearLayout(context)
     private val newSessionButton = TextView(context)
     private val groupModeToggle = TextView(context)
@@ -109,7 +112,7 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         // drawer inset-free avoids double padding while its three regions stay inside the safe area.
         drawerPanel.apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(12), dp(12), dp(12), dp(16))
         }
 
         headerArea.apply {
@@ -140,23 +143,23 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) },
         )
         closeButton.apply {
-            text = ""
             contentDescription = "关闭侧边栏"
-            setTouchTarget(22f)
-            gravity = Gravity.CENTER
+            scaleType = ImageView.ScaleType.CENTER
+            minimumWidth = touchSize
+            minimumHeight = touchSize
             setOnClickListener { close() }
         }
         headerTopRow.addView(orbitBadge, LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8) })
         headerTopRow.addView(titleColumn, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         headerTopRow.addView(
             closeButton,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) },
+            LinearLayout.LayoutParams(touchSize, touchSize).apply { marginStart = dp(8) },
         )
         headerArea.addView(headerTopRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         newSessionButton.apply {
-            text = "新建对话"
-            compoundDrawablePadding = dp(4)
+            text = "+ 新建对话"
+            contentDescription = "新建对话"
             setTouchTarget(MarsType.CAPTION_SP)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -206,6 +209,13 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
                 } else false
             }
         }
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                clearSearchButton.visibility = if (s.isNullOrBlank()) View.GONE else View.VISIBLE
+            }
+        })
         searchButton.apply {
             text = "搜索"
             setTouchTarget(MarsType.CAPTION_SP)
@@ -215,10 +225,11 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
             setOnClickListener { submitSearch() }
         }
         clearSearchButton.apply {
-            text = ""
             contentDescription = "清除搜索"
-            setTouchTarget(22f)
-            gravity = Gravity.CENTER
+            scaleType = ImageView.ScaleType.CENTER
+            minimumWidth = touchSize
+            minimumHeight = touchSize
+            visibility = View.GONE
             setOnClickListener {
                 searchInput.text.clear()
                 submitSearch()
@@ -226,7 +237,7 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         }
         searchButton.visibility = View.GONE
         searchRow.addView(searchInput, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        searchRow.addView(clearSearchButton, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        searchRow.addView(clearSearchButton, LinearLayout.LayoutParams(touchSize, touchSize))
         searchRow.addView(searchButton, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         bodyContent.addView(searchRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
@@ -250,7 +261,10 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
             text = "按分类"
             setTouchTarget(MarsType.BADGE_SP)
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            maxLines = 1
+            isSingleLine = true
+            setPadding(dp(14), 0, dp(14), 0)
+            background = MarsDrawables.matteCapsule(context, palette.surfaceContainer, palette.borderSubtle, 0.85f)
             setOnClickListener {
                 groupByTopic = !groupByTopic
                 renderSessions(lastSessions, lastActiveSessionId)
@@ -415,9 +429,7 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         orbitBadge.applyPalette(next)
         headerTitle.setTextColor(next.textPrimary)
         headerSubtitle.setTextColor(next.textSecondary)
-        closeButton.setTextColor(next.textPrimary)
-        closeButton.setCompoundDrawables(null, null, null, null)
-        closeButton.setCompoundDrawablesRelative(context.marsIcon(R.drawable.horizon_close, next.textPrimary, 18), null, null, null)
+        closeButton.setImageDrawable(context.marsIcon(R.drawable.horizon_close, next.textPrimary, 18))
         closeButton.background = MarsDrawables.matteCapsule(context, next.surfaceContainer, next.borderSubtle, 0.85f)
         sessionsTitle.setTextColor(next.textSecondary)
         dockSectionTitle.setTextColor(next.textSecondary)
@@ -427,13 +439,11 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         )
         searchInput.compoundDrawablePadding = dp(8)
         searchButton.setTextColor(next.inkPrimary)
-        clearSearchButton.setTextColor(next.textPrimary)
-        clearSearchButton.setCompoundDrawablesRelative(context.marsIcon(R.drawable.horizon_close, next.textSecondary, 18), null, null, null)
+        clearSearchButton.setImageDrawable(context.marsIcon(R.drawable.horizon_close, next.textSecondary, 18))
         groupModeToggle.setTextColor(next.textSecondary)
         groupModeToggle.background = MarsDrawables.matteCapsule(context, next.surfaceContainer, next.borderSubtle, 0.85f)
         newSessionButton.setTextColor(next.textPrimary)
         newSessionButton.background = MarsDrawables.matteCapsule(context, next.primaryActionFill, next.borderSubtle, 0.85f)
-        newSessionButton.setCompoundDrawablesRelative(context.marsIcon(R.drawable.ic_mars_plus, next.textPrimary, 16), null, null, null)
         themeSegment.applyPalette(next)
         if (sessionListBox.childCount != 0) {
             renderSessions(lastSessions, lastActiveSessionId)

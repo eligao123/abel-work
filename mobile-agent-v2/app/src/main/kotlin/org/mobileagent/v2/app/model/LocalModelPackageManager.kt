@@ -4,6 +4,7 @@ import android.content.Context
 import org.mobileagent.v2.app.ui.input.MarsControlPrefsStore
 import org.mobileagent.v2.app.voice.plugins.ApprovalVoicePackContract
 import org.mobileagent.v2.kernel.StrictJsonCodec
+import org.mobileagent.v2.kernel.StrictJsonCodec.JsonNumber
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -23,15 +24,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
 
+private fun LocalModelCategory.requiresStrictRemoteChecksum(): Boolean =
+    this == LocalModelCategory.EMBEDDING ||
+        this == LocalModelCategory.OFFLINE_LLM ||
+        this == LocalModelCategory.KNOWLEDGE_BASE
+
 data class ActiveLocalModelIds(
     val voiceprintModelId: String? = null,
     val asrModelId: String? = null,
+    val offlineLlmModelId: String? = null,
 )
 
 data class RemoteStreamResponse(
     val inputStream: InputStream,
     val contentLength: Long = -1L,
+    val statusCode: Int = 200,
 ) : AutoCloseable {
+    val httpStatus: Int get() = statusCode
+
     override fun close() = inputStream.close()
 }
 
@@ -86,11 +96,31 @@ data class InstalledLocalModel(
     fun file(name: String): File = File(directory, name)
 }
 
+data class InstalledEmbeddingModelFiles(
+    val modelId: String,
+    val modelFile: File,
+    val vocabFile: File,
+    val dimension: Int = 512,
+    val maxSequenceLength: Int = 512,
+    val poolingMode: Int = POOLING_CLS,
+    val totalBytes: Long = 0L,
+) {
+    companion object {
+        const val POOLING_CLS = 0
+        const val POOLING_MEAN = 1
+        const val MIN_DIMENSION = 1
+        const val MAX_DIMENSION = 8192
+        const val MIN_SEQUENCE_LENGTH = 2
+        const val MAX_SEQUENCE_LENGTH = 512
+    }
+}
+
 data class LocalModelPackageSnapshot(
     val activeVoiceprintModelId: String?,
     val activeAsrModelId: String?,
     val states: Map<String, LocalModelInstallState>,
     val manifest: LocalModelManifest,
+    val activeOfflineLlmModelId: String? = null,
 ) {
     fun stateOf(modelId: String): LocalModelInstallState =
         states[modelId] ?: LocalModelInstallState.NotInstalled
@@ -98,6 +128,9 @@ data class LocalModelPackageSnapshot(
     fun activeIdFor(category: LocalModelCategory): String? = when (category) {
         LocalModelCategory.VOICEPRINT -> activeVoiceprintModelId
         LocalModelCategory.ASR -> activeAsrModelId
+        LocalModelCategory.OFFLINE_LLM -> activeOfflineLlmModelId
+        LocalModelCategory.EMBEDDING -> null
+        LocalModelCategory.KNOWLEDGE_BASE -> null
     }
 
     fun isInstalled(modelId: String): Boolean =
@@ -122,12 +155,13 @@ class LocalModelPackageManager internal constructor(
     private val marsOpsBaseUrlProvider: () -> String? = { null },
     private val customMirrorPrefixProvider: () -> String? = { null },
     private val legacyOfflineAsrRoot: File? = null,
-    private val remoteStreamOpener: (String) -> RemoteStreamResponse = ::openHttpRemoteStream,
+    private val remoteStreamOpener: ((String) -> RemoteStreamResponse)? = null,
     private val manifestFetcher: (String) -> String = ::fetchHttpText,
     private val executor: Executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "mars-local-model-pkg").apply { isDaemon = true }
     },
     private val onBeforeModelMutated: (LocalModelCategory, String) -> Unit = { _, _ -> },
+    private val resumableStreamOpener: ((String, Long) -> RemoteStreamResponse)? = null,
 ) {
     constructor(
         context: Context,
@@ -144,6 +178,7 @@ class LocalModelPackageManager internal constructor(
             ActiveLocalModelIds(
                 voiceprintModelId = offlineAsr.activeVoiceprintModelId,
                 asrModelId = offlineAsr.activePackId,
+                offlineLlmModelId = offlineAsr.activeOfflineLlmModelId,
             )
         },
         saveActiveIds = { ids ->
@@ -155,6 +190,7 @@ class LocalModelPackageManager internal constructor(
                     offlineAsr = current.offlineAsr.copy(
                         activeVoiceprintModelId = ids.voiceprintModelId,
                         activePackId = ids.asrModelId,
+                        activeOfflineLlmModelId = ids.offlineLlmModelId,
                     ).normalized(),
                 ),
             )
@@ -171,7 +207,18 @@ class LocalModelPackageManager internal constructor(
     private val cancelFlags = mutableMapOf<String, AtomicBoolean>()
     private val tempNonce = AtomicLong(0L)
     @Volatile
-    private var currentManifest: LocalModelManifest = initialManifest
+    private var currentManifest: LocalModelManifest = loadInitialManifest(initialManifest)
+
+    private fun manifestCacheFile(): File = File(storageRoot, REMOTE_MANIFEST_CACHE_FILE)
+
+    private fun loadInitialManifest(base: LocalModelManifest): LocalModelManifest {
+        val cache = manifestCacheFile()
+        if (!cache.isFile || cache.length() <= 0L || cache.length() > MAX_MANIFEST_BYTES.toLong()) return base
+        return runCatching {
+            val cached = LocalModelManifest.parseJson(cache.readText(StandardCharsets.UTF_8))
+            LocalModelManifest.merge(base, cached)
+        }.getOrElse { base }
+    }
 
     fun manifest(): LocalModelManifest = currentManifest
 
@@ -209,6 +256,68 @@ class LocalModelPackageManager internal constructor(
         }
     }
 
+    fun refreshManifestFromRemoteAsync(
+        catalogUrl: String = DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL,
+        pinnedPublicKeySpkiB64: String? = ModelCatalogVerifier.OFFICIAL_PUBLIC_KEY_SPKI_B64,
+        allowUnsignedCustom: Boolean = false,
+        onDone: (Result<LocalModelManifest>) -> Unit = {},
+    ) {
+        executor.execute {
+            val result = runCatching {
+                val cleanUrl = catalogUrl.trim()
+                ModelCatalogVerifier.validateRemoteCatalogUrl(cleanUrl)
+                val json = manifestFetcher(cleanUrl)
+                if (json.toByteArray(StandardCharsets.UTF_8).size > MAX_MANIFEST_BYTES) {
+                    throw LocalModelPackageException(LocalModelErrorCode.INVALID_MODEL, "模型清单体积超出限制")
+                }
+                val remote = LocalModelManifest.parseJson(json)
+                val trustState = ModelCatalogVerifier.verifyRemoteCatalog(
+                    url = cleanUrl,
+                    manifest = remote,
+                    cachedRevision = currentManifest.catalogRevision,
+                    pinnedPublicKeySpkiB64 = pinnedPublicKeySpkiB64,
+                    allowUnsignedCustom = allowUnsignedCustom,
+                )
+                val merged = LocalModelManifest.merge(DefaultLocalModelManifest.MANIFEST, remote).copy(
+                    trustSource = trustState.name,
+                )
+                persistRemoteManifestCacheAtomically(merged)
+                currentManifest = merged
+                merged
+            }
+            if (result.isSuccess) notifyListeners()
+            onDone(result)
+        }
+    }
+
+    private fun persistRemoteManifestCacheAtomically(manifest: LocalModelManifest) {
+        val cache = manifestCacheFile()
+        val parent = cache.parentFile ?: throw LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "无法定位模型目录缓存目录")
+        if (!parent.exists() && !parent.mkdirs()) {
+            throw LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "无法创建模型目录缓存目录")
+        }
+        val bytes = manifest.toJson().toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size > MAX_MANIFEST_BYTES) {
+            throw LocalModelPackageException(LocalModelErrorCode.INVALID_MODEL, "模型清单体积超出限制")
+        }
+        val temp = File(parent, ".${cache.name}.tmp")
+        try {
+            FileOutputStream(temp).use { out ->
+                out.write(bytes)
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+            if (!temp.renameTo(cache)) {
+                cache.delete()
+                if (!temp.renameTo(cache)) {
+                    throw LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "无法原子写入模型目录缓存")
+                }
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
+
     fun snapshot(): LocalModelPackageSnapshot {
         val manifestSnapshot = currentManifest
         val consistentActive = resolveConsistentActiveIds(manifestSnapshot)
@@ -223,6 +332,7 @@ class LocalModelPackageManager internal constructor(
             activeAsrModelId = consistentActive.asrModelId,
             states = states,
             manifest = manifestSnapshot,
+            activeOfflineLlmModelId = consistentActive.offlineLlmModelId,
         )
     }
 
@@ -236,6 +346,9 @@ class LocalModelPackageManager internal constructor(
         val activeId = when (category) {
             LocalModelCategory.VOICEPRINT -> activeIds.voiceprintModelId
             LocalModelCategory.ASR -> activeIds.asrModelId
+            LocalModelCategory.OFFLINE_LLM -> activeIds.offlineLlmModelId
+            LocalModelCategory.EMBEDDING -> null
+            LocalModelCategory.KNOWLEDGE_BASE -> null
         } ?: return null
         return installedModel(category, activeId)
     }
@@ -247,11 +360,19 @@ class LocalModelPackageManager internal constructor(
         val updated = when (category) {
             LocalModelCategory.VOICEPRINT -> if (current.voiceprintModelId == item.modelId) current else current.copy(voiceprintModelId = item.modelId)
             LocalModelCategory.ASR -> if (current.asrModelId == item.modelId) current else current.copy(asrModelId = item.modelId)
+            LocalModelCategory.OFFLINE_LLM -> if (current.offlineLlmModelId == item.modelId) current else current.copy(offlineLlmModelId = item.modelId)
+            LocalModelCategory.EMBEDDING -> current
+            LocalModelCategory.KNOWLEDGE_BASE -> current
         }
         if (updated != current) {
-            onBeforeModelMutated(category, current.let {
-                if (category == LocalModelCategory.VOICEPRINT) it.voiceprintModelId else it.asrModelId
-            } ?: item.modelId)
+            val previous = when (category) {
+                LocalModelCategory.VOICEPRINT -> current.voiceprintModelId
+                LocalModelCategory.ASR -> current.asrModelId
+                LocalModelCategory.OFFLINE_LLM -> current.offlineLlmModelId
+                LocalModelCategory.EMBEDDING -> null
+                LocalModelCategory.KNOWLEDGE_BASE -> null
+            }
+            onBeforeModelMutated(category, previous ?: item.modelId)
             saveActiveIds(updated)
         }
         notifyListeners()
@@ -325,6 +446,7 @@ class LocalModelPackageManager internal constructor(
         cancelFlag: AtomicBoolean = AtomicBoolean(false),
         onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int) -> Unit = { _, _, _ -> },
     ): InstalledLocalModel {
+        requireEmbeddingRemoteChecksums(item)
         val tmpDir = File(storageRoot, ".tmp")
         if (!tmpDir.exists() && !tmpDir.mkdirs()) {
             throw LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "无法创建模型临时目录")
@@ -478,7 +600,7 @@ class LocalModelPackageManager internal constructor(
                     out.write(buffer, 0, read)
                 }
             }
-            if (enforceArchiveSha256 && item.sha256.isNotBlank()) {
+            if ((enforceArchiveSha256 || item.category.requiresStrictRemoteChecksum()) && item.sha256.isNotBlank()) {
                 val sha = computeSha256(tempZip)
                 if (!item.matchesDigest(sha)) {
                     tempZip.delete()
@@ -486,7 +608,9 @@ class LocalModelPackageManager internal constructor(
                 }
             }
             extractZipToStaging(item, tempZip, staging)
-            verifyStagingEntryFiles(item, staging, verifyArtifacts = false)
+            val verifyArtifacts = item.sha256.isBlank() || (item.category.requiresStrictRemoteChecksum() &&
+                item.fileArtifacts.any { it.sha256.isNotBlank() })
+            verifyStagingEntryFiles(item, staging, verifyArtifacts = verifyArtifacts)
             val installed = promoteStagingToInstalled(item, staging)
             if (autoActivate) {
                 persistActiveOnInstall(item.category, item.modelId, forceActivate = true)
@@ -497,6 +621,151 @@ class LocalModelPackageManager internal constructor(
         } finally {
             tempZip.delete()
             staging.deleteRecursively()
+        }
+    }
+
+    fun importSingleFileAsync(
+        category: LocalModelCategory,
+        modelId: String,
+        openFileStream: () -> InputStream?,
+        autoActivate: Boolean = true,
+        onDone: (Result<InstalledLocalModel>) -> Unit = {},
+    ) {
+        val item = currentManifest.find(category, modelId) ?: run {
+            onDone(Result.failure(LocalModelPackageException(LocalModelErrorCode.INVALID_MODEL, "未知模型：$modelId")))
+            return
+        }
+        runImportSingleFileAsync(item, openFileStream, autoActivate, onDone)
+    }
+
+    fun importSingleFileAsync(
+        item: LocalModelPackageItem,
+        openFileStream: () -> InputStream?,
+        autoActivate: Boolean = true,
+        onDone: (Result<InstalledLocalModel>) -> Unit = {},
+    ) {
+        runImportSingleFileAsync(item, openFileStream, autoActivate, onDone)
+    }
+
+    private fun runImportSingleFileAsync(
+        item: LocalModelPackageItem,
+        openFileStream: () -> InputStream?,
+        autoActivate: Boolean,
+        onDone: (Result<InstalledLocalModel>) -> Unit,
+    ) {
+        synchronized(stateLock) {
+            val current = transientStates[item.modelId]
+            if (current is LocalModelInstallState.Downloading || current is LocalModelInstallState.Verifying) {
+                onDone(Result.failure(LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "当前模型正在处理中")))
+                return
+            }
+            transientStates[item.modelId] = LocalModelInstallState.Verifying
+        }
+        notifyListeners()
+        executor.execute {
+            val result = runCatching {
+                val stream = openFileStream()
+                    ?: throw LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "无法读取所选模型文件")
+                stream.use { importSingleFileBlocking(item, it, autoActivate = autoActivate) }
+            }
+            synchronized(stateLock) {
+                transientStates.remove(item.modelId)
+                result.exceptionOrNull()?.let { err ->
+                    val code = (err as? LocalModelPackageException)?.code ?: LocalModelErrorCode.IO_ERROR
+                    transientStates[item.modelId] = LocalModelInstallState.Error(code, (err.message ?: "导入失败").take(120))
+                }
+            }
+            notifyListeners()
+            onDone(result)
+        }
+    }
+
+    fun importSingleFileBlocking(
+        item: LocalModelPackageItem,
+        source: InputStream,
+        autoActivate: Boolean = true,
+    ): InstalledLocalModel {
+        val entryName = item.entryFiles.singleOrNull()
+            ?: throw LocalModelPackageException(
+                LocalModelErrorCode.INVALID_MODEL,
+                "单文件导入仅支持单入口模型（${item.modelId}）",
+            )
+        if (!LocalModelManifest.isSafeRelativeEntry(entryName)) {
+            throw LocalModelPackageException(LocalModelErrorCode.INVALID_MODEL, "非法模型入口文件名：$entryName")
+        }
+        val tmpDir = File(storageRoot, ".tmp")
+        if (!tmpDir.exists() && !tmpDir.mkdirs()) {
+            throw LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "无法创建模型临时目录")
+        }
+        val tempFile = File(tmpDir, "single-${item.modelId}-${tempNonce.incrementAndGet()}.tmp")
+        val staging = stagingDir(item.category, item.modelId)
+        staging.deleteRecursively()
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileOutputStream(tempFile).use { out ->
+                val buffer = ByteArray(IO_BUFFER_SIZE)
+                while (true) {
+                    val read = source.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    digest.update(buffer, 0, read)
+                    out.write(buffer, 0, read)
+                }
+            }
+            updateTransientState(item.modelId, LocalModelInstallState.Verifying)
+            validateSingleFileMagic(item, tempFile)
+            val actualSha = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+            if (item.sha256.isNotBlank() && !item.matchesDigest(actualSha)) {
+                throw LocalModelPackageException(
+                    LocalModelErrorCode.SHA256_MISMATCH,
+                    "模型文件 SHA-256 校验失败，已拒绝导入（${item.displayName}）",
+                )
+            }
+            if (!staging.mkdirs()) {
+                throw LocalModelPackageException(LocalModelErrorCode.IO_ERROR, "无法创建模型暂存目录")
+            }
+            val stagedEntry = safeResolveUnder(staging, entryName)
+            stagedEntry.parentFile?.mkdirs()
+            copyOrMoveFile(tempFile, stagedEntry)
+            val installed = promoteStagingToInstalled(item, staging)
+            if (autoActivate) {
+                persistActiveOnInstall(item.category, item.modelId, forceActivate = true)
+            } else {
+                ensureActiveSelectedAfterInstall(item.category, item.modelId)
+            }
+            return installed
+        } finally {
+            tempFile.delete()
+            staging.deleteRecursively()
+        }
+    }
+
+    private fun validateSingleFileMagic(item: LocalModelPackageItem, file: File) {
+        val header = ByteArray(16)
+        val readCount = FileInputStream(file).use { input -> input.read(header) }
+        when {
+            item.category == LocalModelCategory.OFFLINE_LLM ||
+                item.entryFiles.any { it.endsWith(".gguf", ignoreCase = true) } -> {
+                val magic = byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte())
+                val valid = readCount >= magic.size && magic.indices.all { header[it] == magic[it] }
+                if (!valid) {
+                    throw LocalModelPackageException(
+                        LocalModelErrorCode.INVALID_MODEL,
+                        "GGUF 文件头校验失败，已拒绝导入（${item.displayName}）",
+                    )
+                }
+            }
+            item.category == LocalModelCategory.KNOWLEDGE_BASE ||
+                item.entryFiles.any { it.endsWith(".db", ignoreCase = true) } -> {
+                val magic = "SQLite format 3\u0000".toByteArray(StandardCharsets.US_ASCII)
+                val valid = readCount >= magic.size && magic.indices.all { header[it] == magic[it] }
+                if (!valid) {
+                    throw LocalModelPackageException(
+                        LocalModelErrorCode.INVALID_MODEL,
+                        "SQLite 知识库文件头校验失败，已拒绝导入（${item.displayName}）",
+                    )
+                }
+            }
         }
     }
 
@@ -514,6 +783,9 @@ class LocalModelPackageManager internal constructor(
         val activeForCategory = when (category) {
             LocalModelCategory.VOICEPRINT -> current.voiceprintModelId
             LocalModelCategory.ASR -> current.asrModelId
+            LocalModelCategory.OFFLINE_LLM -> current.offlineLlmModelId
+            LocalModelCategory.EMBEDDING -> null
+            LocalModelCategory.KNOWLEDGE_BASE -> null
         }
         if (activeForCategory == item.modelId) {
             val fallback = currentManifest.modelsFor(category)
@@ -522,6 +794,9 @@ class LocalModelPackageManager internal constructor(
             val updated = when (category) {
                 LocalModelCategory.VOICEPRINT -> current.copy(voiceprintModelId = fallback)
                 LocalModelCategory.ASR -> current.copy(asrModelId = fallback)
+                LocalModelCategory.OFFLINE_LLM -> current.copy(offlineLlmModelId = fallback)
+                LocalModelCategory.EMBEDDING -> current
+                LocalModelCategory.KNOWLEDGE_BASE -> current
             }
             saveActiveIds(updated)
         }
@@ -536,6 +811,14 @@ class LocalModelPackageManager internal constructor(
         cancelFlag: AtomicBoolean,
         onProgress: (Long, Long, Int) -> Unit,
     ): InstalledLocalModel {
+        if (item.category.requiresStrictRemoteChecksum() &&
+            (item.fileArtifacts.isEmpty() || item.fileArtifacts.any { !isValidSha256(it.sha256) })
+        ) {
+            throw LocalModelPackageException(
+                LocalModelErrorCode.SHA256_MISMATCH,
+                "${item.category.labelZh}组件缺少可用 SHA-256，已拒绝安装",
+            )
+        }
         val totalExpected = item.fileArtifacts.sumOf { it.sizeBytes }.takeIf { it > 0L } ?: item.sizeBytes
         var completedBefore = 0L
         for ((index, artifact) in item.fileArtifacts.withIndex()) {
@@ -606,7 +889,12 @@ class LocalModelPackageManager internal constructor(
                 tempFile.delete()
             }
         }
-        verifyStagingEntryFiles(item, staging, verifyArtifacts = true)
+        verifyStagingEntryFiles(
+            item = item,
+            staging = staging,
+            verifyArtifacts = true,
+            requireChecksums = item.category.requiresStrictRemoteChecksum(),
+        )
         return promoteStagingToInstalled(item, staging)
     }
 
@@ -632,7 +920,14 @@ class LocalModelPackageManager internal constructor(
             entryTarget.parentFile?.mkdirs()
             copyOrMoveFile(payloadFile, entryTarget)
         }
-        verifyStagingEntryFiles(item, staging, verifyArtifacts = item.sha256.isBlank())
+        val verifyArtifacts = item.sha256.isBlank() || item.category.requiresStrictRemoteChecksum()
+        val requireChecksums = item.category.requiresStrictRemoteChecksum() && item.sha256.isBlank()
+        verifyStagingEntryFiles(
+            item = item,
+            staging = staging,
+            verifyArtifacts = verifyArtifacts,
+            requireChecksums = requireChecksums,
+        )
     }
 
     private fun extractZipToStaging(
@@ -702,30 +997,53 @@ class LocalModelPackageManager internal constructor(
         item: LocalModelPackageItem,
         staging: File,
         verifyArtifacts: Boolean,
+        requireChecksums: Boolean = false,
     ) {
         val missing = mutableListOf<String>()
-        var hasOnnx = false
+        var hasPrimaryAsset = false
+        val primaryAsset = item.primaryAssetFileName()
         for (rel in item.entryFiles) {
             val file = safeResolveUnder(staging, rel)
             if (!file.isFile || file.length() <= 0L) {
                 missing += rel
-            } else if (rel.endsWith(".onnx", ignoreCase = true)) {
-                hasOnnx = true
+            } else if (
+                rel == primaryAsset ||
+                rel.endsWith(".onnx", ignoreCase = true) ||
+                rel.endsWith(".gguf", ignoreCase = true) ||
+                rel.endsWith(".db", ignoreCase = true)
+            ) {
+                hasPrimaryAsset = true
             }
         }
-        if (missing.isNotEmpty() || !hasOnnx) {
+        if (missing.isNotEmpty() || !hasPrimaryAsset) {
             val detail = if (missing.isNotEmpty()) {
                 "缺少必需模型文件：${missing.joinToString(", ")}"
             } else {
-                "缺少 .onnx 模型入口文件"
+                "缺少模型主入口文件（.onnx / .gguf / .db）"
             }
             throw LocalModelPackageException(LocalModelErrorCode.MISSING_ENTRY_FILES, detail)
         }
         if (verifyArtifacts && item.fileArtifacts.isNotEmpty()) {
             for (artifact in item.fileArtifacts) {
-                if (artifact.sha256.isBlank()) continue
                 val file = safeResolveUnder(staging, artifact.fileName)
-                if (!file.isFile) continue
+                if (artifact.sha256.isBlank()) {
+                    if (requireChecksums) {
+                        throw LocalModelPackageException(
+                            LocalModelErrorCode.SHA256_MISMATCH,
+                            "模型组件 ${artifact.fileName} 缺少 SHA-256，已拒绝安装",
+                        )
+                    }
+                    continue
+                }
+                if (!file.isFile || file.length() <= 0L) {
+                    if (item.category.requiresStrictRemoteChecksum()) {
+                        throw LocalModelPackageException(
+                            LocalModelErrorCode.MISSING_ENTRY_FILES,
+                            "缺少模型组件：${artifact.fileName}",
+                        )
+                    }
+                    continue
+                }
                 val sha = computeSha256(file)
                 if (!artifact.matchesDigest(sha)) {
                     throw LocalModelPackageException(
@@ -755,7 +1073,7 @@ class LocalModelPackageManager internal constructor(
         }
         backup.deleteRecursively()
 
-        val primaryEntry = item.primaryOnnxFileName()
+        val primaryEntry = item.primaryAssetFileName()
             ?: throw LocalModelPackageException(LocalModelErrorCode.MISSING_ENTRY_FILES, "缺少主入口文件")
         val primarySha = computeSha256(safeResolveUnder(dest, primaryEntry))
         val totalBytes = item.entryFiles.sumOf { safeResolveUnder(dest, it).length() }
@@ -770,15 +1088,96 @@ class LocalModelPackageManager internal constructor(
         cancelFlag: AtomicBoolean,
         onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int) -> Unit,
     ) {
-        remoteStreamOpener(url).use { remote ->
-            val resolvedTotal = if (remote.contentLength > 0L) remote.contentLength else expectedTotalBytes
-            FileOutputStream(target).use { output ->
+        if (expectedTotalBytes > 0L) {
+            val requiredBytes = requiredDiskBytes(expectedTotalBytes)
+            val usableBytes = storageRoot.usableSpace
+            if (usableBytes < requiredBytes) {
+                throw LocalModelPackageException(
+                    LocalModelErrorCode.IO_ERROR,
+                    "存储空间不足：需要约 ${requiredBytes} 字节（含 15% 余量），可用 ${usableBytes} 字节",
+                )
+            }
+        }
+        var attempt = 0
+        var lastError: Throwable? = null
+        while (attempt < MAX_STREAM_ATTEMPTS) {
+            attempt += 1
+            val existing = if (target.isFile) target.length() else 0L
+            val resumeFrom = when {
+                existing <= 0L -> 0L
+                expectedTotalBytes > 0L && existing >= expectedTotalBytes -> {
+                    target.delete()
+                    0L
+                }
+                else -> existing
+            }
+            try {
+                streamUrlToFileOnce(
+                    url = url,
+                    target = target,
+                    expectedTotalBytes = expectedTotalBytes,
+                    cancelFlag = cancelFlag,
+                    onProgress = onProgress,
+                    resumeFrom = resumeFrom,
+                )
+                return
+            } catch (e: LocalModelPackageException) {
+                if (e.code == LocalModelErrorCode.CANCELLED || e.code == LocalModelErrorCode.SHA256_MISMATCH) {
+                    throw e
+                }
+                lastError = e
+                val hasPartial = target.isFile && target.length() > 0L
+                if (!hasPartial || attempt >= MAX_STREAM_ATTEMPTS) throw e
+            } catch (e: IOException) {
+                lastError = e
+                val hasPartial = target.isFile && target.length() > 0L
+                if (!hasPartial || attempt >= MAX_STREAM_ATTEMPTS) {
+                    throw LocalModelPackageException(
+                        LocalModelErrorCode.NETWORK_ERROR,
+                        e.message ?: "模型下载连接中断",
+                        e,
+                    )
+                }
+            }
+        }
+        throw (lastError as? LocalModelPackageException
+            ?: LocalModelPackageException(
+                LocalModelErrorCode.NETWORK_ERROR,
+                lastError?.message ?: "模型下载中断",
+                lastError,
+            ))
+    }
+
+    private fun streamUrlToFileOnce(
+        url: String,
+        target: File,
+        expectedTotalBytes: Long,
+        cancelFlag: AtomicBoolean,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int) -> Unit,
+        resumeFrom: Long,
+    ) {
+        val remote = when {
+            resumableStreamOpener != null -> resumableStreamOpener.invoke(url, resumeFrom)
+            remoteStreamOpener != null -> remoteStreamOpener.invoke(url)
+            resumeFrom > 0L -> openHttpRemoteStream(url, resumeFrom)
+            else -> openHttpRemoteStream(url, 0L)
+        }
+        remote.use { response ->
+            val append = resumeFrom > 0L && response.statusCode == 206
+            val startOffset = if (append) resumeFrom else 0L
+            val resolvedTotal = when {
+                append && expectedTotalBytes > 0L -> expectedTotalBytes
+                append -> resumeFrom + response.contentLength.coerceAtLeast(0L)
+                response.contentLength > 0L -> response.contentLength
+                else -> expectedTotalBytes
+            }
+            FileOutputStream(target, append).use { output ->
                 val buffer = ByteArray(IO_BUFFER_SIZE)
-                var downloaded = 0L
-                var lastReport = 0L
+                var downloaded = startOffset
+                var lastReport = downloaded
                 while (true) {
                     if (cancelFlag.get()) throw LocalModelPackageException(LocalModelErrorCode.CANCELLED, "已取消下载")
-                    val read = remote.inputStream.read(buffer)
+                    val read = response.inputStream.read(buffer)
                     if (read <= 0) break
                     output.write(buffer, 0, read)
                     downloaded += read
@@ -788,10 +1187,23 @@ class LocalModelPackageManager internal constructor(
                         onProgress(downloaded, resolvedTotal, pct)
                     }
                 }
+                if (cancelFlag.get()) throw LocalModelPackageException(LocalModelErrorCode.CANCELLED, "已取消下载")
+                if (resolvedTotal > 0L && downloaded < resolvedTotal) {
+                    throw LocalModelPackageException(
+                        LocalModelErrorCode.NETWORK_ERROR,
+                        "下载未完成（$downloaded/$resolvedTotal），将尝试断点续传",
+                    )
+                }
                 val finalPct = if (resolvedTotal > 0L) ((downloaded * 100L) / resolvedTotal).toInt().coerceIn(0, 100) else 100
                 onProgress(downloaded, resolvedTotal, finalPct)
             }
         }
+    }
+
+    private fun requiredDiskBytes(expectedBytes: Long): Long {
+        if (expectedBytes <= 0L) return 0L
+        if (expectedBytes > Long.MAX_VALUE / 115L) return Long.MAX_VALUE
+        return (expectedBytes * 115L) / 100L
     }
 
     private fun detectInstalledState(item: LocalModelPackageItem): LocalModelInstallState {
@@ -814,13 +1226,18 @@ class LocalModelPackageManager internal constructor(
 
     private fun resolveInstalledInDir(item: LocalModelPackageItem, dir: File): InstalledLocalModel? {
         if (!dir.isDirectory) return null
+        if (item.category == LocalModelCategory.EMBEDDING &&
+            readEmbeddingMetadata(dir, item.modelId, item) == null
+        ) {
+            return null
+        }
         var total = 0L
         for (rel in item.entryFiles) {
             val file = runCatching { safeResolveUnder(dir, rel) }.getOrNull() ?: return null
             if (!file.isFile || file.length() <= 0L) return null
             total += file.length()
         }
-        val primaryEntry = item.primaryOnnxFileName() ?: return null
+        val primaryEntry = item.primaryAssetFileName() ?: return null
         val cachedSha = readCachedPrimarySha(dir, item)
         val primarySha = cachedSha ?: computeSha256(safeResolveUnder(dir, primaryEntry))
         return InstalledLocalModel(item, dir, total, primarySha)
@@ -849,9 +1266,14 @@ class LocalModelPackageManager internal constructor(
             "totalBytes" to totalBytes,
             "primaryEntrySha256" to primaryEntrySha256,
             "installedAtMs" to System.currentTimeMillis(),
+            "embeddingDim" to item.embeddingDim,
+            "maxSequenceLength" to item.maxSequenceLength,
+            "poolingMode" to item.poolingMode,
         )
+        val encoded = StrictJsonCodec.encode(payload)
         runCatching {
-            File(dir, METADATA_FILE).writeText(StrictJsonCodec.encode(payload), StandardCharsets.UTF_8)
+            File(dir, METADATA_FILE).writeText(encoded, StandardCharsets.UTF_8)
+            File(dir, "metadata.json").writeText(encoded, StandardCharsets.UTF_8)
         }
     }
 
@@ -867,7 +1289,16 @@ class LocalModelPackageManager internal constructor(
             ?: manifest.modelsFor(LocalModelCategory.ASR)
                 .firstOrNull { detectInstalledModel(it) != null }
                 ?.modelId
-        return ActiveLocalModelIds(voiceprintModelId = voiceprint, asrModelId = asr)
+        val offlineLlm = raw.offlineLlmModelId
+            ?.takeIf { id -> manifest.find(LocalModelCategory.OFFLINE_LLM, id)?.let(::detectInstalledModel) != null }
+            ?: manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
+                .firstOrNull { detectInstalledModel(it) != null }
+                ?.modelId
+        return ActiveLocalModelIds(
+            voiceprintModelId = voiceprint,
+            asrModelId = asr,
+            offlineLlmModelId = offlineLlm,
+        )
     }
 
     private fun persistActiveOnInstall(category: LocalModelCategory, modelId: String, forceActivate: Boolean) {
@@ -883,6 +1314,13 @@ class LocalModelPackageManager internal constructor(
                     installedModel(LocalModelCategory.ASR, current.asrModelId) != null
                 if (forceActivate || !activeValid) current.copy(asrModelId = modelId) else current
             }
+            LocalModelCategory.OFFLINE_LLM -> {
+                val activeValid = current.offlineLlmModelId != null &&
+                    installedModel(LocalModelCategory.OFFLINE_LLM, current.offlineLlmModelId) != null
+                if (forceActivate || !activeValid) current.copy(offlineLlmModelId = modelId) else current
+            }
+            LocalModelCategory.EMBEDDING -> current
+            LocalModelCategory.KNOWLEDGE_BASE -> current
         }
         if (updated != current) {
             saveActiveIds(updated)
@@ -921,6 +1359,9 @@ class LocalModelPackageManager internal constructor(
             } else {
                 null
             }
+            LocalModelCategory.EMBEDDING -> null
+            LocalModelCategory.OFFLINE_LLM -> null
+            LocalModelCategory.KNOWLEDGE_BASE -> null
         }
     }
 
@@ -963,17 +1404,146 @@ class LocalModelPackageManager internal constructor(
         }
     }
 
+    private fun requireEmbeddingRemoteChecksums(item: LocalModelPackageItem) {
+        if (!item.category.requiresStrictRemoteChecksum()) return
+        val archiveOk = isValidSha256(item.sha256)
+        val artifactsAllValid = item.fileArtifacts.isNotEmpty() && item.fileArtifacts.all { isValidSha256(it.sha256) }
+        if (!archiveOk && !artifactsAllValid) {
+            throw LocalModelPackageException(
+                LocalModelErrorCode.SHA256_MISMATCH,
+                "${item.category.labelZh}缺少可用 SHA-256，已拒绝远端下载（${item.displayName}）",
+            )
+        }
+    }
+
+    private fun readEmbeddingMetadata(
+        dir: File,
+        modelId: String,
+        descriptor: LocalModelPackageItem?,
+    ): EmbeddingMetadata? {
+        val metaFile = File(dir, METADATA_FILE)
+        if (!metaFile.isFile) return null
+        val parsed = runCatching { StrictJsonCodec().parseObject(metaFile.readText(StandardCharsets.UTF_8)) }.getOrNull()
+            ?: return null
+        if ((parsed["modelId"] as? String) != modelId) return null
+        if (LocalModelCategory.fromWire(parsed["category"] as? String) != LocalModelCategory.EMBEDDING) return null
+        val primarySha = (parsed["primaryEntrySha256"] as? String)?.trim()?.lowercase(Locale.ROOT) ?: return null
+        if (!isValidSha256(primarySha)) return null
+        val metaDim = (parsed["embeddingDim"] as? JsonNumber)?.asIntOrNull()
+        val metaMaxSeq = (parsed["maxSequenceLength"] as? JsonNumber)?.asIntOrNull()
+        val metaPooling = (parsed["poolingMode"] as? String)?.trim()?.lowercase(Locale.ROOT)
+        val dimension = metaDim?.takeIf { it in InstalledEmbeddingModelFiles.MIN_DIMENSION..InstalledEmbeddingModelFiles.MAX_DIMENSION }
+            ?: descriptor?.embeddingDim?.takeIf { it in InstalledEmbeddingModelFiles.MIN_DIMENSION..InstalledEmbeddingModelFiles.MAX_DIMENSION }
+            ?: 512
+        val maxSequenceLength = metaMaxSeq?.takeIf {
+            it in InstalledEmbeddingModelFiles.MIN_SEQUENCE_LENGTH..InstalledEmbeddingModelFiles.MAX_SEQUENCE_LENGTH
+        } ?: descriptor?.maxSequenceLength?.takeIf {
+            it in InstalledEmbeddingModelFiles.MIN_SEQUENCE_LENGTH..InstalledEmbeddingModelFiles.MAX_SEQUENCE_LENGTH
+        } ?: 512
+        val poolingRaw = metaPooling ?: descriptor?.poolingMode?.trim()?.lowercase(Locale.ROOT)
+        val poolingMode = if (poolingRaw == "mean") {
+            InstalledEmbeddingModelFiles.POOLING_MEAN
+        } else {
+            InstalledEmbeddingModelFiles.POOLING_CLS
+        }
+        return EmbeddingMetadata(dimension, maxSequenceLength, poolingMode)
+    }
+
+    fun resolveInstalledEmbeddingModelFiles(
+        modelId: String = DefaultLocalModelManifest.MODEL_BGE_SMALL_ZH_V1_5_INT8,
+    ): InstalledEmbeddingModelFiles? {
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty()) return null
+        val descriptor = currentManifest.find(LocalModelCategory.EMBEDDING, cleanId)
+        return resolveInstalledEmbeddingFiles(
+            dir = modelDir(LocalModelCategory.EMBEDDING, cleanId),
+            modelId = cleanId,
+            descriptor = descriptor,
+        )
+    }
+
+    private data class EmbeddingMetadata(
+        val dimension: Int,
+        val maxSequenceLength: Int,
+        val poolingMode: Int,
+    )
+
     companion object {
         internal const val ROOT_DIR_NAME = "models"
         internal const val METADATA_FILE = ".installed.json"
+        const val REMOTE_MANIFEST_CACHE_FILE = "remote_manifest_cache.json"
         private const val IO_BUFFER_SIZE = 32 * 1024
         private const val PROGRESS_STEP_BYTES = 128 * 1024L
+        private const val MAX_STREAM_ATTEMPTS = 3
         private const val DEFAULT_MAX_EXTRACT_BYTES = 1_500L * 1024L * 1024L
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 30_000
         private const val MANIFEST_TIMEOUT_MS = 4_000
         private const val MAX_MANIFEST_BYTES = 256 * 1024
         private const val MAX_REDIRECTS = 5
+
+        fun resolveInstalledEmbeddingModelFiles(
+            rootDir: File,
+            modelId: String = DefaultLocalModelManifest.MODEL_BGE_SMALL_ZH_V1_5_INT8,
+        ): InstalledEmbeddingModelFiles? {
+            val cleanId = modelId.trim()
+            if (cleanId.isEmpty()) return null
+            val dir = File(File(rootDir, LocalModelCategory.EMBEDDING.dirName), cleanId)
+            val descriptor = DefaultLocalModelManifest.MANIFEST.find(LocalModelCategory.EMBEDDING, cleanId)
+            return resolveInstalledEmbeddingFiles(dir, cleanId, descriptor)
+        }
+
+        private fun resolveInstalledEmbeddingFiles(
+            dir: File,
+            modelId: String,
+            descriptor: LocalModelPackageItem?,
+        ): InstalledEmbeddingModelFiles? {
+            if (!dir.isDirectory) return null
+            val metaFile = File(dir, METADATA_FILE)
+            if (!metaFile.isFile) return null
+            val parsed = runCatching { StrictJsonCodec().parseObject(metaFile.readText(StandardCharsets.UTF_8)) }.getOrNull()
+                ?: return null
+            if ((parsed["modelId"] as? String) != modelId) return null
+            if (LocalModelCategory.fromWire(parsed["category"] as? String) != LocalModelCategory.EMBEDDING) return null
+            val primarySha = (parsed["primaryEntrySha256"] as? String)?.trim()?.lowercase(Locale.ROOT) ?: return null
+            if (!isValidSha256(primarySha)) return null
+            val metaDim = (parsed["embeddingDim"] as? JsonNumber)?.asIntOrNull()
+            val metaMaxSeq = (parsed["maxSequenceLength"] as? JsonNumber)?.asIntOrNull()
+            val metaPooling = (parsed["poolingMode"] as? String)?.trim()?.lowercase(Locale.ROOT)
+            val dimension = metaDim?.takeIf { it in InstalledEmbeddingModelFiles.MIN_DIMENSION..InstalledEmbeddingModelFiles.MAX_DIMENSION }
+                ?: descriptor?.embeddingDim?.takeIf { it in InstalledEmbeddingModelFiles.MIN_DIMENSION..InstalledEmbeddingModelFiles.MAX_DIMENSION }
+                ?: 512
+            val maxSequenceLength = metaMaxSeq?.takeIf {
+                it in InstalledEmbeddingModelFiles.MIN_SEQUENCE_LENGTH..InstalledEmbeddingModelFiles.MAX_SEQUENCE_LENGTH
+            } ?: descriptor?.maxSequenceLength?.takeIf {
+                it in InstalledEmbeddingModelFiles.MIN_SEQUENCE_LENGTH..InstalledEmbeddingModelFiles.MAX_SEQUENCE_LENGTH
+            } ?: 512
+            val poolingRaw = metaPooling ?: descriptor?.poolingMode?.trim()?.lowercase(Locale.ROOT)
+            val poolingMode = if (poolingRaw == "mean") {
+                InstalledEmbeddingModelFiles.POOLING_MEAN
+            } else {
+                InstalledEmbeddingModelFiles.POOLING_CLS
+            }
+            val modelFile = File(dir, DefaultLocalModelManifest.EMBEDDING_MODEL_FILE)
+            val vocabFile = File(dir, DefaultLocalModelManifest.EMBEDDING_VOCAB_FILE)
+            if (!modelFile.isFile || modelFile.length() <= 0L) return null
+            if (!vocabFile.isFile || vocabFile.length() <= 0L) return null
+            val totalBytes = modelFile.length() + vocabFile.length()
+            return InstalledEmbeddingModelFiles(
+                modelId = modelId,
+                modelFile = modelFile,
+                vocabFile = vocabFile,
+                dimension = dimension,
+                maxSequenceLength = maxSequenceLength,
+                poolingMode = poolingMode,
+                totalBytes = totalBytes,
+            )
+        }
+
+        private fun isValidSha256(raw: String): Boolean =
+            SHA256_REGEX.matches(raw.trim().lowercase(Locale.ROOT))
+
+        private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
 
         fun computeSha256(file: File): String {
             val md = MessageDigest.getInstance("SHA-256")
@@ -988,7 +1558,7 @@ class LocalModelPackageManager internal constructor(
             return md.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
         }
 
-        private fun openHttpRemoteStream(initialUrl: String): RemoteStreamResponse {
+        private fun openHttpRemoteStream(initialUrl: String, rangeStart: Long = 0L): RemoteStreamResponse {
             var current = initialUrl
             repeat(MAX_REDIRECTS + 1) {
                 val conn = (URL(current).openConnection() as HttpURLConnection).apply {
@@ -996,6 +1566,10 @@ class LocalModelPackageManager internal constructor(
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS
                     setRequestProperty("User-Agent", "MarsAndroid/2.0")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    if (rangeStart > 0L) {
+                        setRequestProperty("Range", "bytes=$rangeStart-")
+                    }
                 }
                 val code = conn.responseCode
                 if (code in 300..399) {
@@ -1018,7 +1592,7 @@ class LocalModelPackageManager internal constructor(
                             }
                         }
                     }
-                    return RemoteStreamResponse(stream, contentLength)
+                    return RemoteStreamResponse(stream, contentLength, code)
                 } else {
                     conn.disconnect()
                     throw LocalModelPackageException(LocalModelErrorCode.NETWORK_ERROR, "下载服务返回 HTTP $code")

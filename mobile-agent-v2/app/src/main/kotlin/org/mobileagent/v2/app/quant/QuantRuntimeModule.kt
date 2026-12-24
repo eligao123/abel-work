@@ -15,11 +15,15 @@ import org.mobileagent.v2.app.funnel.LocalModelOrchestratorBackend
 import org.mobileagent.v2.app.funnel.LocalModelState
 import org.mobileagent.v2.app.funnel.MarsSelfStatusSnapshot
 import org.mobileagent.v2.app.funnel.MarsSelfStorageInspector
-import org.mobileagent.v2.app.funnel.NoOpLocalEmbeddedModelEngine
 import org.mobileagent.v2.app.funnel.OrchestratorBackend
 import org.mobileagent.v2.app.funnel.PathwayExecutionMode
 import org.mobileagent.v2.app.funnel.SemanticPathwayStore
+import org.mobileagent.v2.app.model.LocalModelCategory
+import org.mobileagent.v2.app.model.LocalModelPackageManager
 import org.mobileagent.v2.app.model.TokenUsageSnapshot
+import org.mobileagent.v2.app.offline.llm.OfflineLlmEmbeddedModelAdapter
+import org.mobileagent.v2.app.offline.llm.OfflineLlmLifecycleManager
+import org.mobileagent.v2.app.offline.llm.toOfflineLlmConfig
 import org.mobileagent.v2.app.ui.input.MarsControlConfig
 import org.mobileagent.v2.kernel.BudgetAndUsageGuard
 import org.mobileagent.v2.spi.Clock
@@ -157,7 +161,14 @@ internal class QuantRuntimeModule(
     val quantController: QuantPanelController get() = quantPanel.value
 
     val localEmbeddedModelEngine: LocalEmbeddedModelEngine by lazy {
-        NoOpLocalEmbeddedModelEngine(java.io.File(appContext.filesDir, "local_models"))
+        val packageManager = LocalModelPackageManager(appContext)
+        OfflineLlmEmbeddedModelAdapter(
+            manager = OfflineLlmLifecycleManager.shared(appContext),
+            modelsDir = java.io.File(appContext.filesDir, "models/llm"),
+            activeConfigProvider = {
+                packageManager.activeInstalledModel(LocalModelCategory.OFFLINE_LLM)?.toOfflineLlmConfig()
+            },
+        )
     }
 
     val selfStorageInspector: MarsSelfStorageInspector by lazy {

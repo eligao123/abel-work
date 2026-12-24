@@ -12,6 +12,8 @@ import org.mobileagent.v2.app.analyst.AnalystCommand
 import org.mobileagent.v2.app.orchestration.ShellSlashCommand
 import org.mobileagent.v2.app.remote.tunnel.AbelHostJobChatCommandPolicy
 import org.mobileagent.v2.app.remote.tunnel.AbelHostJobChatDecision
+import org.mobileagent.v2.app.remote.tunnel.AbelPlanDispatchPolicy
+import org.mobileagent.v2.app.remote.tunnel.PlanDispatchTarget
 import org.mobileagent.v2.app.decomposer.EngineeringPlanRoutePolicy
 import org.mobileagent.v2.app.decomposer.EngineeringTaskDecomposer
 import org.mobileagent.v2.app.feedback.MarsFeedbackCue
@@ -31,6 +33,14 @@ import org.mobileagent.v2.kernel.Gate1TaintScanner
 
 private const val ABEL_HOST_JOB_HELP_NOTICE_TITLE = "电脑后台任务用法"
 private const val ABEL_HOST_JOB_INVALID_NOTICE_TITLE = "电脑任务指令提示"
+
+internal fun shouldRouteComposerPlanToHost(
+    goal: String,
+    hasPairedHost: Boolean,
+    hasHostPlanCallback: Boolean,
+): Boolean =
+    hasHostPlanCallback &&
+        AbelPlanDispatchPolicy.resolve(goal, hasPairedHost) == PlanDispatchTarget.HOST_GATHER_BROADCAST
 
 internal object ChatComposerPolicy {
     fun nextThinkingMode(current: ReasoningEffort): ReasoningEffort = when (current) {
@@ -164,6 +174,8 @@ internal class ChatComposerController(
     private val mainHandler: Handler,
     private val retryHandoffsProvider: () -> ConversationRetryHandoffs,
     private val host: ChatComposerUiHost,
+    private val hasPairedHostProvider: () -> Boolean = { false },
+    private val onHostPlanRequested: ((String) -> Unit)? = null,
 ) {
     @Volatile var composerThinkingEffort: ReasoningEffort? = null
         private set
@@ -483,6 +495,18 @@ internal class ChatComposerController(
             val message = "当前 /plan 暂不支持附带文件，请移除附件后重试。"
             host.appendTimelineEvent(message)
             host.showToast(message)
+            return true
+        }
+        val hostPlanCallback = onHostPlanRequested
+        if (!duringLiveCall && engineeringGoal != null && hostPlanCallback != null &&
+            shouldRouteComposerPlanToHost(
+                goal = engineeringGoal,
+                hasPairedHost = runCatching { hasPairedHostProvider.invoke() }.getOrDefault(false),
+                hasHostPlanCallback = true,
+            )
+        ) {
+            host.clearEndedTaskGuidance(submittedSession)
+            hostPlanCallback(engineeringGoal)
             return true
         }
         if (attachment != null) {

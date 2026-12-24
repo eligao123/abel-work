@@ -251,6 +251,7 @@ internal class HorizonToolSheet(private val activity: Activity, private val pale
             setStroke(strokePx, matte.borderColor)
         }
         root.background = InsetDrawable(sheetBg, -strokePx, 0, -strokePx, -strokePx)
+        root.setPadding(dp(16), dp(10), dp(16), baseBottomPad)
         root.setOnApplyWindowInsetsListener { view, insets ->
             val navBottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 insets.getInsets(WindowInsets.Type.navigationBars()).bottom
@@ -368,6 +369,7 @@ internal class HorizonToolSheet(private val activity: Activity, private val pale
                 minOf(dp(596), (activity.resources.displayMetrics.heightPixels * 0.86f).toInt()),
             )
         }
+        root.requestApplyInsets()
         if (root.motionEnabled()) {
             root.alpha = 0f
             root.translationY = dp(28).toFloat()

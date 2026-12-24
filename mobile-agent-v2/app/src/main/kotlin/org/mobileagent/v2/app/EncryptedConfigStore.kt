@@ -18,6 +18,7 @@ import org.mobileagent.v2.app.model.ProviderModelSettings
 import org.mobileagent.v2.app.rag.EmbeddingConfig
 import org.mobileagent.v2.app.rag.EmbeddingConfigResolver
 import org.mobileagent.v2.app.rag.EmbeddingEndpointCooldown
+import org.mobileagent.v2.app.rag.EmbeddingProviderMode
 import org.mobileagent.v2.app.variant.ModelRoleSlot
 import java.io.FileNotFoundException
 import java.net.URI
@@ -95,6 +96,7 @@ class EncryptedConfigStore internal constructor(
         val embeddingTimeoutMs: Int = EmbeddingConfig.DEFAULT_TIMEOUT_MS,
         val embeddingMaxBatchSize: Int = EmbeddingConfig.DEFAULT_MAX_BATCH_SIZE,
         val embeddingReusePrimaryAuth: Boolean = true,
+        val embeddingProviderMode: EmbeddingProviderMode = if (embeddingEnabled) EmbeddingProviderMode.REMOTE_BYOK else EmbeddingProviderMode.DISABLED,
     ) {
         val perTaskTokenBudget: Int get() = taskTokenBudgetTier.tokenLimit
 
@@ -106,6 +108,7 @@ class EncryptedConfigStore internal constructor(
             timeoutMs = embeddingTimeoutMs,
             maxBatchSize = embeddingMaxBatchSize,
             reusePrimaryAuth = embeddingReusePrimaryAuth,
+            providerMode = embeddingProviderMode,
         ).normalized().withPrimaryEndpoint(baseUrl, EmbeddingConfigResolver.primaryHostLabel(baseUrl))
 
         fun resolvedFlashBaseUrl(): String = flashBaseUrl.trim().ifEmpty { baseUrl }
@@ -246,7 +249,27 @@ class EncryptedConfigStore internal constructor(
             embeddingTimeoutMs = normalized.effectiveTimeoutMs,
             embeddingMaxBatchSize = normalized.effectiveMaxBatchSize,
             embeddingReusePrimaryAuth = normalized.reusePrimaryAuth,
+            embeddingProviderMode = normalized.providerMode,
         )
+        write(existing.copy(active = updated))
+        EmbeddingEndpointCooldown.GLOBAL.clear()
+        updated
+    }
+
+    /** Persists an explicit provider mode (disabled / local offline / remote BYOK). */
+    fun updateEmbeddingProviderMode(mode: EmbeddingProviderMode): CloudSettings = synchronized(lock) {
+        val existing = loadStored()
+        val updated = when (mode) {
+            EmbeddingProviderMode.REMOTE_BYOK -> existing.active.copy(
+                embeddingProviderMode = mode,
+                embeddingEnabled = true,
+            )
+            EmbeddingProviderMode.DISABLED -> existing.active.copy(
+                embeddingProviderMode = mode,
+                embeddingEnabled = false,
+            )
+            EmbeddingProviderMode.LOCAL_OFFLINE -> existing.active.copy(embeddingProviderMode = mode)
+        }
         write(existing.copy(active = updated))
         EmbeddingEndpointCooldown.GLOBAL.clear()
         updated
@@ -463,6 +486,9 @@ class EncryptedConfigStore internal constructor(
         val decodedEmbeddingApiKey = values["embeddingApiKey"]?.takeIf { it.isNotEmpty() }?.let(::decodeField).orEmpty()
         val decodedEmbeddingReusePrimaryAuth = values["embeddingReusePrimaryAuth"]?.let { it == "true" }
             ?: (decodedEmbeddingBaseUrl.isBlank() && decodedEmbeddingApiKey.isBlank())
+        val decodedEmbeddingEnabled = values["embeddingEnabled"] == "true"
+        val decodedEmbeddingProviderMode = values["embeddingProviderMode"]?.let(EmbeddingProviderMode::fromWire)
+            ?: if (decodedEmbeddingEnabled) EmbeddingProviderMode.REMOTE_BYOK else EmbeddingProviderMode.DISABLED
         val active = CloudSettings(
             baseUrl = baseUrl,
             model = model,
@@ -512,7 +538,7 @@ class EncryptedConfigStore internal constructor(
                 ?: DEFAULT_GITHUB_OTA_REPO,
             githubOtaToken = values["githubOtaToken"]?.takeIf { it.isNotEmpty() }?.let(::decodeField),
             trajectoryCollectionEnabled = values["trajectoryCollectionEnabled"] != "false",
-            embeddingEnabled = values["embeddingEnabled"] == "true",
+            embeddingEnabled = decodedEmbeddingEnabled,
             embeddingBaseUrl = decodedEmbeddingBaseUrl,
             embeddingModel = values["embeddingModel"]?.takeIf { it.isNotEmpty() }?.let(::decodeField).orEmpty(),
             embeddingApiKey = decodedEmbeddingApiKey,
@@ -523,6 +549,7 @@ class EncryptedConfigStore internal constructor(
                 ?.coerceIn(EmbeddingConfig.MIN_BATCH_SIZE, EmbeddingConfig.MAX_BATCH_SIZE)
                 ?: EmbeddingConfig.DEFAULT_MAX_BATCH_SIZE,
             embeddingReusePrimaryAuth = decodedEmbeddingReusePrimaryAuth,
+            embeddingProviderMode = decodedEmbeddingProviderMode,
         )
         val profiles = ModelProviderPreset.entries.mapNotNull { provider ->
             val fields = values["profile.${provider.id}"]?.split(',') ?: return@mapNotNull null
@@ -580,6 +607,7 @@ class EncryptedConfigStore internal constructor(
         "githubOtaToken=${githubOtaToken?.let(::encodeField).orEmpty()}",
         "trajectoryCollectionEnabled=$trajectoryCollectionEnabled",
         "embeddingEnabled=$embeddingEnabled",
+        "embeddingProviderMode=${embeddingProviderMode.wire}",
         "embeddingReusePrimaryAuth=$embeddingReusePrimaryAuth",
         "embeddingBaseUrl=${encodeField(embeddingBaseUrl.trim())}",
         "embeddingModel=${encodeField(embeddingModel.trim())}",

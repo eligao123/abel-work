@@ -113,6 +113,123 @@ class EmbeddingSettingsValidationTest {
         assertTrue(disabled.isValid)
     }
 
+    @Test
+    fun `provider mode disabled and local offline do not block on blank BYOK fields`() {
+        for (mode in listOf(EmbeddingProviderMode.DISABLED, EmbeddingProviderMode.LOCAL_OFFLINE)) {
+            val blank = EmbeddingSettingsValidator.validate(
+                providerMode = mode,
+                baseUrl = "",
+                model = "",
+                apiKey = "",
+                reusePrimaryAuth = false,
+                primaryBaseUrl = "",
+            )
+            assertTrue(blank.isValid, "$mode should allow blank BYOK fields")
+            assertNull(blank.firstError)
+
+            val staleFields = EmbeddingSettingsValidator.validate(
+                providerMode = mode,
+                baseUrl = "not-a-url",
+                model = "",
+                apiKey = "",
+                reusePrimaryAuth = true,
+                primaryBaseUrl = "",
+            )
+            assertTrue(staleFields.isValid, "$mode should not block on stale BYOK fields")
+
+            val secret = "unit-test-secret-value-98765"
+            val controlKey = EmbeddingSettingsValidator.validate(
+                providerMode = mode,
+                baseUrl = "",
+                model = "",
+                apiKey = "$secret\n",
+                reusePrimaryAuth = false,
+            )
+            assertFalse(controlKey.isValid)
+            assertEqualsContains("控制字符", controlKey.apiKeyError)
+            assertFalse(controlKey.toString().contains(secret))
+        }
+    }
+
+    @Test
+    fun `provider mode remote byok enforces https loopback and required base url and model`() {
+        val remoteHttp = EmbeddingSettingsValidator.validate(
+            providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+            baseUrl = "http://example.com/v1",
+            model = "embedding-model",
+            apiKey = "unit-key-value",
+        )
+        assertFalse(remoteHttp.isValid)
+        assertTrue(remoteHttp.baseUrlError.orEmpty().contains("HTTPS"))
+
+        assertTrue(
+            EmbeddingSettingsValidator.validate(
+                providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+                baseUrl = "https://example.com/v1",
+                model = "embedding-model",
+                apiKey = "unit-key-value",
+            ).isValid,
+        )
+        assertTrue(
+            EmbeddingSettingsValidator.validate(
+                providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+                baseUrl = "http://127.0.0.1:11434/v1",
+                model = "embedding-model",
+                apiKey = "",
+            ).isValid,
+        )
+        assertTrue(
+            EmbeddingSettingsValidator.validate(
+                providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+                baseUrl = "http://localhost:11434/v1",
+                model = "embedding-model",
+                apiKey = "",
+            ).isValid,
+        )
+
+        val blankRequired = EmbeddingSettingsValidator.validate(
+            providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+            baseUrl = "  ",
+            model = " ",
+            apiKey = "",
+            reusePrimaryAuth = false,
+        )
+        assertFalse(blankRequired.isValid)
+        assertEqualsContains("Base URL", blankRequired.baseUrlError)
+        assertEqualsContains("Model", blankRequired.modelError)
+
+        val reuseValid = EmbeddingSettingsValidator.validate(
+            providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+            baseUrl = "",
+            model = "text-embedding-3-small",
+            apiKey = "",
+            reusePrimaryAuth = true,
+            primaryBaseUrl = "https://api.openai.com/v1/chat/completions",
+        )
+        assertTrue(reuseValid.isValid)
+
+        val reuseMissingPrimary = EmbeddingSettingsValidator.validate(
+            providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+            baseUrl = "",
+            model = "text-embedding-3-small",
+            apiKey = "",
+            reusePrimaryAuth = true,
+            primaryBaseUrl = "",
+        )
+        assertFalse(reuseMissingPrimary.isValid)
+        assertEqualsContains("主文本模型", reuseMissingPrimary.baseUrlError)
+
+        val secret = "unit-test-secret-value-98765"
+        val controlKey = EmbeddingSettingsValidator.validate(
+            providerMode = EmbeddingProviderMode.REMOTE_BYOK,
+            baseUrl = "https://example.com/v1",
+            model = "embedding-model",
+            apiKey = "$secret\n",
+        )
+        assertFalse(controlKey.isValid)
+        assertFalse(controlKey.toString().contains(secret))
+    }
+
     private fun assertEqualsContains(expected: String, actual: String?) {
         assertTrue(actual.orEmpty().contains(expected), "expected <$actual> to contain <$expected>")
     }

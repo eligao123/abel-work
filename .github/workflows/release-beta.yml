@@ -199,7 +199,7 @@ jobs:
       - name: Build abel-hostd (Linux x86_64)
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path abel-hostd/Cargo.toml --features iroh-transport
+          cargo build --release --manifest-path abel-hostd/Cargo.toml --features iroh-transport,llm-proxy,agent-sandbox
           mkdir -p dist/stage-hostd
           cp abel-hostd/target/release/abel-hostd dist/stage-hostd/abel-hostd
           chmod 0755 dist/stage-hostd/abel-hostd
@@ -240,6 +240,93 @@ jobs:
               --manifest-path "${GITHUB_WORKSPACE}/abel-tunnel-jni/Cargo.toml"
           )
           test -s "${jni_out}/arm64-v8a/libabel_tunnel_jni.so"
+          (
+            cd abel-embed-jni
+            cargo ndk -t arm64-v8a -P 31 -o "${jni_out}" build --release \
+              --manifest-path "${GITHUB_WORKSPACE}/abel-embed-jni/Cargo.toml"
+          )
+          test -s "${jni_out}/arm64-v8a/libabel_embed_jni.so"
+          embed_so="${jni_out}/arm64-v8a/libabel_embed_jni.so"
+          embed_size="$(stat -c%s "${embed_so}")"
+          if [ "${embed_size}" -ge 524288 ]; then
+            echo "libabel_embed_jni.so is too large: ${embed_size} bytes (must be < 524288 bytes)" >&2
+            exit 1
+          fi
+          readelf -d "${embed_so}" > "${RUNNER_TEMP}/libabel_embed_jni.readelf"
+          if grep -Eq '\(NEEDED\).*\[(libonnxruntime\.so|libc\+\+_shared\.so)\]' "${RUNNER_TEMP}/libabel_embed_jni.readelf"; then
+            echo "libabel_embed_jni.so must not declare DT_NEEDED for libonnxruntime.so or libc++_shared.so" >&2
+            grep -E '\(NEEDED\)' "${RUNNER_TEMP}/libabel_embed_jni.readelf" >&2 || true
+            exit 1
+          fi
+
+      - name: Load pinned llama.cpp metadata
+        id: llama_pin
+        run: |
+          set -euo pipefail
+          source abel-llm-jni/PINNED_LLAMA_CPP.env
+          echo "tag=${LLAMA_CPP_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=${LLAMA_CPP_TARBALL_SHA256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache pinned llama.cpp source
+        id: llama_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llama-cpp-${{ steps.llama_pin.outputs.tag }}
+          key: llama-cpp-${{ steps.llama_pin.outputs.tag }}-${{ steps.llama_pin.outputs.sha256 }}
+
+      - name: Build abel-llm-jni (arm64-v8a, 16KB aligned)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          source abel-llm-jni/PINNED_LLAMA_CPP.env
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y cmake ninja-build
+          fi
+          llama_dir="${RUNNER_TEMP}/llama-cpp-${LLAMA_CPP_TAG}"
+          if [ ! -f "${llama_dir}/CMakeLists.txt" ]; then
+            tarball="${RUNNER_TEMP}/llama-${LLAMA_CPP_TAG}.tar.gz"
+            curl -fSL --retry 3 \
+              "https://github.com/ggml-org/llama.cpp/archive/refs/tags/${LLAMA_CPP_TAG}.tar.gz" \
+              -o "${tarball}"
+            echo "${LLAMA_CPP_TARBALL_SHA256}  ${tarball}" | sha256sum -c -
+            rm -rf "${llama_dir}"
+            mkdir -p "${llama_dir}"
+            tar -xzf "${tarball}" --strip-components=1 -C "${llama_dir}"
+            rm -f "${tarball}"
+          fi
+          NDK_DIR="${{ steps.ndk.outputs.ndk-path }}" \
+          LLAMA_CPP_DIR="${llama_dir}" \
+          BUILD_DIR="${RUNNER_TEMP}/abel-llm-build" \
+            bash abel-llm-jni/build_android_arm64.sh
+          llm_so="${GITHUB_WORKSPACE}/mobile-agent-v2/app/src/main/jniLibs/arm64-v8a/libabel_llm_jni.so"
+          test -s "${llm_so}"
+          readelf -lW "${llm_so}" | awk '/^[[:space:]]*LOAD/{if ($NF != "0x4000") {print "BAD_ALIGN:" $0; exit 1}}'
+          readelf -d "${llm_so}" > "${RUNNER_TEMP}/libabel_llm_jni.readelf"
+          if grep -Eq '\(NEEDED\).*\[(libonnxruntime\.so|libc\+\+_shared\.so)\]' "${RUNNER_TEMP}/libabel_llm_jni.readelf"; then
+            echo "libabel_llm_jni.so must not declare DT_NEEDED for libonnxruntime.so or libc++_shared.so" >&2
+            grep -E '\(NEEDED\)' "${RUNNER_TEMP}/libabel_llm_jni.readelf" >&2 || true
+            exit 1
+          fi
+          for sym in \
+            Java_org_mobileagent_v2_app_offline_llm_NativeLlamaJniBridge_nativeAvailableBackend \
+            Java_org_mobileagent_v2_app_offline_llm_NativeLlamaJniBridge_nativeLoad \
+            Java_org_mobileagent_v2_app_offline_llm_NativeLlamaJniBridge_nativeUnload \
+            Java_org_mobileagent_v2_app_offline_llm_NativeLlamaJniBridge_nativeGenerateStreaming; do
+            nm -D --defined-only "${llm_so}" | grep -q " ${sym}$"
+          done
+
+      - name: Verify signed model catalog
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib
+          data = json.loads(pathlib.Path("catalog/models-manifest.json").read_text(encoding="utf-8"))
+          assert data.get("signatureB64", "").strip(), "catalog/models-manifest.json missing signatureB64"
+          assert data.get("catalogRevision", 0) >= 1, "invalid catalogRevision"
+          print("CATALOG_OK rev=", data["catalogRevision"], "models=", len(data.get("models", [])))
+          PY
 
       - name: Cache sherpa-onnx AAR
         uses: actions/cache@v4

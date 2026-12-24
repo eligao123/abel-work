@@ -2,6 +2,7 @@ package org.mobileagent.v2.app.remote.tunnel
 
 import org.mobileagent.v2.app.rag.HostRagE1Result
 import org.mobileagent.v2.app.rag.HostRagToolHandler
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CopyOnWriteArrayList
@@ -36,6 +37,12 @@ internal data class HostJobApprovalCardState(
     val jobId: String? = null,
     val clientJobKey: String? = null,
     val statusMessage: String? = null,
+    val dataEgressScope: String? = null,
+    val workspaceBaseRev: String? = null,
+    val intentHash: String? = null,
+    val ledgerSeqId: Long? = null,
+    val backendKind: String? = null,
+    val approvalNonce: String? = null,
 ) {
     override fun toString(): String =
         "HostJobApprovalCardState(proposalId=$proposalId, hostNodeId=$hostNodeId, label=$label, " +
@@ -55,6 +62,130 @@ internal fun redactFeedbackText(raw: String): String = raw
     .replace(FEEDBACK_BEARER, "[已隐藏]")
     .replace(FEEDBACK_API_KEY, "[已隐藏]")
     .replace(FEEDBACK_SECRET_WORD, "[已隐藏]")
+
+private fun sanitizeApprovalDisplay(raw: String, maxChars: Int): String =
+    AbelWorkTunnelCopy.sanitizeDisplayText(redactFeedbackText(raw), maxChars)
+
+private fun approvalRiskFor(scopeRaw: String, backendRaw: String): HostJobRiskAssessment {
+    val scope = scopeRaw.trim().lowercase(Locale.ROOT)
+    val backend = backendRaw.trim().lowercase(Locale.ROOT)
+    return when {
+        scope == "local_only" -> HostJobRiskAssessment(HostJobRiskTier.STANDARD, emptyList())
+        scope == "cloud_byok" || backend.contains("cloud") -> HostJobRiskAssessment(
+            HostJobRiskTier.HIGH_RISK,
+            listOf("会将工作区数据外发至云端模型"),
+        )
+        else -> HostJobRiskAssessment(
+            HostJobRiskTier.HIGH_RISK,
+            listOf("尚未确认数据外发范围"),
+        )
+    }
+}
+
+private fun mapApprovalPendingToCard(
+    hostNodeId: String,
+    event: HostApprovalPendingEvent,
+): HostJobApprovalCardState {
+    val safeSummary = sanitizeApprovalDisplay(event.summary, 120)
+    val safeToolName = sanitizeApprovalDisplay(event.toolName, 96)
+    val safeBackend = sanitizeApprovalDisplay(event.backendKind, 48)
+    val scope = event.dataEgressScope.trim()
+    val risk = approvalRiskFor(scope, event.backendKind)
+    val fallbackLabel = safeToolName.ifBlank { "等待确认的电脑操作" }
+    return HostJobApprovalCardState(
+        proposalId = event.approvalId.trim(),
+        hostNodeId = hostNodeId.trim(),
+        label = safeSummary.ifBlank { fallbackLabel },
+        commandDisplay = safeToolName.ifBlank { "待确认操作" },
+        workDirDisplay = "",
+        expiresAtMs = event.expiresAtMs,
+        riskTier = risk.tier,
+        riskReasons = risk.reasons,
+        status = HostJobApprovalStatus.PENDING,
+        dataEgressScope = scope,
+        workspaceBaseRev = event.workspaceBaseRev.trim(),
+        intentHash = event.intentHash.trim(),
+        ledgerSeqId = event.ledgerSeqId,
+        backendKind = safeBackend,
+        approvalNonce = event.nonce.trim(),
+    )
+}
+
+internal fun cardStateFromApprovalPending(
+    hostNodeId: String,
+    event: HostApprovalPendingEvent,
+): HostJobApprovalCardState = mapApprovalPendingToCard(hostNodeId, event)
+
+private fun signApprovalCardRequest(
+    card: HostJobApprovalCardState,
+    decision: String,
+    nowMs: Long,
+    signer: ApprovalSignatureProvider,
+): HostApprovalDecideRequest {
+    if (decision != "approve" && decision != "deny") {
+        throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批决定无效")
+    }
+    if (card.status == HostJobApprovalStatus.EXPIRED) {
+        throw AbelTunnelException(AbelTunnelErrors.ERR_APPROVAL_EXPIRED, "审批已过期")
+    }
+    if (card.status != HostJobApprovalStatus.PENDING) {
+        throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "当前确认状态不可签署")
+    }
+    val approvalId = card.proposalId.trim()
+    val intentHash = card.intentHash?.trim().orEmpty()
+    val workspaceBaseRev = card.workspaceBaseRev?.trim().orEmpty()
+    val dataEgressScope = card.dataEgressScope?.trim().orEmpty()
+    val nonce = card.approvalNonce?.trim().orEmpty()
+    val ledgerSeqId = card.ledgerSeqId
+    if (
+        approvalId.isBlank() || intentHash.isBlank() || workspaceBaseRev.isBlank() ||
+        dataEgressScope.isBlank() || nonce.isBlank() || ledgerSeqId == null ||
+        ledgerSeqId < 0L || card.expiresAtMs < 0L
+    ) {
+        throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批信息不完整，无法签署")
+    }
+    if (nowMs >= card.expiresAtMs) {
+        throw AbelTunnelException(AbelTunnelErrors.ERR_APPROVAL_EXPIRED, "审批已过期")
+    }
+    val canonical = buildCanonicalApprovalPayload(
+        approvalId = approvalId,
+        intentHash = intentHash,
+        workspaceBaseRev = workspaceBaseRev,
+        dataEgressScope = dataEgressScope,
+        nonce = nonce,
+        expiresAtMs = card.expiresAtMs,
+        ledgerSeqId = ledgerSeqId,
+        decision = decision,
+    )
+    val ticket = try {
+        signer.sign(canonical)
+    } catch (e: AbelTunnelException) {
+        throw e
+    } catch (e: Exception) {
+        throw AbelTunnelException(AbelTunnelErrors.ERR_SIGNATURE_INVALID, "审批签名失败", e)
+    }
+    val signature = ticket.signatureDerBase64.trim()
+    if (signature.isEmpty()) {
+        throw AbelTunnelException(AbelTunnelErrors.ERR_SIGNATURE_INVALID, "审批签名为空")
+    }
+    val pubkey = ticket.pubkeySpkiBase64?.trim()?.takeIf { it.isNotEmpty() }
+    return HostApprovalDecideRequest(
+        approvalId = approvalId,
+        decision = decision,
+        nonce = nonce,
+        expiresAtMs = card.expiresAtMs,
+        signatureDerB64 = signature,
+        pubkeySpkiB64 = pubkey,
+        isStrongBoxBacked = ticket.isStrongBoxBacked,
+    )
+}
+
+internal fun buildSignedApprovalDecideRequest(
+    card: HostJobApprovalCardState,
+    decision: String,
+    nowMs: Long,
+    signer: ApprovalSignatureProvider,
+): HostApprovalDecideRequest = signApprovalCardRequest(card, decision, nowMs, signer)
 
 internal interface AbelHostCapabilityProvider {
     fun inspectPairedHost(): AbelHostInspectionSummary?
@@ -1346,6 +1477,18 @@ internal class AbelChatHostJobCoordinator(
         internal const val MIN_CHAT_TAIL_BYTES = 512
         internal const val MAX_CHAT_TAIL_BYTES = 4096
         private const val MAX_LABEL_CHARS = 64
+
+        internal fun cardStateFromApprovalPending(
+            hostNodeId: String,
+            event: HostApprovalPendingEvent,
+        ): HostJobApprovalCardState = mapApprovalPendingToCard(hostNodeId, event)
+
+        internal fun buildSignedApprovalDecideRequest(
+            card: HostJobApprovalCardState,
+            decision: String,
+            nowMs: Long,
+            signer: ApprovalSignatureProvider,
+        ): HostApprovalDecideRequest = signApprovalCardRequest(card, decision, nowMs, signer)
 
         const val UNPAIRED_MESSAGE = "尚未配对电脑，请先在设置中完成配对后再试"
         const val INVALID_INPUT_MESSAGE = "任务参数不完整，请检查命令和目录后重试"

@@ -27,6 +27,85 @@ pub const UP_CONFIG_SCHEMA: &str = "abel-hostd.config.v1";
 pub const DEFAULT_UP_TTL_SECS: u64 = crate::cli::DEFAULT_PAIR_TTL_SECS;
 const MAX_LABEL_CHARS: usize = 64;
 
+#[cfg(feature = "agent-sandbox")]
+fn planner_workspace_rev_provider(workspace_dir: PathBuf) -> crate::rpc::WorkspaceRevProvider {
+    std::sync::Arc::new(move || {
+        crate::planner::WorkspaceSnapshot::capture(&workspace_dir)
+            .map(|snapshot| snapshot.workspace_rev)
+            .map_err(|error| crate::sandbox::SandboxError::InvalidInput(error.to_string()))
+    })
+}
+
+/// Mounts the approval ledger and, when a valid provider vault exists, the
+/// proxy ledger + planner bus used by `/plan`. Missing `providers.json` keeps
+/// the approval bus available while leaving the planner fail-closed.
+#[cfg(feature = "agent-sandbox")]
+pub fn mount_agent_sandbox_runtime(
+    service: &HostService,
+    state_dir: &Path,
+    workspace_dir: &Path,
+    allow_dirs: &[PathBuf],
+) -> Result<Option<crate::provider_vault::ProviderVault>, String> {
+    use crate::provider_vault::{ProviderVault, VaultLoadOutcome};
+    use crate::proxy::ledger::Ledger;
+    use crate::proxy::taint::TaintScanner;
+    use crate::rpc::PlannerBus;
+    use crate::sandbox::approval_ledger::ApprovalLedger;
+    use std::sync::Arc;
+
+    let approval_ledger = Arc::new(
+        ApprovalLedger::open(state_dir)
+            .map_err(|error| format!("failed to open approval ledger: {error}"))?,
+    );
+    service.attach_approval_ledger(
+        approval_ledger.clone(),
+        Some(planner_workspace_rev_provider(workspace_dir.to_path_buf())),
+    )?;
+
+    let vault = match ProviderVault::load(Some(workspace_dir), allow_dirs)
+        .map_err(|error| format!("failed to load provider vault: {error}"))?
+    {
+        VaultLoadOutcome::Missing => return Ok(None),
+        VaultLoadOutcome::Loaded(vault) => vault,
+    };
+
+    let proxy_ledger = Arc::new(
+        Ledger::open(state_dir.join("abel_hostd.db"))
+            .map_err(|error| format!("failed to open proxy ledger: {error}"))?,
+    );
+    let taint = Arc::new(TaintScanner::new());
+    service
+        .extensions()
+        .set_taint_hook(crate::proxy::make_local_rag_taint_hook(
+            proxy_ledger.clone(),
+            taint.clone(),
+        ))
+        .map_err(|error| format!("failed to attach local-rag taint hook: {error}"))?;
+
+    let canonical_workspace = fs::canonicalize(workspace_dir)
+        .map_err(|error| format!("failed to resolve planner workspace: {error}"))?;
+    let mut planner = PlannerBus::new(
+        approval_ledger.clone(),
+        proxy_ledger.clone(),
+        taint.clone(),
+        canonical_workspace.clone(),
+        vault.seat_configs(),
+        Some(planner_workspace_rev_provider(canonical_workspace)),
+    )
+    .with_token_budget(vault.token_budget_limit());
+    if !allow_dirs.is_empty() {
+        planner = planner.with_allowed_roots(allow_dirs.to_vec());
+    }
+    if let Some(endpoint) = vault.scout_endpoint() {
+        planner = planner.with_scout_endpoint(endpoint);
+    }
+    if let Some(endpoint) = vault.converger_endpoint() {
+        planner = planner.with_converger_endpoint(endpoint);
+    }
+    service.attach_planner(Arc::new(planner))?;
+    Ok(Some(vault))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpOptions {
     pub state_dir: Option<PathBuf>,
@@ -615,6 +694,10 @@ pub async fn run_up(options: UpOptions) -> Result<(), String> {
         job_config,
         Some(label.clone()),
     );
+    #[cfg(feature = "agent-sandbox")]
+    {
+        mount_agent_sandbox_runtime(&service, &state_dir, &workspace_dir, &allow_dirs)?;
+    }
     let (shutdown_tx, join) = spawn_accept_loop(endpoint.clone(), service.clone());
 
     let paired_count = crate::peers::active_authorized_count(&state_dir);

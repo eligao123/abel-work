@@ -832,6 +832,50 @@ class CloudSlowBrainProtocolTest {
         assertFalse(missingUsageErr is RefusedResponseWithUsageException)
     }
 
+    @Test
+    fun `action kind formatting aliases normalize while invented clock actions fail closed`() {
+        val parsed = CloudSlowBrainProtocol.parseResponseJson(envelope(TAP.replace("\"TAP\"", "\" click \"")))
+        assertEquals(ActionKind.TAP, parsed.actionKind)
+        val openAlias = CloudSlowBrainProtocol.parseResponseJson(
+            envelope("""{"actionKind":"open-app","nodeId":null,"xPx":null,"yPx":null,"endXPx":null,"endYPx":null,"text":"时钟","done":false,"summary":null}"""),
+        )
+        assertEquals(ActionKind.LAUNCH_APP, openAlias.actionKind)
+        assertEquals("时钟", openAlias.appName)
+        val inputAlias = CloudSlowBrainProtocol.parseResponseJson(
+            envelope("""{"actionKind":"input text","nodeId":"n0","xPx":null,"yPx":null,"endXPx":null,"endYPx":null,"text":"07:30","done":false,"summary":null}"""),
+        )
+        assertEquals(ActionKind.TYPE_TEXT, inputAlias.actionKind)
+        assertEquals("07:30", inputAlias.text)
+
+        for (invented in listOf("ADD_ALARM", "SET_ALARM", "CREATE_ALARM", "OPEN_ALARM", "SCROLL", "UNKNOWN", "NOPE")) {
+            val error = assertThrows(ActionProtocolInvalidException::class.java) {
+                CloudSlowBrainProtocol.parseResponseJson(envelope(TAP.replace("\"TAP\"", quote(invented))))
+            }
+            assertTrue(error.protocolReason.contains("unknown actionKind"), invented)
+        }
+        // Aliases keep fail-closed shape, field allowlist and safety validation.
+        assertThrows(ActionProtocolInvalidException::class.java) {
+            CloudSlowBrainProtocol.parseResponseJson(
+                envelope(TAP.replace("\"TAP\"", "\"CLICK\"").replace("\"text\":null", "\"text\":\"x\"")),
+            )
+        }
+        assertThrows(ActionProtocolInvalidException::class.java) {
+            CloudSlowBrainProtocol.parseResponseJson(envelope(TAP.replace("\"TAP\"", "\"OPEN_APP\"")))
+        }
+        assertThrows(ActionProtocolInvalidException::class.java) {
+            CloudSlowBrainProtocol.parseResponseJson(
+                envelope(TAP.replace("\"TAP\"", "\"CLICK\"").replace("\"summary\":null", "\"summary\":null,\"approved\":true")),
+            )
+        }
+
+        val request = CloudSlowBrainProtocol.buildChatRequestJson("m", "p")
+        assertTrue(
+            "Allowed actionKind values ONLY: TAP, LONG_PRESS, SWIPE, TYPE_TEXT, BACK, HOME, OPEN_QUICK_SETTINGS, LAUNCH_APP, SUBMIT, SEND, DELETE, PAY" in request,
+        )
+        assertTrue("Never invent other kinds (e.g. ADD_ALARM, SET_ALARM)" in request)
+        assertTrue("for Clock alarms" in request && "Add alarm (+)" in request)
+    }
+
     private fun assertRejected(body: String) {
         assertThrows(IllegalArgumentException::class.java, { CloudSlowBrainProtocol.parseResponseJson(body) }, body)
     }

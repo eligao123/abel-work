@@ -159,6 +159,13 @@ object VariantSheetFormatter {
         VariantToolPolicy.TOOL_INSPECT_CURRENT_SCREEN -> "读屏"
         VariantToolPolicy.TOOL_RECORD_LANGUAGE_NOTE -> "记录语言笔记"
         VariantToolPolicy.TOOL_RUN_AUDITED_NODE_COMMAND -> "受审电脑命令"
+        VariantToolPolicy.TOOL_MEMORY_SEARCH -> "记忆搜索"
+        VariantToolPolicy.TOOL_HOST_RAG_SEARCH -> "宿主机知识检索"
+        VariantToolPolicy.TOOL_ACTIVATE_SPECIALIST -> "专精调度"
+        VariantToolPolicy.TOOL_DISCOVER_TOOLS -> "工具发现"
+        VariantToolPolicy.TOOL_RECALL_MEMORY -> "记忆召回"
+        VariantToolPolicy.TOOL_UPSERT_WORKSTREAM -> "任务流更新"
+        VariantToolPolicy.TOOL_RECORD_TACTICAL_LESSON -> "经验记录"
         else -> "其他受限工具"
     }
 
@@ -168,12 +175,13 @@ object VariantSheetFormatter {
         val activeText = if (effectiveTools.isEmpty()) {
             "无（纯对话只读）"
         } else {
-            effectiveTools.sorted().joinToString("、", transform = ::toolLabel)
+            effectiveTools.sorted().map(::toolLabel).distinct().joinToString("、")
         }
         return if (prunedTools.isEmpty()) {
             activeText
         } else {
-            "$activeText（已裁剪：${prunedTools.sorted().joinToString("、", transform = ::toolLabel)}）"
+            val prunedText = prunedTools.sorted().map(::toolLabel).distinct().joinToString("、")
+            "$activeText（已裁剪：$prunedText）"
         }
     }
 

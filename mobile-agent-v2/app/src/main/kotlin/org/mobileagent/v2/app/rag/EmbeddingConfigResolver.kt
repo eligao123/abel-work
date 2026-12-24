@@ -49,14 +49,20 @@ object EmbeddingConfigResolver {
         val rawBase = if (reuse) settings.baseUrl.trim() else settings.embeddingBaseUrl.trim()
         val key = if (reuse) settings.apiKey.orEmpty().trim() else settings.embeddingApiKey.trim()
         val model = settings.embeddingModel.trim()
+        val enabled = when (settings.embeddingProviderMode) {
+            EmbeddingProviderMode.REMOTE_BYOK -> true
+            EmbeddingProviderMode.DISABLED -> false
+            EmbeddingProviderMode.LOCAL_OFFLINE -> settings.embeddingEnabled
+        }
         val config = EmbeddingConfig(
-            enabled = settings.embeddingEnabled,
+            enabled = enabled,
             baseUrl = normalizeBaseUrl(rawBase),
             model = model,
             apiKey = key,
             timeoutMs = settings.embeddingTimeoutMs,
             maxBatchSize = settings.embeddingMaxBatchSize,
             reusePrimaryAuth = reuse,
+            providerMode = settings.embeddingProviderMode,
         ).normalized().withPrimaryEndpoint(settings.baseUrl, primaryHostLabel(settings.baseUrl))
         return validate(config, cooldown, reusedPrimaryAuth = reuse)
     }

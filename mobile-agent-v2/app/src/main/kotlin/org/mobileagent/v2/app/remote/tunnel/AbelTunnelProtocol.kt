@@ -37,9 +37,20 @@ internal object AbelTunnelProtocol {
     const val TOOL_JOB_SUBSCRIBE = "job.subscribe"
     const val TOOL_JOB_CANCEL = "job.cancel"
     const val TOOL_JOB_LIST = "job.list"
+    const val TOOL_APPROVAL_SUBSCRIBE = "approval.subscribe"
+    const val TOOL_APPROVAL_DECIDE = "approval.decide"
+    const val EVENT_APPROVAL_PENDING = "approval.pending"
+    const val EVENT_APPROVAL_RESOLVED = "approval.resolved"
+    const val TOOL_PLAN_START = "plan.start"
+    const val TOOL_PLAN_SUBSCRIBE = "plan.subscribe"
+    const val TOOL_PLAN_APPROVE = "plan.approve"
+    const val EVENT_PLAN_EVENT = "plan.event"
     const val TOOL_EXT_LIST = "ext.list"
     const val TOOL_EXT_PREVIEW = "ext.preview"
     const val TOOL_EXT_INVOKE = "ext.invoke"
+    const val TOOL_MCP_LIST_SERVERS = "mcp.list_servers"
+    const val TOOL_MCP_LIST_TOOLS = "mcp.list_tools"
+    const val TOOL_MCP_CALL_TOOL = "mcp.call_tool"
     const val EXT_ID_DESKTOP_EYE = "desktop-eye"
     const val EXT_CAPABILITY_DESKTOP_READ = "desktop_read"
     const val MAX_SLEEP_MS = 60_000L
@@ -122,6 +133,17 @@ internal object AbelTunnelErrors {
     const val JOB_DUPLICATE_CLIENT_KEY = "JOB_DUPLICATE_CLIENT_KEY"
     const val JOB_SPAWN_FAILED = "JOB_SPAWN_FAILED"
     const val JOB_INTERNAL_ERROR = "JOB_INTERNAL_ERROR"
+    const val ERR_WORKSPACE_REV_DRIFT = "ERR_WORKSPACE_REV_DRIFT"
+    const val ERR_APPROVAL_EXPIRED = "ERR_APPROVAL_EXPIRED"
+    const val ERR_APPROVAL_REPLAY = "ERR_APPROVAL_REPLAY"
+    const val ERR_SIGNATURE_INVALID = "ERR_SIGNATURE_INVALID"
+
+    val APPROVAL_ERROR_CODES: List<String> = listOf(
+        ERR_WORKSPACE_REV_DRIFT,
+        ERR_APPROVAL_EXPIRED,
+        ERR_APPROVAL_REPLAY,
+        ERR_SIGNATURE_INVALID,
+    )
 
     val PROTOCOL_ERROR_CODES: List<String> = listOf(
         PROTOCOL_MISMATCH,
@@ -182,6 +204,29 @@ internal object AbelExtensionErrors {
     val PASSTHROUGH_PREVIEW_ERROR_CODES: Set<String> = setOf(
         PREVIEW_TOKEN_REQUIRED,
         PREVIEW_MISMATCH,
+    )
+}
+
+/** Separate MCP error alphabet; keeps [AbelTunnelErrors.ALL_ERROR_CODES] unchanged. */
+internal object AbelMcpErrors {
+    const val MCP_INVALID_REQUEST = "MCP_INVALID_REQUEST"
+    const val MCP_SERVER_NOT_FOUND = "MCP_SERVER_NOT_FOUND"
+    const val MCP_TOOL_NOT_ALLOWED = "MCP_TOOL_NOT_ALLOWED"
+    const val MCP_EXEC_FAILED = "MCP_EXEC_FAILED"
+    const val MCP_TIMEOUT = "MCP_TIMEOUT"
+    const val MCP_FRAME_TOO_LARGE = "MCP_FRAME_TOO_LARGE"
+    const val MCP_PROTOCOL_ERROR = "MCP_PROTOCOL_ERROR"
+    const val MCP_TOOL_ERROR = "MCP_TOOL_ERROR"
+
+    val ALL_ERROR_CODES: List<String> = listOf(
+        MCP_INVALID_REQUEST,
+        MCP_SERVER_NOT_FOUND,
+        MCP_TOOL_NOT_ALLOWED,
+        MCP_EXEC_FAILED,
+        MCP_TIMEOUT,
+        MCP_FRAME_TOO_LARGE,
+        MCP_PROTOCOL_ERROR,
+        MCP_TOOL_ERROR,
     )
 }
 
@@ -651,18 +696,24 @@ internal data class AbelPairRequest(
     val protocolVersion: Int = AbelTunnelProtocol.PROTOCOL_VERSION,
     val pairToken: String,
     val deviceLabel: String = "",
+    val strongboxPubkeySpkiB64: String? = null,
 ) {
-    fun toJson(): String = StrictJsonCodec.encode(
-        linkedMapOf(
+    fun toJson(): String {
+        val fields = linkedMapOf<String, Any?>(
             "type" to AbelTunnelProtocol.TYPE_PAIR,
             "protocol_version" to protocolVersion,
             "pair_token" to pairToken,
             "device_label" to deviceLabel,
-        ),
-    )
+        )
+        strongboxPubkeySpkiB64?.trim()?.takeIf { it.isNotEmpty() }?.let { publicKey ->
+            fields["strongbox_pubkey_spki_b64"] = publicKey
+        }
+        return StrictJsonCodec.encode(fields)
+    }
 
     override fun toString(): String =
-        "AbelPairRequest(protocolVersion=$protocolVersion, deviceLabel=$deviceLabel, pairTokenPresent=${pairToken.isNotEmpty()})"
+        "AbelPairRequest(protocolVersion=$protocolVersion, deviceLabel=$deviceLabel, " +
+            "pairTokenPresent=${pairToken.isNotEmpty()}, strongboxPubkeyPresent=${!strongboxPubkeySpkiB64.isNullOrBlank()})"
 
     companion object {
         fun parse(raw: String): AbelPairRequest = try {
@@ -674,6 +725,7 @@ internal data class AbelPairRequest(
                 protocolVersion = requiredInt(obj, "protocol_version"),
                 pairToken = requiredText(obj, "pair_token"),
                 deviceLabel = optionalText(obj, "device_label") ?: "",
+                strongboxPubkeySpkiB64 = optionalNonBlankText(obj, "strongbox_pubkey_spki_b64"),
             )
         } catch (e: AbelTunnelException) {
             throw e
@@ -1189,6 +1241,13 @@ internal data class JobTailResult(
     val chunk: String,
     val eof: Boolean,
     val logTruncated: Boolean,
+    /**
+     * Non-null only when a pull stream carries a non-job event (for example `plan.event` or
+     * `approval.pending` / `approval.resolved`). The native stream parser funnels every frame
+     * through [JobTailResult.fromJsonObject]; keeping the raw object here lets [AbelTunnelClient]
+     * decode typed stream events without changing the JNI framing contract.
+     */
+    val streamPayload: Map<String, Any?>? = null,
 ) {
     internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
         "job_id" to jobId,
@@ -1203,7 +1262,7 @@ internal data class JobTailResult(
     fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
 
     override fun toString(): String =
-        "JobTailResult(jobId=$jobId, state=$state, offset=$offset, nextOffset=$nextOffset, chunkChars=${chunk.length}, eof=$eof, logTruncated=$logTruncated)"
+        "JobTailResult(jobId=$jobId, state=$state, offset=$offset, nextOffset=$nextOffset, chunkChars=${chunk.length}, eof=$eof, logTruncated=$logTruncated, streamEvent=${streamPayload != null})"
 
     companion object {
         fun parse(raw: String): JobTailResult = try {
@@ -1215,6 +1274,23 @@ internal data class JobTailResult(
         }
 
         internal fun fromJsonObject(obj: Map<String, Any?>): JobTailResult {
+            val eventType = obj["type"] as? String
+            val eventName = obj["event"] as? String
+            if (eventType == AbelTunnelProtocol.EVENT_PLAN_EVENT ||
+                eventName == AbelTunnelProtocol.EVENT_APPROVAL_PENDING ||
+                eventName == AbelTunnelProtocol.EVENT_APPROVAL_RESOLVED
+            ) {
+                return JobTailResult(
+                    jobId = "",
+                    state = AbelJobState.RUNNING,
+                    offset = 0L,
+                    nextOffset = 0L,
+                    chunk = "",
+                    eof = false,
+                    logTruncated = false,
+                    streamPayload = obj,
+                )
+            }
             val offset = jobLong(obj, "offset")
             val nextOffset = jobLong(obj, "next_offset")
             if (offset < 0L || nextOffset < offset) {
@@ -1493,6 +1569,811 @@ internal data class AbelControlResult(
 
 internal const val ABEL_STREAM_ERR_UNSUPPORTED = "UNSUPPORTED"
 internal const val ABEL_STREAM_ERR_INVALID_HANDLE = "INVALID_HANDLE"
+
+private val APPROVAL_DECISIONS = setOf("approve", "deny")
+
+private fun optionalBool(obj: Map<String, Any?>, key: String): Boolean? {
+    if (!obj.containsKey(key) || obj[key] == null) return null
+    return obj[key] as? Boolean ?: throw IllegalArgumentException("invalid $key")
+}
+
+private fun optionalNonBlankText(obj: Map<String, Any?>, key: String): String? {
+    val value = optionalText(obj, key) ?: return null
+    if (value.isBlank()) throw IllegalArgumentException("invalid $key")
+    return value
+}
+
+internal data class HostApprovalPendingEvent(
+    val approvalId: String,
+    val sessionId: String,
+    val backendKind: String,
+    val toolName: String,
+    val summary: String,
+    val intentHash: String,
+    val workspaceBaseRev: String,
+    val dataEgressScope: String,
+    val nonce: String,
+    val expiresAtMs: Long,
+    val ledgerSeqId: Long,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "approval_id" to approvalId,
+        "session_id" to sessionId,
+        "backend_kind" to backendKind,
+        "tool_name" to toolName,
+        "summary" to summary,
+        "intent_hash" to intentHash,
+        "workspace_base_rev" to workspaceBaseRev,
+        "data_egress_scope" to dataEgressScope,
+        "nonce" to nonce,
+        "expires_at_ms" to expiresAtMs,
+        "ledger_seq_id" to ledgerSeqId,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostApprovalPendingEvent = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批待确认事件格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostApprovalPendingEvent = try {
+            val expiresAtMs = requiredLong(obj, "expires_at_ms")
+            val ledgerSeqId = requiredLong(obj, "ledger_seq_id")
+            if (expiresAtMs < 0L || ledgerSeqId < 0L) {
+                throw IllegalArgumentException("negative approval timestamp or ledger sequence")
+            }
+            HostApprovalPendingEvent(
+                approvalId = requiredText(obj, "approval_id"),
+                sessionId = requiredText(obj, "session_id"),
+                backendKind = requiredText(obj, "backend_kind"),
+                toolName = requiredText(obj, "tool_name"),
+                summary = requiredAnyString(obj, "summary"),
+                intentHash = requiredText(obj, "intent_hash"),
+                workspaceBaseRev = requiredText(obj, "workspace_base_rev"),
+                dataEgressScope = requiredText(obj, "data_egress_scope"),
+                nonce = requiredText(obj, "nonce"),
+                expiresAtMs = expiresAtMs,
+                ledgerSeqId = ledgerSeqId,
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批待确认事件格式无效", e)
+        }
+    }
+}
+
+internal data class HostApprovalResolvedEvent(
+    val approvalId: String,
+    val state: String,
+    val readbackEvidenceSha256: String? = null,
+    val updatedMs: Long,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "approval_id" to approvalId,
+        "state" to state,
+        "readback_evidence_sha256" to readbackEvidenceSha256,
+        "updated_ms" to updatedMs,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostApprovalResolvedEvent = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批结果事件格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostApprovalResolvedEvent = try {
+            val updatedMs = requiredLong(obj, "updated_ms")
+            if (updatedMs < 0L) throw IllegalArgumentException("negative updated_ms")
+            HostApprovalResolvedEvent(
+                approvalId = requiredText(obj, "approval_id"),
+                state = requiredText(obj, "state"),
+                readbackEvidenceSha256 = optionalNonBlankText(obj, "readback_evidence_sha256"),
+                updatedMs = updatedMs,
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批结果事件格式无效", e)
+        }
+    }
+}
+
+internal data class HostApprovalDecideRequest(
+    val approvalId: String,
+    val decision: String,
+    val nonce: String,
+    val expiresAtMs: Long,
+    val signatureDerB64: String,
+    val pubkeySpkiB64: String? = null,
+    val isStrongBoxBacked: Boolean? = null,
+) {
+    val isStrongboxBacked: Boolean? get() = isStrongBoxBacked
+
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "approval_id" to approvalId,
+        "decision" to decision,
+        "nonce" to nonce,
+        "expires_at_ms" to expiresAtMs,
+        "signature_der_b64" to signatureDerB64,
+        "pubkey_spki_b64" to pubkeySpkiB64,
+        "is_strongbox_backed" to isStrongBoxBacked,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostApprovalDecideRequest = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批决定请求格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostApprovalDecideRequest = try {
+            val decision = requiredText(obj, "decision")
+            if (decision !in APPROVAL_DECISIONS) {
+                throw IllegalArgumentException("invalid decision")
+            }
+            val expiresAtMs = requiredLong(obj, "expires_at_ms")
+            if (expiresAtMs < 0L) throw IllegalArgumentException("negative expires_at_ms")
+            HostApprovalDecideRequest(
+                approvalId = requiredText(obj, "approval_id"),
+                decision = decision,
+                nonce = requiredText(obj, "nonce"),
+                expiresAtMs = expiresAtMs,
+                signatureDerB64 = requiredText(obj, "signature_der_b64"),
+                pubkeySpkiB64 = optionalNonBlankText(obj, "pubkey_spki_b64"),
+                isStrongBoxBacked = optionalBool(obj, "is_strongbox_backed"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批决定请求格式无效", e)
+        }
+    }
+}
+
+internal data class HostApprovalDecideResponse(
+    val approvalId: String,
+    val state: String,
+    val ledgerSeqId: Long,
+    val errorCode: String? = null,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "approval_id" to approvalId,
+        "state" to state,
+        "ledger_seq_id" to ledgerSeqId,
+        "error_code" to errorCode,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostApprovalDecideResponse = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批决定响应格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostApprovalDecideResponse = try {
+            val ledgerSeqId = requiredLong(obj, "ledger_seq_id")
+            if (ledgerSeqId < 0L) throw IllegalArgumentException("negative ledger_seq_id")
+            HostApprovalDecideResponse(
+                approvalId = requiredText(obj, "approval_id"),
+                state = requiredText(obj, "state"),
+                ledgerSeqId = ledgerSeqId,
+                errorCode = optionalNonBlankText(obj, "error_code"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批决定响应格式无效", e)
+        }
+    }
+}
+
+
+internal enum class PlanPrivacyMode {
+    CLOUD_MULTI_SEAT,
+    LOCAL_DEGRADED_SINGLE,
+    LOCAL_BLOCKED_NO_BACKEND;
+
+    val wire: String get() = name
+
+    companion object {
+        fun fromWire(raw: String?): PlanPrivacyMode? = entries.firstOrNull { it.wire == raw }
+    }
+}
+
+internal enum class PlanStage {
+    SCOUTING,
+    PRIVACY_GATE,
+    BROADCASTING,
+    REFILLING,
+    CONVERGING,
+    FROZEN,
+    BLOCKED,
+    FAILED;
+
+    val wire: String get() = name
+
+    companion object {
+        fun fromWire(raw: String?): PlanStage? = entries.firstOrNull { it.wire == raw }
+    }
+}
+
+internal enum class PlanSeatStatus {
+    PENDING,
+    RUNNING,
+    DONE,
+    TIMED_OUT,
+    PRUNED;
+
+    val wire: String get() = name
+
+    companion object {
+        fun fromWire(raw: String?): PlanSeatStatus? = entries.firstOrNull { it.wire == raw }
+    }
+}
+
+private val PLAN_START_MODES = setOf("standard", "deep")
+
+private fun requiredPlanStringList(obj: Map<String, Any?>, key: String): List<String> {
+    val raw = obj[key] as? List<*> ?: throw IllegalArgumentException("invalid $key")
+    return raw.map { item ->
+        item as? String ?: throw IllegalArgumentException("invalid $key item")
+    }
+}
+
+private fun requiredPlanObjectList(obj: Map<String, Any?>, key: String): List<Map<String, Any?>> {
+    val raw = obj[key] as? List<*> ?: throw IllegalArgumentException("invalid $key")
+    return raw.map { item ->
+        val map = item as? Map<*, *> ?: throw IllegalArgumentException("invalid $key item")
+        val converted = linkedMapOf<String, Any?>()
+        for ((entryKey, entryValue) in map) {
+            val stringKey = entryKey as? String ?: throw IllegalArgumentException("invalid $key key")
+            converted[stringKey] = entryValue
+        }
+        converted
+    }
+}
+
+private fun optionalPlanObject(obj: Map<String, Any?>, key: String): Map<String, Any?>? {
+    if (!obj.containsKey(key) || obj[key] == null) return null
+    val map = obj[key] as? Map<*, *> ?: throw IllegalArgumentException("invalid $key")
+    val converted = linkedMapOf<String, Any?>()
+    for ((entryKey, entryValue) in map) {
+        val stringKey = entryKey as? String ?: throw IllegalArgumentException("invalid $key key")
+        converted[stringKey] = entryValue
+    }
+    return converted
+}
+
+internal data class HostPlanStartRequest(
+    val goal: String,
+    val workspaceRoot: String? = null,
+    val mode: String? = null,
+    val includeLocalOnly: Boolean? = null,
+    val sessionId: String? = null,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "goal" to goal,
+        "workspace_root" to workspaceRoot,
+        "mode" to mode,
+        "include_local_only" to includeLocalOnly,
+        "session_id" to sessionId,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanStartRequest = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划启动请求格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanStartRequest = try {
+            val mode = optionalNonBlankText(obj, "mode")
+            if (mode != null && mode !in PLAN_START_MODES) {
+                throw IllegalArgumentException("invalid mode")
+            }
+            HostPlanStartRequest(
+                goal = requiredText(obj, "goal"),
+                workspaceRoot = optionalNonBlankText(obj, "workspace_root"),
+                mode = mode,
+                includeLocalOnly = optionalBool(obj, "include_local_only"),
+                sessionId = optionalNonBlankText(obj, "session_id"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划启动请求格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanStartResponse(
+    val planId: String,
+    val sessionId: String,
+    val workspaceRev: String,
+    val state: String,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "plan_id" to planId,
+        "session_id" to sessionId,
+        "workspace_rev" to workspaceRev,
+        "state" to state,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanStartResponse = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划启动响应格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanStartResponse = try {
+            HostPlanStartResponse(
+                planId = requiredText(obj, "plan_id"),
+                sessionId = requiredText(obj, "session_id"),
+                workspaceRev = requiredText(obj, "workspace_rev"),
+                state = requiredText(obj, "state"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划启动响应格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanSubscribeRequest(
+    val planId: String,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "plan_id" to planId,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanSubscribeRequest = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划订阅请求格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanSubscribeRequest = try {
+            HostPlanSubscribeRequest(planId = requiredText(obj, "plan_id"))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划订阅请求格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanSeatProgress(
+    val role: String,
+    val modelId: String,
+    val status: PlanSeatStatus,
+    val elapsedMs: Long,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "role" to role,
+        "model_id" to modelId,
+        "status" to status.wire,
+        "elapsed_ms" to elapsedMs,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanSeatProgress = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划席位进度格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanSeatProgress = try {
+            val elapsedMs = requiredLong(obj, "elapsed_ms")
+            if (elapsedMs < 0L) throw IllegalArgumentException("negative elapsed_ms")
+            val status = PlanSeatStatus.fromWire(requiredText(obj, "status"))
+                ?: throw IllegalArgumentException("invalid status")
+            HostPlanSeatProgress(
+                role = requiredText(obj, "role"),
+                modelId = requiredText(obj, "model_id"),
+                status = status,
+                elapsedMs = elapsedMs,
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划席位进度格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanStep(
+    val stepId: String,
+    val title: String,
+    val rationale: String,
+    val touchedFiles: List<String>,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "step_id" to stepId,
+        "title" to title,
+        "rationale" to rationale,
+        "touched_files" to touchedFiles.toList(),
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanStep = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划步骤格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanStep = try {
+            HostPlanStep(
+                stepId = requiredText(obj, "step_id"),
+                title = requiredText(obj, "title"),
+                rationale = requiredAnyString(obj, "rationale"),
+                touchedFiles = requiredPlanStringList(obj, "touched_files"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划步骤格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanRisk(
+    val seat: String,
+    val severity: String,
+    val summary: String,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "seat" to seat,
+        "severity" to severity,
+        "summary" to summary,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanRisk = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划风险项格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanRisk = try {
+            HostPlanRisk(
+                seat = requiredText(obj, "seat"),
+                severity = requiredText(obj, "severity"),
+                summary = requiredAnyString(obj, "summary"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划风险项格式无效", e)
+        }
+    }
+}
+
+internal data class FrozenPlanArtifact(
+    val planId: String,
+    val sessionId: String,
+    val goal: String,
+    val workspaceRev: String,
+    val packSha256: String,
+    val artifactSha256: String,
+    val approvalId: String,
+    val nonce: String,
+    val expiresAtMs: Long,
+    val ledgerSeqId: Long,
+    val privacyMode: PlanPrivacyMode,
+    val dataEgressScope: String,
+    val quorumDegraded: Boolean,
+    val degradationReason: String? = null,
+    val activeSeats: List<String>,
+    val excludedCloudSeats: List<String>,
+    val planSteps: List<HostPlanStep>,
+    val touchedFiles: List<String>,
+    val risksAndObjections: List<HostPlanRisk>,
+    val preservedDissent: List<String>,
+    val unresolvedCaveats: List<String>,
+    val createdMs: Long,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "plan_id" to planId,
+        "session_id" to sessionId,
+        "goal" to goal,
+        "workspace_rev" to workspaceRev,
+        "pack_sha256" to packSha256,
+        "artifact_sha256" to artifactSha256,
+        "approval_id" to approvalId,
+        "nonce" to nonce,
+        "expires_at_ms" to expiresAtMs,
+        "ledger_seq_id" to ledgerSeqId,
+        "privacy_mode" to privacyMode.wire,
+        "data_egress_scope" to dataEgressScope,
+        "quorum_degraded" to quorumDegraded,
+        "degradation_reason" to degradationReason,
+        "active_seats" to activeSeats.toList(),
+        "excluded_cloud_seats" to excludedCloudSeats.toList(),
+        "plan_steps" to planSteps.map { it.toJsonObject() },
+        "touched_files" to touchedFiles.toList(),
+        "risks_and_objections" to risksAndObjections.map { it.toJsonObject() },
+        "preserved_dissent" to preservedDissent.toList(),
+        "unresolved_caveats" to unresolvedCaveats.toList(),
+        "created_ms" to createdMs,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): FrozenPlanArtifact = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "冻结规划产物格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): FrozenPlanArtifact = try {
+            val expiresAtMs = requiredLong(obj, "expires_at_ms")
+            val ledgerSeqId = requiredLong(obj, "ledger_seq_id")
+            val createdMs = requiredLong(obj, "created_ms")
+            if (expiresAtMs < 0L || ledgerSeqId < 0L || createdMs < 0L) {
+                throw IllegalArgumentException("negative plan timestamp or ledger sequence")
+            }
+            val privacyMode = PlanPrivacyMode.fromWire(requiredText(obj, "privacy_mode"))
+                ?: throw IllegalArgumentException("invalid privacy_mode")
+            FrozenPlanArtifact(
+                planId = requiredText(obj, "plan_id"),
+                sessionId = requiredText(obj, "session_id"),
+                goal = requiredText(obj, "goal"),
+                workspaceRev = requiredText(obj, "workspace_rev"),
+                packSha256 = requiredText(obj, "pack_sha256"),
+                artifactSha256 = requiredText(obj, "artifact_sha256"),
+                approvalId = requiredText(obj, "approval_id"),
+                nonce = requiredText(obj, "nonce"),
+                expiresAtMs = expiresAtMs,
+                ledgerSeqId = ledgerSeqId,
+                privacyMode = privacyMode,
+                dataEgressScope = requiredText(obj, "data_egress_scope"),
+                quorumDegraded = requiredBool(obj, "quorum_degraded"),
+                degradationReason = optionalNonBlankText(obj, "degradation_reason"),
+                activeSeats = requiredPlanStringList(obj, "active_seats"),
+                excludedCloudSeats = requiredPlanStringList(obj, "excluded_cloud_seats"),
+                planSteps = requiredPlanObjectList(obj, "plan_steps").map { HostPlanStep.fromJsonObject(it) },
+                touchedFiles = requiredPlanStringList(obj, "touched_files"),
+                risksAndObjections = requiredPlanObjectList(obj, "risks_and_objections").map { HostPlanRisk.fromJsonObject(it) },
+                preservedDissent = requiredPlanStringList(obj, "preserved_dissent"),
+                unresolvedCaveats = requiredPlanStringList(obj, "unresolved_caveats"),
+                createdMs = createdMs,
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "冻结规划产物格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanStreamEvent(
+    val planId: String,
+    val sequence: Long,
+    val stage: PlanStage,
+    val hop: Int,
+    val privacyMode: PlanPrivacyMode,
+    val quorumDegraded: Boolean,
+    val seats: List<HostPlanSeatProgress>,
+    val detail: String,
+    val packSha256: String? = null,
+    val workspaceRev: String? = null,
+    val frozenArtifact: FrozenPlanArtifact? = null,
+    val errorCode: String? = null,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "type" to AbelTunnelProtocol.EVENT_PLAN_EVENT,
+        "plan_id" to planId,
+        "sequence" to sequence,
+        "stage" to stage.wire,
+        "hop" to hop,
+        "privacy_mode" to privacyMode.wire,
+        "quorum_degraded" to quorumDegraded,
+        "seats" to seats.map { it.toJsonObject() },
+        "detail" to detail,
+        "pack_sha256" to packSha256,
+        "workspace_rev" to workspaceRev,
+        "frozen_artifact" to frozenArtifact?.toJsonObject(),
+        "error_code" to errorCode,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanStreamEvent = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划进度事件格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanStreamEvent = try {
+            val type = requiredText(obj, "type")
+            if (type != AbelTunnelProtocol.EVENT_PLAN_EVENT) throw IllegalArgumentException("invalid type")
+            val sequence = requiredLong(obj, "sequence")
+            if (sequence < 0L) throw IllegalArgumentException("negative sequence")
+            val hop = requiredInt(obj, "hop")
+            if (hop != 0 && hop != 1) throw IllegalArgumentException("invalid hop")
+            val stage = PlanStage.fromWire(requiredText(obj, "stage"))
+                ?: throw IllegalArgumentException("invalid stage")
+            val privacyMode = PlanPrivacyMode.fromWire(requiredText(obj, "privacy_mode"))
+                ?: throw IllegalArgumentException("invalid privacy_mode")
+            val frozenArtifact = optionalPlanObject(obj, "frozen_artifact")?.let {
+                FrozenPlanArtifact.fromJsonObject(it)
+            }
+            HostPlanStreamEvent(
+                planId = requiredText(obj, "plan_id"),
+                sequence = sequence,
+                stage = stage,
+                hop = hop,
+                privacyMode = privacyMode,
+                quorumDegraded = requiredBool(obj, "quorum_degraded"),
+                seats = requiredPlanObjectList(obj, "seats").map { HostPlanSeatProgress.fromJsonObject(it) },
+                detail = requiredAnyString(obj, "detail"),
+                packSha256 = optionalNonBlankText(obj, "pack_sha256"),
+                workspaceRev = optionalNonBlankText(obj, "workspace_rev"),
+                frozenArtifact = frozenArtifact,
+                errorCode = optionalNonBlankText(obj, "error_code"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划进度事件格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanApproveRequest(
+    val planId: String,
+    val approvalId: String,
+    val decision: String,
+    val nonce: String,
+    val expiresAtMs: Long,
+    val signatureDerB64: String,
+    val pubkeySpkiB64: String? = null,
+    val isStrongBoxBacked: Boolean? = null,
+) {
+    val isStrongboxBacked: Boolean? get() = isStrongBoxBacked
+
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "plan_id" to planId,
+        "approval_id" to approvalId,
+        "decision" to decision,
+        "nonce" to nonce,
+        "expires_at_ms" to expiresAtMs,
+        "signature_der_b64" to signatureDerB64,
+        "pubkey_spki_b64" to pubkeySpkiB64,
+        "is_strongbox_backed" to isStrongBoxBacked,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanApproveRequest = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划审批请求格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanApproveRequest = try {
+            val decision = requiredText(obj, "decision")
+            if (decision !in APPROVAL_DECISIONS) {
+                throw IllegalArgumentException("invalid decision")
+            }
+            val expiresAtMs = requiredLong(obj, "expires_at_ms")
+            if (expiresAtMs < 0L) throw IllegalArgumentException("negative expires_at_ms")
+            HostPlanApproveRequest(
+                planId = requiredText(obj, "plan_id"),
+                approvalId = requiredText(obj, "approval_id"),
+                decision = decision,
+                nonce = requiredText(obj, "nonce"),
+                expiresAtMs = expiresAtMs,
+                signatureDerB64 = requiredText(obj, "signature_der_b64"),
+                pubkeySpkiB64 = optionalNonBlankText(obj, "pubkey_spki_b64"),
+                isStrongBoxBacked = optionalBool(obj, "is_strongbox_backed"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划审批请求格式无效", e)
+        }
+    }
+}
+
+internal data class HostPlanApproveResponse(
+    val planId: String,
+    val approvalId: String,
+    val state: String,
+    val ledgerSeqId: Long,
+    val errorCode: String? = null,
+) {
+    internal fun toJsonObject(): Map<String, Any?> = linkedMapOf(
+        "plan_id" to planId,
+        "approval_id" to approvalId,
+        "state" to state,
+        "ledger_seq_id" to ledgerSeqId,
+        "error_code" to errorCode,
+    )
+
+    fun toJson(): String = StrictJsonCodec.encode(toJsonObject())
+
+    companion object {
+        fun parse(raw: String): HostPlanApproveResponse = try {
+            fromJsonObject(ABEL_JSON.parseObject(raw))
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划审批响应格式无效", e)
+        }
+
+        internal fun fromJsonObject(obj: Map<String, Any?>): HostPlanApproveResponse = try {
+            val ledgerSeqId = requiredLong(obj, "ledger_seq_id")
+            if (ledgerSeqId < 0L) throw IllegalArgumentException("negative ledger_seq_id")
+            HostPlanApproveResponse(
+                planId = requiredText(obj, "plan_id"),
+                approvalId = requiredText(obj, "approval_id"),
+                state = requiredText(obj, "state"),
+                ledgerSeqId = ledgerSeqId,
+                errorCode = optionalNonBlankText(obj, "error_code"),
+            )
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划审批响应格式无效", e)
+        }
+    }
+}
 
 /** Result of opening a pull-based host stream (for example `job.subscribe`). */
 internal sealed class AbelStreamOpenResult {

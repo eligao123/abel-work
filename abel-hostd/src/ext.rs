@@ -196,11 +196,25 @@ struct ActiveProcess {
     estop: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "llm-proxy")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalOnlyTaintEvent {
+    pub session_id: Option<String>,
+    pub ext_id: String,
+    /// `(doc_hash, text)` pairs emitted by `local-rag` when `contains_local_only` is true.
+    pub chunks: Vec<(String, String)>,
+}
+
+#[cfg(feature = "llm-proxy")]
+pub type TaintHook = Arc<dyn Fn(&LocalOnlyTaintEvent) -> Result<(), String> + Send + Sync>;
+
 struct ExtManagerInner {
     root_dir: PathBuf,
     registry_lock: Mutex<()>,
     previews: Mutex<HashMap<String, ExtPreviewGrant>>,
     active_processes: Mutex<HashMap<u32, ActiveProcess>>,
+    #[cfg(feature = "llm-proxy")]
+    taint_hook: Mutex<Option<TaintHook>>,
 }
 
 #[derive(Clone)]
@@ -990,8 +1004,21 @@ impl ExtManager {
                 registry_lock: Mutex::new(()),
                 previews: Mutex::new(HashMap::new()),
                 active_processes: Mutex::new(HashMap::new()),
+                #[cfg(feature = "llm-proxy")]
+                taint_hook: Mutex::new(None),
             }),
         }
+    }
+
+    #[cfg(feature = "llm-proxy")]
+    pub fn set_taint_hook(&self, hook: TaintHook) -> Result<(), ExtError> {
+        let mut guard = self
+            .inner
+            .taint_hook
+            .lock()
+            .map_err(|_| ExtError::ExecFailed("taint hook lock poisoned".to_string()))?;
+        *guard = Some(hook);
+        Ok(())
     }
 
     fn ensure_root(&self) -> Result<(), ExtError> {
@@ -1591,7 +1618,16 @@ impl ExtManager {
     }
 
     pub fn invoke(&self, args: &Value) -> Result<Value, ExtError> {
-        self.invoke_inner(args, None)
+        self.invoke_inner(args, None, None)
+    }
+
+    #[cfg(feature = "llm-proxy")]
+    pub fn invoke_for_session(
+        &self,
+        args: &Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, ExtError> {
+        self.invoke_inner(args, None, session_id)
     }
 
     pub fn invoke_with_expected(
@@ -1603,6 +1639,7 @@ impl ExtManager {
         self.invoke_inner(
             args,
             Some((expected_active_version, expected_effect_tier)),
+            None,
         )
     }
 
@@ -1610,6 +1647,7 @@ impl ExtManager {
         &self,
         args: &Value,
         expected: Option<(&str, ExtEffectTier)>,
+        _session_id: Option<&str>,
     ) -> Result<Value, ExtError> {
         let ext_id = required_ext_id(args)?;
         let input = parse_invoke_input(args)?;
@@ -1858,6 +1896,45 @@ impl ExtManager {
             return Err(ExtError::ExecFailed(format!(
                 "extension stdout must be a JSON object; stderr: {stderr_summary}"
             )));
+        }
+        #[cfg(feature = "llm-proxy")]
+        if output
+            .get("contains_local_only")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let chunks: Vec<(String, String)> = output
+                .get("local_only_taint_chunks")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let doc_hash = item.get("doc_hash").and_then(Value::as_str)?;
+                            let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                            Some((doc_hash.to_string(), text.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let hook_opt = self
+                .inner
+                .taint_hook
+                .lock()
+                .map_err(|_| {
+                    ExtError::ExecFailed("taint hook lock poisoned (fail-closed)".to_string())
+                })?
+                .clone();
+            if let Some(hook) = hook_opt {
+                let event = LocalOnlyTaintEvent {
+                    session_id: _session_id.map(str::to_string),
+                    ext_id: ext_id.clone(),
+                    chunks,
+                };
+                hook(&event).map_err(|err| {
+                    ExtError::ExecFailed(format!("taint latch hook failed (fail-closed): {err}"))
+                })?;
+            }
         }
         Ok(json!({
             "ok": true,

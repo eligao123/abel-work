@@ -39,6 +39,26 @@ pub mod up;
 #[cfg(feature = "iroh-transport")]
 pub mod ext;
 
+#[cfg(feature = "iroh-transport")]
+pub mod mcp;
+
+#[cfg(feature = "llm-proxy")]
+pub mod proxy;
+
+#[cfg(feature = "llm-proxy")]
+pub mod adapter;
+
+#[cfg(feature = "llm-proxy")]
+pub mod broker;
+
+#[cfg(feature = "agent-sandbox")]
+pub mod sandbox;
+
+#[cfg(feature = "agent-sandbox")]
+pub mod planner;
+#[cfg(feature = "agent-sandbox")]
+pub mod provider_vault;
+
 pub fn version() -> &'static str {
     match option_env!("ABEL_HOSTD_VERSION") {
         Some(value) if !value.trim().is_empty() => value,

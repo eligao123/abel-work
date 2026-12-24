@@ -1,6 +1,7 @@
 package org.mobileagent.v2.app
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -291,5 +292,74 @@ class AccessibilityTreePrunerTest {
         assertTrue(result.treeTruncated)
         assertTrue(retainedCta.clickable)
         assertEquals(cta, result.sourceNodes[result.nodes.indexOf(retainedCta)])
+    }
+
+    private fun settingsStorageTree(
+        capacity: String,
+        usage: String,
+        buttonText: String = "Storage",
+        dialog: Boolean = false,
+    ): AccessibilityTreePruner.Node = AccessibilityTreePruner.Node(
+        bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2400),
+        children = buildList {
+            add(AccessibilityTreePruner.Node(text = "Internal shared storage", bounds = AccessibilityTreePruner.RawBounds(40, 180, 900, 260)))
+            add(AccessibilityTreePruner.Node(text = capacity, bounds = AccessibilityTreePruner.RawBounds(40, 300, 900, 420)))
+            add(AccessibilityTreePruner.Node(text = usage, bounds = AccessibilityTreePruner.RawBounds(40, 440, 900, 520)))
+            add(AccessibilityTreePruner.Node(text = buttonText, clickable = true, bounds = AccessibilityTreePruner.RawBounds(40, 560, 500, 640)))
+            add(AccessibilityTreePruner.Node(text = "Apps", bounds = AccessibilityTreePruner.RawBounds(40, 680, 500, 740)))
+            add(AccessibilityTreePruner.Node(text = "Images", bounds = AccessibilityTreePruner.RawBounds(40, 760, 500, 820)))
+            add(AccessibilityTreePruner.Node(text = "Audio", bounds = AccessibilityTreePruner.RawBounds(40, 840, 500, 900)))
+            add(AccessibilityTreePruner.Node(text = "System", bounds = AccessibilityTreePruner.RawBounds(40, 920, 500, 980)))
+            if (dialog) {
+                add(AccessibilityTreePruner.Node(text = "Allow Settings to access storage?", bounds = AccessibilityTreePruner.RawBounds(80, 1200, 900, 1280)))
+                add(AccessibilityTreePruner.Node(text = "Allow", clickable = true, bounds = AccessibilityTreePruner.RawBounds(600, 1320, 900, 1400)))
+                add(AccessibilityTreePruner.Node(text = "Deny", clickable = true, bounds = AccessibilityTreePruner.RawBounds(200, 1320, 500, 1400)))
+            }
+        },
+    )
+
+    @Test
+    fun `storage telemetry refresh stabilizes fingerprint without masking dialogs or button mutations`() {
+        val pruner = AccessibilityTreePruner()
+        val before = pruner.prune(settingsStorageTree("3.8 GB used / 8.0 GB total", "48% used - 4.17 GB free"), 1080, 2400)
+        val refreshed = pruner.prune(settingsStorageTree("3.9 GB used / 8.0 GB total", "49% used - 4.07 GB free"), 1080, 2400)
+
+        assertEquals(before.surfaceFingerprint, refreshed.surfaceFingerprint)
+        assertEquals("3.8 GB used / 8.0 GB total", before.nodes.first { it.text?.contains("3.8 GB") == true }.text)
+        assertEquals("3.9 GB used / 8.0 GB total", refreshed.nodes.first { it.text?.contains("3.9 GB") == true }.text)
+        assertTrue(before.rawText.contains("3.8 GB used") && refreshed.rawText.contains("3.9 GB used"))
+
+        val calculating = pruner.prune(settingsStorageTree("Calculating...", "Calculating..."), 1080, 2400)
+        val percent = pruner.prune(settingsStorageTree("42%", "42%"), 1080, 2400)
+        assertEquals(calculating.surfaceFingerprint, percent.surfaceFingerprint)
+
+        val dialog = pruner.prune(settingsStorageTree("3.9 GB used / 8.0 GB total", "49% used - 4.07 GB free", dialog = true), 1080, 2400)
+        assertNotEquals(refreshed.surfaceFingerprint, dialog.surfaceFingerprint)
+
+        val mutatedButton = pruner.prune(settingsStorageTree("3.9 GB used / 8.0 GB total", "49% used - 4.07 GB free", buttonText = "Delete all data"), 1080, 2400)
+        assertNotEquals(refreshed.surfaceFingerprint, mutatedButton.surfaceFingerprint)
+
+        // Interactive numeric controls never get stabilized: a button label mutation must still change the surface.
+        val clickableA = pruner.prune(
+            AccessibilityTreePruner.Node(
+                bounds = AccessibilityTreePruner.RawBounds(0, 0, 200, 200),
+                children = listOf(
+                    AccessibilityTreePruner.Node(text = "Storage", clickable = true, bounds = AccessibilityTreePruner.RawBounds(10, 10, 150, 50)),
+                    AccessibilityTreePruner.Node(text = "3.8 GB", clickable = true, bounds = AccessibilityTreePruner.RawBounds(10, 60, 150, 100)),
+                ),
+            ),
+            200, 200,
+        )
+        val clickableB = pruner.prune(
+            AccessibilityTreePruner.Node(
+                bounds = AccessibilityTreePruner.RawBounds(0, 0, 200, 200),
+                children = listOf(
+                    AccessibilityTreePruner.Node(text = "Storage", clickable = true, bounds = AccessibilityTreePruner.RawBounds(10, 10, 150, 50)),
+                    AccessibilityTreePruner.Node(text = "3.9 GB", clickable = true, bounds = AccessibilityTreePruner.RawBounds(10, 60, 150, 100)),
+                ),
+            ),
+            200, 200,
+        )
+        assertNotEquals(clickableA.surfaceFingerprint, clickableB.surfaceFingerprint)
     }
 }

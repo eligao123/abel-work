@@ -28,10 +28,15 @@ sealed interface MarkdownBlock {
 /** Lightweight, zero-dependency Markdown block parser for Mars Harness document-stream replies. */
 object MarsMarkdownParser {
     private val HEADING_REGEX = Regex("""^(#{1,3})\s+(.+)$""")
-    private val BULLET_REGEX = Regex("""^(?:[-*•]|\d+[.)])\s+(.+)$""")
+    private val BULLET_REGEX = Regex(
+        """^(?:[-*•]\s+|\d{1,2}\.\s+|\d{1,2}[、)）]\s*|\d{1,2}\.(?=[\u4e00-\u9fff（(])""" +
+            """|[一二三四五六七八九十]{1,3}、\s*|[（(](?:\d{1,2}|[一二三四五六七八九十]{1,3})[)）]\s*)(.+)$""",
+    )
+    private val INLINE_BOUNDARY_CHARS = "。；：！？;!?，,：）)】」』”\"'、"
+    private val CHINESE_NUMERALS = "一二三四五六七八九十"
 
     fun parse(raw: String, isStreaming: Boolean = false): List<MarkdownBlock> {
-        val text = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val text = normalizeInlineLists(raw)
         if (text.isEmpty()) return emptyList()
         val lines = text.split('\n')
         val blocks = mutableListOf<MarkdownBlock>()
@@ -102,14 +107,167 @@ object MarsMarkdownParser {
 
     fun hasRichMarkdown(raw: String): Boolean {
         if (raw.isBlank()) return false
-        return hasCodeFence(raw) ||
-            containsTable(raw) ||
-            raw.contains("**") ||
-            raw.contains('`') ||
-            raw.lineSequence().any {
+        val normalized = normalizeInlineLists(raw)
+        return hasCodeFence(normalized) ||
+            containsTable(normalized) ||
+            normalized.contains("**") ||
+            normalized.contains('`') ||
+            normalized.lineSequence().any {
                 val t = it.trim()
                 HEADING_REGEX.matches(t) || BULLET_REGEX.matches(t)
             }
+    }
+
+    /**
+     * Splits list markers that some models (notably semantic-router replies) inline into one
+     * paragraph, e.g. "安排：1. 上午；2. 下午 - 晚上". Existing line breaks, fenced code blocks,
+     * inline code spans, tables, headings, decimals, and time ranges are left untouched.
+     */
+    internal fun normalizeInlineLists(raw: String): String {
+        if (raw.isEmpty()) return raw
+        val lines = raw.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val output = mutableListOf<String>()
+        var fence: ChatCodeFence? = null
+        for (line in lines) {
+            if (fence != null) {
+                output += line
+                if (fence.closes(line)) fence = null
+                continue
+            }
+            val opened = ChatCodeFence.open(line)
+            if (opened != null) {
+                fence = opened
+                output += line
+                continue
+            }
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("|") || HEADING_REGEX.matches(trimmed)) {
+                output += line
+                continue
+            }
+            output += splitInlineListLine(line)
+        }
+        return output.joinToString("\n")
+    }
+
+    private fun splitInlineListLine(line: String): List<String> {
+        val firstNonSpace = line.indexOfFirst { !it.isWhitespace() }
+        if (firstNonSpace < 0) return listOf(line)
+        val leadingMarkerEnd = listMarkerEnd(line, firstNonSpace) ?: -1
+        val leading = if (leadingMarkerEnd >= 0) line.substring(firstNonSpace, leadingMarkerEnd).trim() else ""
+        val onlyBulletPrefix = leading in setOf("-", "*", "•")
+        val parts = mutableListOf<String>()
+        var segmentStart = 0
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            if (ch == '`') {
+                var ticks = 1
+                while (i + ticks < line.length && line[i + ticks] == '`') ticks++
+                val close = findClosingTicks(line, i + ticks, ticks)
+                i = if (close >= 0) close + ticks else i + ticks
+                continue
+            }
+            if (i > firstNonSpace && i > leadingMarkerEnd && isInlineBoundary(line[i - 1])) {
+                val markerEnd = listMarkerEnd(line, i)
+                if (markerEnd != null) {
+                    val before = line.substring(segmentStart, i).trim()
+                    val beforeIsMarkerOnly = before.isEmpty() || (listMarkerEnd(before, 0)?.let { it == before.length } == true) ||
+                        before in setOf("-", "*", "•")
+                    if (!beforeIsMarkerOnly && !(onlyBulletPrefix && segmentStart == 0 && i <= leadingMarkerEnd)) {
+                        parts += line.substring(segmentStart, i).trimEnd()
+                        segmentStart = i
+                    }
+                }
+            }
+            i++
+        }
+        if (parts.isEmpty()) return listOf(line)
+        parts += line.substring(segmentStart).trimStart()
+        return parts
+    }
+
+    private fun findClosingTicks(line: String, from: Int, ticks: Int): Int {
+        var i = from
+        while (i < line.length) {
+            if (line[i] == '`') {
+                var run = 1
+                while (i + run < line.length && line[i + run] == '`') run++
+                if (run == ticks) return i
+                i += run
+            } else {
+                i++
+            }
+        }
+        return -1
+    }
+
+    private fun isInlineBoundary(ch: Char): Boolean =
+        ch.isWhitespace() || ch in INLINE_BOUNDARY_CHARS
+
+    /** Returns the exclusive end index of a list marker starting at [start], or null. */
+    private fun listMarkerEnd(line: String, start: Int): Int? {
+        val ch = line[start]
+        if (ch == '-' || ch == '*' || ch == '•') {
+            val next = line.getOrNull(start + 1) ?: return null
+            if (!next.isWhitespace()) return null
+            val contentStart = (start + 2).coerceAtMost(line.length)
+            if (line.substring(contentStart).isBlank()) return null
+            if (start > 0) {
+                val prevNonSpace = line.substring(0, start).trimEnd().lastOrNull()
+                val firstAfter = line.substring(contentStart).trimStart().firstOrNull()
+                // Avoid splitting arithmetic or time ranges such as "10:45 - 12:00".
+                if (prevNonSpace?.isDigit() == true && firstAfter?.isDigit() == true) return null
+            }
+            return start + 2
+        }
+        if (ch.isDigit()) {
+            var end = start
+            while (end < line.length && line[end].isDigit() && end - start < 2) end++
+            if (end - start !in 1..2) return null
+            val sep = line.getOrNull(end) ?: return null
+            val next = line.getOrNull(end + 1) ?: return null
+            return when (sep) {
+                '.' -> when {
+                    next.isWhitespace() && line.substring(end + 2).isNotBlank() -> end + 1
+                    !next.isDigit() && next.code >= 0x3400 && sep == '.' -> end + 1
+                    else -> null
+                }
+                ')', '）' -> when {
+                    next.isWhitespace() && line.substring(end + 2).isNotBlank() -> end + 1
+                    !next.isWhitespace() -> end + 1
+                    else -> null
+                }
+                '、' -> if (next.isWhitespace() && line.substring(end + 2).isNotBlank()) end + 1 else end + 1
+                else -> null
+            }
+        }
+        if (ch == '（' || ch == '(') {
+            val closeChars = if (ch == '（') "）" else ")"
+            var end = start + 1
+            while (end < line.length && end - start <= 3) {
+                val c = line[end]
+                if (c in closeChars) {
+                    val after = line.getOrNull(end + 1) ?: return null
+                    if (after.isWhitespace()) {
+                        return if (line.substring((end + 2).coerceAtMost(line.length)).isNotBlank()) end + 1 else null
+                    }
+                    return end + 1
+                }
+                if (!c.isDigit() && c !in CHINESE_NUMERALS) return null
+                end++
+            }
+            return null
+        }
+        if (ch in CHINESE_NUMERALS) {
+            var end = start
+            while (end < line.length && line[end] in CHINESE_NUMERALS && end - start < 3) end++
+            if (line.getOrNull(end) != '、') return null
+            val next = line.getOrNull(end + 1) ?: return null
+            if (!next.isWhitespace()) return end + 1
+            return if (line.substring((end + 2).coerceAtMost(line.length)).isNotBlank()) end + 1 else null
+        }
+        return null
     }
 
     fun hasCodeFence(raw: String): Boolean = raw.lineSequence().any { ChatCodeFence.open(it) != null }

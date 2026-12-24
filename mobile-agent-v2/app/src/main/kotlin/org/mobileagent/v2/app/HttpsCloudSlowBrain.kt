@@ -331,11 +331,20 @@ class HttpsCloudSlowBrain(
                     variantPromptOverlay = variantPromptOverlay,
                     maxTokensOverride = maxTokensOverride,
                 )
-                val stream = if (onTextDelta != null || attachment != null) {
-                    StreamingChatRequest(request, hasImage = attachment is ChatAttachment.Image, onTextDelta = onTextDelta ?: {})
-                } else null
+                val requestBytes = request.toByteArray(Charsets.UTF_8)
+                // Plain chat/preflight replies always use SSE first, even when the caller does not
+                // render deltas (for example semantic-router fallbacks). invokeCompletion falls back
+                // to requestBytes once if an OpenAI-compatible endpoint rejects stream=true, and
+                // readAutoDetect already accepts a complete JSON response returned to a stream request.
+                val stream = StreamingChatRequest(
+                    request,
+                    hasImage = attachment is ChatAttachment.Image,
+                    onTextDelta = onTextDelta ?: {},
+                    onFirstDelta = onFirstStreamDelta,
+                    isCancelled = { emergencyKilled() || emergencyStopBus?.isKilled() == true || Thread.currentThread().isInterrupted },
+                )
                 val deadline = minOf(deadlineNanos, clock.monotonicNanos() + maxCallTimeoutNanos)
-                return invokeCompletion(request.toByteArray(Charsets.UTF_8), deadline, { raw ->
+                return invokeCompletion(requestBytes, deadline, { raw ->
                     val reply = CloudSlowBrainProtocol.parseVoiceConversationResponseJson(raw)
                     BrainResponse(
                         proposal = ActionProposal(
@@ -350,7 +359,7 @@ class HttpsCloudSlowBrain(
                         done = true,
                         summary = reply.text,
                     )
-                }, stream)
+                }, stream, nonStreamBody = { requestBytes }, chatMetrics = true)
             }
         }
 
@@ -664,6 +673,12 @@ class HttpsCloudSlowBrain(
                     isCancelled = { emergencyKilled() || emergencyStopBus?.isKilled() == true || Thread.currentThread().isInterrupted },
                 ) else null
                 val body = stream?.body(capabilities.supportsStreamOptions) ?: requestJson.encodeToByteArray()
+                fun nonStreamBody(): ByteArray {
+                    val fallback = LinkedHashMap(fields)
+                    fallback.remove("stream")
+                    fallback.remove("stream_options")
+                    return StrictJsonCodec.encode(fallback).toByteArray(Charsets.UTF_8)
+                }
                 val breakdown = if (channel == ProtocolChannel.MODE1) {
                     CloudSlowBrainProtocol.analyzeStepPromptBreakdown(promptText)
                 } else null
@@ -676,6 +691,7 @@ class HttpsCloudSlowBrain(
                             fields.remove(field.name.lowercase(Locale.ROOT))
                             StrictJsonCodec.encode(fields).encodeToByteArray()
                         },
+                        nonStreamBody = ::nonStreamBody,
                     ).also {
                         usage = it.usage
                         if (prefixGovernor != null && channel == ProtocolChannel.MODE1 &&
@@ -762,28 +778,40 @@ class HttpsCloudSlowBrain(
         includeResponseFormat: Boolean = false,
         diagnosticSessionId: UUID? = null,
         rebuildBody: ((CacheExtensionField) -> ByteArray)? = null,
+        nonStreamBody: (() -> ByteArray)? = null,
+        chatMetrics: Boolean = false,
     ): BrainResponse {
         var attempt = 0
-        var includeUsage = stream != null
+        var activeStream = stream
+        var includeUsage = activeStream != null
         var body = initialBody
+        var streamFallbackUsed = false
         val removedExtensions = mutableSetOf<CacheExtensionField>()
         while (true) {
             try {
-                val requestBody = stream?.body(includeUsage) ?: body
+                val requestBody = activeStream?.body(includeUsage) ?: body
                 return invokeSingleAttempt(
-                    requestBody, deadline, parse, stream, includeUsage, channel,
+                    requestBody, deadline, parse, activeStream, includeUsage, channel,
                     if (channel != null) attempts.next() else 0, includeResponseFormat, diagnosticSessionId,
+                    chatMetrics = chatMetrics, chatNonStreamFallback = streamFallbackUsed,
                 )
+            } catch (error: StreamUnsupported) {
+                if (activeStream == null) throw error
+                val fallback = nonStreamBody?.invoke() ?: throw error
+                activeStream = null
+                body = fallback
+                includeUsage = false
+                streamFallbackUsed = true
             } catch (error: StreamOptionsRejected) {
-                if (!includeUsage) throw error
+                if (activeStream == null || !includeUsage) throw error
                 EndpointCapabilityCache.markUnsupported(endpointKey, CacheExtensionField.STREAM_OPTIONS)
-                stream?.removeExtension("stream_options")
+                activeStream.removeExtension("stream_options")
                 includeUsage = false
             } catch (error: CacheExtensionRejected) {
                 if (!removedExtensions.add(error.field)) throw error
                 EndpointCapabilityCache.markUnsupported(endpointKey, error.field)
-                if (stream != null) {
-                    stream.removeExtension(error.field.name.lowercase(Locale.ROOT))
+                if (activeStream != null) {
+                    activeStream.removeExtension(error.field.name.lowercase(Locale.ROOT))
                 } else {
                     body = rebuildBody?.invoke(error.field) ?: throw error
                 }
@@ -792,7 +820,7 @@ class HttpsCloudSlowBrain(
                     throw SocketTimeoutException("cloud deadline expired").apply { initCause(error) }
                 }
                 val canRetry = attempt < maxStreamDisconnectRetries &&
-                    stream?.publishedText != true &&
+                    activeStream?.publishedText != true &&
                     isTransientStreamDisconnect(error) &&
                     !emergencyKilled() &&
                     !Thread.currentThread().isInterrupted
@@ -824,6 +852,8 @@ class HttpsCloudSlowBrain(
         attempt: Int = 0,
         includeResponseFormat: Boolean = false,
         diagnosticSessionId: UUID? = null,
+        chatMetrics: Boolean = false,
+        chatNonStreamFallback: Boolean = false,
     ): BrainResponse {
         val requestStartedNanos = clock.monotonicNanos()
         var status: Int? = null
@@ -879,7 +909,7 @@ class HttpsCloudSlowBrain(
                 if (code !in 200..299) {
                     stage = CloudStage.RESPONSE_BODY
                     httpFault = ProtocolFault(ProtocolLayer.HTTP, ProtocolIssue.HTTP_ERROR)
-                    val errorBody = if (code in setOf(400, 422) &&
+                    val errorBody = if (code in setOf(400, 415, 422) &&
                         (stream != null || includeResponseFormat || includeUsage || reasoningEffort.wireValue != null)
                     ) {
                         val bytes = connection.errorStream?.use { input ->
@@ -914,6 +944,9 @@ class HttpsCloudSlowBrain(
                     } else if (!responseConsumed) {
                         responseConsumed = drainFailure(connection, code, deadline) { bytesRead += it }
                     }
+                    if (stream != null && code in setOf(400, 415, 422) && explicitlyRejectsStream(errorBody)) {
+                        throw StreamUnsupported()
+                    }
                     remainingNanos(deadline)
                     throw IllegalStateException("cloud request failed with HTTP $code")
                 }
@@ -940,15 +973,27 @@ class HttpsCloudSlowBrain(
                 }
                 val result = if (channel == null) parseWithDisplayUsage(raw, body, stream, parse)
                 else parseWithVerifiedUsage(raw, parse)
-                if (stream != null && channel != null) {
+                if (stream != null || (chatMetrics && chatNonStreamFallback)) {
                     val usage = runCatching { TokenUsageSnapshot.fromProvider(StrictJsonCodec().parseObject(raw)["usage"]) }.getOrNull()
                     val metrics = streamReadResult
-                    MarsDiagLog.llmStreamMetrics(
-                        channel, metrics?.ttftNanos?.div(1_000_000L), (clock.monotonicNanos() - requestStartedNanos).coerceAtLeast(0L) / 1_000_000L,
-                        usage?.promptTokens ?: result.usage.promptTokens?.toInt()?.coerceAtLeast(0) ?: 0,
-                        usage?.cachedTokens ?: 0, usage?.completionTokens ?: result.usage.completionTokens?.toInt()?.coerceAtLeast(0) ?: 0,
-                        metrics?.usedSse == true, metrics?.usedSse == false, reasoningEffort,
-                    )
+                    val ttftMs = metrics?.ttftNanos?.div(1_000_000L)
+                    val totalMs = (clock.monotonicNanos() - requestStartedNanos).coerceAtLeast(0L) / 1_000_000L
+                    val promptTokens = usage?.promptTokens ?: result.usage.promptTokens?.toInt()?.coerceAtLeast(0) ?: 0
+                    val cachedTokens = usage?.cachedTokens ?: 0
+                    val completionTokens = usage?.completionTokens ?: result.usage.completionTokens?.toInt()?.coerceAtLeast(0) ?: 0
+                    val streamed = stream != null && metrics?.usedSse == true
+                    val fallbackNonStream = chatNonStreamFallback || (stream != null && metrics?.usedSse == false)
+                    if (channel != null) {
+                        MarsDiagLog.llmStreamMetrics(
+                            channel, ttftMs, totalMs, promptTokens, cachedTokens, completionTokens,
+                            streamed, fallbackNonStream, reasoningEffort,
+                        )
+                    } else if (chatMetrics) {
+                        emitChatStreamMetrics(
+                            ttftMs, totalMs, promptTokens, cachedTokens, completionTokens,
+                            streamed, fallbackNonStream, reasoningEffort,
+                        )
+                    }
                 }
                 stage = CloudStage.AFTER_COMPLETION
                 try {
@@ -1058,8 +1103,52 @@ class HttpsCloudSlowBrain(
     private class ResponseFormatRejected : IllegalStateException("cloud endpoint rejected response_format")
     private class ResponseTooLarge : IllegalArgumentException("cloud response exceeds size limit")
 
+    /**
+     * Plain chat and semantic-router fallback preflight calls use the existing "chat" diagnostics
+     * channel. The baseline ProtocolChannel enum only exposes four values and its file is outside
+     * this slice's edit whitelist, so this keeps the exact LLM_STREAM_METRICS line (same format and
+     * diagnostic path) without widening that enum; Logcat remains a safe fallback if obfuscation
+     * hides the private emitter.
+     */
+    private fun emitChatStreamMetrics(
+        ttftMs: Long?,
+        totalMs: Long,
+        promptTokens: Int,
+        cachedTokens: Int,
+        completionTokens: Int,
+        streamed: Boolean,
+        fallbackNonStream: Boolean,
+        effectiveEffort: ReasoningEffort?,
+    ) {
+        val ratio = if (promptTokens > 0) cachedTokens.toDouble() / promptTokens else 0.0
+        val effort = effectiveEffort?.let { " effective_effort=${it.diagnosticLabel}" }.orEmpty()
+        val line = "event=LLM_STREAM_METRICS channel=chat ttft_ms=${ttftMs ?: -1L} " +
+            "total_ms=$totalMs prompt_tokens=$promptTokens cached_tokens=$cachedTokens completion_tokens=$completionTokens " +
+            "cache_hit_ratio=${String.format(Locale.ROOT, "%.3f", ratio)} streamed=$streamed fallback_non_stream=$fallbackNonStream$effort"
+        val emitted = runCatching {
+            val method = MarsDiagLog::class.java.getDeclaredMethod("emit", String::class.java, String::class.java)
+            method.isAccessible = true
+            method.invoke(MarsDiagLog, "V2Mode1Task", line)
+            true
+        }.getOrDefault(false)
+        if (!emitted) runCatching { Log.i("V2Mode1Task", line) }
+    }
+
     private class StreamOptionsRejected : IllegalStateException("cloud endpoint rejected stream_options")
+    private class StreamUnsupported : IllegalStateException("cloud endpoint rejected stream")
     private class CacheExtensionRejected(val field: org.mobileagent.v2.app.cloud.CacheExtensionField) : IllegalStateException("cloud endpoint rejected cache extension")
+
+    private fun explicitlyRejectsStream(errorBody: String?): Boolean {
+        val text = errorBody?.lowercase(Locale.ROOT) ?: return false
+        if ("stream_options" in text || "include_usage" in text) return false
+        val mentionsStream = Regex("""\bstream\b""").containsMatchIn(text) ||
+            "event-stream" in text || "sse" in text || "流式" in text
+        val rejected = listOf(
+            "unsupported", "not support", "not supported", "not allowed", "unknown",
+            "unrecognized", "unexpected", "invalid", "disabled", "不支持", "未知", "不允许",
+        ).any(text::contains)
+        return mentionsStream && rejected
+    }
 
     fun fetchModels(): List<String> {
         val deadline = clock.monotonicNanos() + TimeUnit.SECONDS.toNanos(10)

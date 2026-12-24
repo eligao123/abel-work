@@ -205,10 +205,8 @@ class AccessibilityTreePruner(
 
     private fun fingerprint(nodes: List<PrunedNode>, width: Int, height: Int): String {
         val filterTransient = nodes.size >= MIN_NODES_FOR_DYNAMIC_DEBOUNCE
-        val stableNodes = if (filterTransient) {
-            nodes.filterNot(::isTransientDynamicBadgeNode)
-        } else {
-            nodes
+        val stableNodes = nodes.filterNot { node ->
+            isStorageTelemetryNode(node) || (filterTransient && isTransientDynamicBadgeNode(node))
         }
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { output ->
@@ -216,18 +214,19 @@ class AccessibilityTreePruner(
             output.writeInt(height)
             output.writeInt(stableNodes.size)
             for (node in stableNodes) {
+                val storageTelemetry = hasStorageTelemetryField(node)
                 val stableText = normalizeFingerprintField(node, node.text, width, height, nodes.size)
                 val stableDesc = normalizeFingerprintField(node, node.contentDescription, width, height, nodes.size)
-                val quantizeJitter = shouldQuantizeDynamicCardBounds(node, width, height, nodes.size)
+                val quantizeJitter = !storageTelemetry && shouldQuantizeDynamicCardBounds(node, width, height, nodes.size)
                 for (field in listOf(stableText, stableDesc, node.className, node.semanticRole)) {
                     val encoded = field?.encodeToByteArray()
                     output.writeInt(encoded?.size ?: -1)
                     if (encoded != null) output.write(encoded)
                 }
-                output.writeInt(if (quantizeJitter) quantizePx(node.bounds.left) else node.bounds.left)
-                output.writeInt(if (quantizeJitter) quantizePx(node.bounds.top) else node.bounds.top)
-                output.writeInt(if (quantizeJitter) quantizePx(node.bounds.right) else node.bounds.right)
-                output.writeInt(if (quantizeJitter) quantizePx(node.bounds.bottom) else node.bounds.bottom)
+                output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.left) else node.bounds.left)
+                output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.top) else node.bounds.top)
+                output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.right) else node.bounds.right)
+                output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.bottom) else node.bounds.bottom)
                 output.writeBoolean(node.clickable)
                 output.writeBoolean(node.editable)
                 output.writeBoolean(node.sensitive)
@@ -289,6 +288,14 @@ class AccessibilityTreePruner(
             "(?:直播中|直播|美团直播|京东直播|刚刚有人下单|正在热抢|重磅新品|领京豆|即将消失|免单吃|天天有低价|" +
                 "秒杀|限时抢购|超级补贴|国家补贴|特价团|百亿补贴|广告|热点|热搜|限时低价|新人礼|超低价|常买的品牌|" +
                 "好评率\\s*\\d{1,3}%|\\d{1,3}%\\s*好评|半年售\\s*\\d+(?:\\.\\d+)?[万千wWkK]?\\+?|已抢\\s*\\d+(?:\\.\\d+)?[万千wWkK]?\\+?)",
+            RegexOption.IGNORE_CASE,
+        )
+        private const val STORAGE_MEASURE_PATTERN =
+            "(?:\\d+(?:\\.\\d+)?\\s*(?:[KMGT]i?B|B|bytes?)(?:\\s+(?:used|total|free|available))?|" +
+                "\\d{1,3}(?:\\.\\d+)?\\s*%(?:\\s+(?:used|total|free|available))?)"
+        private val VOLATILE_STORAGE_TELEMETRY = Regex(
+            "^(?:calculating(?:…|\\.{3})?|正在(?:计算|统计)(?:…|\\.{3})?|${STORAGE_MEASURE_PATTERN})" +
+                "(?:\\s*(?:out\\s+of|of|/|[-–—·•|,])\\s*${STORAGE_MEASURE_PATTERN})*$",
             RegexOption.IGNORE_CASE,
         )
         private const val DYNAMIC_CARD_BOUNDS_QUANTUM_PX = 8
@@ -558,6 +565,32 @@ class AccessibilityTreePruner(
                 VOLATILE_CLOCK_OR_ETA.matches(combined)
         }
 
+        internal fun isStorageTelemetryValue(text: String?): Boolean =
+            !text.isNullOrBlank() && VOLATILE_STORAGE_TELEMETRY.matches(text.trim())
+
+        internal fun isStorageTelemetryNode(node: PrunedNode): Boolean {
+            val fields = storageTelemetryFields(node) ?: return false
+            return fields.all { isStorageTelemetryValue(it) }
+        }
+
+        private fun hasStorageTelemetryField(node: PrunedNode): Boolean =
+            storageTelemetryFields(node)?.any { isStorageTelemetryValue(it) } == true
+
+        private fun storageTelemetryFields(node: PrunedNode): List<String>? {
+            if (node.clickable || node.editable || node.checkable || node.checked || node.sensitive || node.scrollable) {
+                return null
+            }
+            val fields = listOfNotNull(node.text, node.contentDescription)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (fields.isEmpty()) return null
+            val combined = fields.joinToString(" ")
+            if (Gate1TaintScanner.containsTaint(combined) || PROTECTED_FINGERPRINT_TEXT.containsMatchIn(combined)) {
+                return null
+            }
+            return fields
+        }
+
         internal fun normalizeFingerprintField(
             node: PrunedNode,
             text: String?,
@@ -566,6 +599,12 @@ class AccessibilityTreePruner(
             totalNodes: Int,
         ): String? {
             if (text.isNullOrEmpty()) return text
+            if (!node.clickable && !node.editable && !node.checkable && !node.checked && !node.sensitive &&
+                !Gate1TaintScanner.containsTaint(text) && !PROTECTED_FINGERPRINT_TEXT.containsMatchIn(text) &&
+                isStorageTelemetryValue(text)
+            ) {
+                return "<STORAGE>"
+            }
             if (isRotatingTopSearchHotword(node, text, viewportWidth, viewportHeight, totalNodes)) {
                 return "<SEARCH_HOTWORD>"
             }
@@ -617,6 +656,7 @@ class AccessibilityTreePruner(
             if (text.isNullOrEmpty()) return text
             if (node.clickable || node.editable || node.checkable || node.checked || node.sensitive) return text
             if (Gate1TaintScanner.containsTaint(text) || PROTECTED_FINGERPRINT_TEXT.containsMatchIn(text)) return text
+            if (isStorageTelemetryValue(text)) return "<STORAGE>"
             val step1 = VOLATILE_CLOCK_OR_ETA.replace(text, "<TIME>")
             val step2 = VOLATILE_DISTANCE.replace(step1, "<DIST>")
             val step3 = VOLATILE_LIVE_COUNTER.replace(step2, "<COUNT>")

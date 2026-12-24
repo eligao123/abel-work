@@ -532,7 +532,11 @@ impl ClientSession {
                 ));
             }
         }
-        let frame = pair_request_frame(&context.pair_token, &label);
+        let frame = pair_request_frame(
+            &context.pair_token,
+            &label,
+            context.strongbox_pubkey_spki_b64.as_deref(),
+        );
         let response = self
             .exchange_guarded(&connection, &frame, PAIR_TIMEOUT)
             .await?;

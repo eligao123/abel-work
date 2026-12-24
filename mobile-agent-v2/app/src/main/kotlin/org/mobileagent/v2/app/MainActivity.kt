@@ -92,6 +92,10 @@ import org.mobileagent.v2.app.terminal.WorkstationPanelView
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobCardHost
 import org.mobileagent.v2.app.remote.tunnel.AbelHostCapabilityBridge
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobCardView
+import org.mobileagent.v2.app.remote.tunnel.AbelHostPlanCardHost
+import org.mobileagent.v2.app.remote.tunnel.AbelHostPlanCardView
+import org.mobileagent.v2.app.remote.tunnel.FrozenPlanArtifact
+import org.mobileagent.v2.app.remote.tunnel.HostPlanProgressUiState
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobCardCopy
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobNotice
 import org.mobileagent.v2.app.remote.tunnel.AbelHostJobCopy
@@ -140,6 +144,8 @@ import org.mobileagent.v2.app.ui.theme.MarsMatteSurfacePolicy
 import org.mobileagent.v2.app.ui.theme.MarsType
 import org.mobileagent.v2.app.ui.theme.MarsThemeTokens
 import org.mobileagent.v2.app.offline.EmergencyPanelView
+import org.mobileagent.v2.app.offline.OfflineDbPaths
+import org.mobileagent.v2.app.offline.llm.OfflineLlmLifecycleManager
 import org.mobileagent.v2.app.ui.timeline.HumanReadableCopyMapper
 import org.mobileagent.v2.app.ui.timeline.MarsWorkbenchStateModel
 import org.mobileagent.v2.app.ui.timeline.TopBarStatusInputs
@@ -227,6 +233,7 @@ class MainActivity : ComponentActivity() {
     private var careConversationVisible = false
     private lateinit var careHome: ElderCareHomeView
     private lateinit var careConversationPage: View
+    private var activeEmergencyPanelView: WeakReference<EmergencyPanelView>? = null
     private val accessibilityConnectionListener: () -> Unit = {
         mainHandler.post {
             refreshAccessibilityRecovery(connectionChanged = true)
@@ -388,6 +395,25 @@ class MainActivity : ComponentActivity() {
         val selected = uri ?: return@registerForActivityResult
         importDocumentToKnowledgeBaseAsync(selected)
     }
+    private val openEmergencyKbDb = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val selected = uri ?: return@registerForActivityResult
+        Thread {
+            val message = try {
+                val stream = contentResolver.openInputStream(selected) ?: throw java.io.IOException("unreadable")
+                stream.use { OfflineDbPaths.installUpdatedKnowledgeDb(applicationContext, it) }
+                "本地百科库已更新，正在重新加载。"
+            } catch (_: Throwable) {
+                "导入失败：请选择有效的离线百科库文件（.db，且不超过 256 MB）。"
+            }
+            mainHandler.post {
+                if (!isDestroyed) activeEmergencyPanelView?.get()?.notifyKnowledgeDbUpdated(message)
+            }
+        }.apply { isDaemon = true; name = "mars-emergency-kb-import" }.start()
+    }
+    private val openLocalGgufFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val selected = uri ?: return@registerForActivityResult
+        if (::settingsPanel.isInitialized) settingsPanel.importLocalGgufFile(selected)
+    }
     private lateinit var settingsPanel: SettingsPanelSection
     private lateinit var panelData: TaskPanelData
     internal lateinit var sandboxSection: SandboxPanelSection
@@ -411,6 +437,7 @@ class MainActivity : ComponentActivity() {
     private var voiceReturnActionLabel: TextView? = null
     private lateinit var abelHostJobCapsuleView: AbelHostJobCapsuleView
     private lateinit var abelChatHostJobCardView: AbelChatHostJobCardView
+    private lateinit var abelHostPlanCardView: AbelHostPlanCardView
     private var abelWorkTunnelController: AbelWorkTunnelController? = null
     private var activeAbelWorkTunnelDialog: AbelWorkTunnelDialog? = null
     private val openAbelQrScanner = registerForActivityResult(
@@ -845,6 +872,19 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    private val abelHostPlanListener: (HostPlanProgressUiState) -> Unit = { state ->
+        syncAbelHostPlanCard(state)
+    }
+    private val abelHostPlanCardHost = object : AbelHostPlanCardHost {
+        override fun onStartPlan() { abelWorkTunnelController?.retryLocalHostPlan() }
+        override fun onCancelPlan() { abelWorkTunnelController?.cancelHostPlan() }
+        override fun onApprovePlan(artifact: FrozenPlanArtifact) { abelWorkTunnelController?.decideHostPlan("approve") }
+        override fun onDenyPlan(artifact: FrozenPlanArtifact) { abelWorkTunnelController?.decideHostPlan("deny") }
+        override fun onRetryWithLocalModel() { ensureAbelWorkTunnelController().retryLocalHostPlan() }
+        override fun onStartCleanSession() { ensureAbelWorkTunnelController().startCleanHostPlan() }
+        override fun onRetryPlan() { abelWorkTunnelController?.retryLocalHostPlan() }
+        override fun onDismissPlan() { abelWorkTunnelController?.dismissHostPlan() }
+    }
     private val abelChatHostJobCardHost = object : AbelChatHostJobCardHost {
         override fun onOpenWorkTunnel() {
             openAbelWorkTunnelDialog()
@@ -1020,6 +1060,8 @@ class MainActivity : ComponentActivity() {
         officeToolsUiController = OfficeToolsUiController(this, runtime, mainHandler, mainDialogHost, officeToolsHost)
         chatComposerController = ChatComposerController(
             this, runtime, mainHandler, retryHandoffsProvider = { retryHandoffs }, host = chatComposerHost,
+            hasPairedHostProvider = { abelWorkTunnelController?.hasPairedHostForPlanning() == true },
+            onHostPlanRequested = { goal -> ensureAbelWorkTunnelController().startHostPlan(goal) },
         )
         workspacePanel = WorkspacePanelSection(this, themeController, runtime::runIo)
         settingsPanel = SettingsPanelSection(
@@ -1056,6 +1098,8 @@ class MainActivity : ComponentActivity() {
             authorizeTrustedHostChange = ::authorizeTrustedHostMutation,
             onRequestFullExit = ::confirmFullExit,
             abelWorkTunnelControllerProvider = { ensureAbelWorkTunnelController() },
+            onOpenAbelWorkTunnelDialog = ::openAbelWorkTunnelDialog,
+            onImportLocalGguf = { openLocalGgufFile.launch(arrayOf("application/octet-stream", "*/*")) },
         )
         taskPanels = TaskPanels(
             activity = this,
@@ -1507,6 +1551,7 @@ class MainActivity : ComponentActivity() {
         if (::timelineSection.isInitialized) timelineSection.setPageVisible(false)
         if (::mainDialogHost.isInitialized) mainDialogHost.dismissAll()
         if (::abelChatHostJobCardView.isInitialized) abelChatHostJobCardView.release()
+        if (::abelHostPlanCardView.isInitialized) abelHostPlanCardView.release()
         if (::abelHostJobCapsuleView.isInitialized) abelHostJobCapsuleView.release()
         abelChatHostJobCard = null
         abelChatJobNotice = null
@@ -1520,6 +1565,7 @@ class MainActivity : ComponentActivity() {
             tunnelController.hostJobCapsuleController.removeListener(abelHostJobCapsuleListener)
             tunnelController.hostJobUiController.removeListener(abelHostJobUiListener)
             tunnelController.chatHostJobCoordinator.removeListener(abelChatHostJobListener)
+            tunnelController.removeHostPlanListener(abelHostPlanListener)
             tunnelController.removeListener(abelWorkTunnelUiListener)
             tunnelController.close()
         }
@@ -1625,6 +1671,7 @@ class MainActivity : ComponentActivity() {
 
     private fun trimActivityUiCaches(level: Int, aggressive: Boolean) {
         clearThemeCrossfadeOverlay()
+        OfflineLlmLifecycleManager.shared(applicationContext).onTrimMemory(level)
         if (::settingsPanel.isInitialized) settingsPanel.onTrimMemory(aggressive)
         if (::quantController.isInitialized) quantController.onTrimMemory(level)
         if (aggressive) {
@@ -1902,7 +1949,8 @@ class MainActivity : ComponentActivity() {
         accessibilityRecoveryMessage = TextView(this).apply {
             textSize = if (elderUi) 18f else MarsType.TABLE_SP
             gravity = Gravity.CENTER_VERTICAL
-            maxLines = if (elderUi || resources.configuration.fontScale > 1.15f) 2 else 1
+            maxLines = 2
+            minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             ellipsize = TextUtils.TruncateAt.END
             setLineSpacing(0f, 1.12f)
             setPaddingRelative(0, dp(2), dp(4), dp(2))
@@ -1912,6 +1960,8 @@ class MainActivity : ComponentActivity() {
             textSize = if (elderUi) 16f else MarsType.CAPTION_SP
             gravity = Gravity.CENTER
             maxLines = 1
+            minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minWidth = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener { openAccessibilityRecoveryAction() }
@@ -1920,6 +1970,8 @@ class MainActivity : ComponentActivity() {
             text = "×"
             textSize = 20f
             gravity = Gravity.CENTER
+            minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minWidth = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             contentDescription = "关闭本次无障碍提示"
             setOnClickListener {
                 accessibilityRecoveryDismissedForSession = true
@@ -1936,7 +1988,7 @@ class MainActivity : ComponentActivity() {
         )
         accessibilityRecoveryBar.addView(
             accessibilityRecoveryDismissButton,
-            LinearLayout.LayoutParams(dp(40), dp(40)),
+            LinearLayout.LayoutParams(dp(MarsDimens.MIN_TOUCH_TARGET_DP), dp(MarsDimens.MIN_TOUCH_TARGET_DP)),
         )
         styleAccessibilityRecoveryBar(accessibilityRecoveryBar, themeController.palette(resources.configuration))
         mainColumn.addView(accessibilityRecoveryBar, LinearLayout.LayoutParams(-1, -2).apply {
@@ -2056,6 +2108,19 @@ class MainActivity : ComponentActivity() {
             )
             mainColumn.addView(
                 abelChatHostJobCardView,
+                LinearLayout.LayoutParams(-1, -2).apply {
+                    marginStart = dp(MarsDimens.SCREEN_GUTTER_DP)
+                    marginEnd = dp(MarsDimens.SCREEN_GUTTER_DP)
+                    bottomMargin = dp(6)
+                },
+            )
+            abelHostPlanCardView = AbelHostPlanCardView(
+                context = this,
+                palette = themeController.palette(resources.configuration),
+                host = abelHostPlanCardHost,
+            )
+            mainColumn.addView(
+                abelHostPlanCardView,
                 LinearLayout.LayoutParams(-1, -2).apply {
                     marginStart = dp(MarsDimens.SCREEN_GUTTER_DP)
                     marginEnd = dp(MarsDimens.SCREEN_GUTTER_DP)
@@ -2224,16 +2289,20 @@ class MainActivity : ComponentActivity() {
             onOpenSoulArchive = chatSessionUiController::openSoulArchiveDialog
             onNavigateTab = { tab -> showPage(tab.index) }
             onOpenEmergencyTools = {
-                requestCoarseLocation("离线应急定位")
                 val emergency = EmergencyPanelView(
                     this@MainActivity,
                     palette = themeController.palette(resources.configuration),
-                    requestLocation = { requestCoarseLocation("离线应急定位") },
+                    requestLocation = { requestCoarseLocation(null) },
+                    onImportKnowledgeDb = { openEmergencyKbDb.launch(arrayOf("application/octet-stream", "application/x-sqlite3", "*/*")) },
                 )
+                activeEmergencyPanelView = WeakReference(emergency)
                 panelDialog()
                     .setView(emergency)
                     .setPositiveButton("完成", null)
-                    .showThemed(onDismiss = { emergency.closeResources() })
+                    .showThemed(onDismiss = {
+                        activeEmergencyPanelView?.get()?.let { if (it === emergency) activeEmergencyPanelView = null }
+                        emergency.closeResources()
+                    })
             }
             onRequestFullExit = ::confirmFullExit
             onCycleTheme = {
@@ -2737,6 +2806,7 @@ class MainActivity : ComponentActivity() {
         created.hostJobUiController.addListener(abelHostJobUiListener)
         created.hostJobCapsuleController.addListener(abelHostJobCapsuleListener)
         created.chatHostJobCoordinator.addListener(abelChatHostJobListener)
+        created.addHostPlanListener(abelHostPlanListener)
         abelWorkTunnelController = created
         AbelHostCapabilityBridge.install(created.chatHostJobCoordinator)
         if (::settingsPanel.isInitialized) settingsPanel.applySharedAbelWorkTunnelState(created.state)
@@ -2834,6 +2904,17 @@ class MainActivity : ComponentActivity() {
             busy = abelChatJobBusy,
             notice = notice,
         )
+        syncAbelHostPlanCard()
+    }
+
+    private fun syncAbelHostPlanCard(
+        state: HostPlanProgressUiState? = abelWorkTunnelController?.hostPlanState,
+    ) {
+        if (elderUi || !::abelHostPlanCardView.isInitialized || isDestroyed) return
+        val controller = abelWorkTunnelController
+        val visible = state != null && controller?.hostPlanVisible == true &&
+            activeTab == MainTab.CHAT && !isImmersiveVoiceStageVisible()
+        abelHostPlanCardView.render(if (visible) state else null)
     }
 
     private fun setAbelChatHostJobCard(next: HostJobApprovalCardState?) {
@@ -3133,6 +3214,7 @@ class MainActivity : ComponentActivity() {
         }
         if (::abelHostJobCapsuleView.isInitialized) abelHostJobCapsuleView.applyPalette(palette)
         if (::abelChatHostJobCardView.isInitialized) abelChatHostJobCardView.applyPalette(palette)
+        if (::abelHostPlanCardView.isInitialized) abelHostPlanCardView.applyPalette(palette)
         voiceReturnPill?.let { pill ->
             val matte = MarsMatteSurfacePolicy.resolve(palette, reducedMotion = !pill.motionEnabled(), elderCare = false)
             pill.background = MarsDrawables.matteCapsule(this, matte.surfaceColor, matte.borderColor, matte.strokeWidthDp)
@@ -3310,7 +3392,16 @@ class MainActivity : ComponentActivity() {
             return
         }
         accessibilityRecoveryAction = banner.action
-        val message = (if (elderUi) banner.text else banner.compactText).replace('\n', ' ').trim()
+        val rawMessage = (if (elderUi) banner.text else banner.compactText).replace('\n', ' ').trim()
+        val message = if (elderUi) {
+            rawMessage
+        } else {
+            rawMessage
+                .removeSuffix("　去设置 ›")
+                .removeSuffix("去设置 ›")
+                .removeSuffix("打开无障碍设置")
+                .trim()
+        }
         accessibilityRecoveryMessage.text = message
         accessibilityRecoveryMessage.contentDescription = banner.text
         accessibilityRecoveryActionButton.text = when (banner.action) {
@@ -3897,7 +3988,7 @@ class MainActivity : ComponentActivity() {
     internal fun showChatDictationError(error: String) {
         if (!canStartDirectDictation()) return
         val message = when (error) {
-            "ASR_LOCAL_UNAVAILABLE" -> "请先在设置的「离线语音策略与词表」中安装语音模型"
+            "ASR_LOCAL_UNAVAILABLE" -> "请先在「设置 → 语音与交互」安装本机语音模型"
             "ASR_ERR_6", "ASR_ERR_7" -> return
             else -> "本地听写暂时不可用，请检查麦克风后重试"
         }

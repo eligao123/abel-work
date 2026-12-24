@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mobileagent.v2.app.CrossModuleActivityBoard
 import org.mobileagent.v2.app.GuiExecutionLease
+import org.mobileagent.v2.app.hook.AgentHookRegistry
 import org.mobileagent.v2.spi.Clock
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -134,7 +135,9 @@ class WorkstationRuntimeModuleTest {
     @Test
     fun workstationModuleConstructionAndExitQueryNeverTriggerGatewayOrControllerProviders() {
         val touched = AtomicInteger()
+        val sharedHooks = AgentHookRegistry()
         val module = WorkstationRuntimeModule(
+            agentHookRegistry = sharedHooks,
             appContext = allocateContext(),
             clock = object : Clock {
                 override fun monotonicNanos(): Long = 0L
@@ -177,6 +180,7 @@ class WorkstationRuntimeModuleTest {
         assertFalse(module.isWorkstationControllerInitialized())
         assertNull(module.terminalGatewayIfInitialized())
         assertEquals(0, touched.get(), "constructing/querying the module must not touch any dependency")
+        assertTrue(module.agentHookRegistryForTesting() === sharedHooks)
     }
 
     private fun pendingReview(runId: String) = AgentRunState.PendingFinalReview(

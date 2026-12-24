@@ -524,6 +524,40 @@ internal class NativeAbelTunnelTransportTest {
     }
 
     @Test
+    fun pairForwardsOptionalStrongboxPubkeyInTicketContext() {
+        withTempDir { dir ->
+            val fake = FakeBindings()
+            val transport = NativeAbelTunnelTransport(dir, fake)
+            transport.connect(AbelTunnelEndpoint(TEST_HOST_ID))
+            val token = testPairToken()
+            val pubkey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtestNativeForward123456"
+
+            fake.pairReply = okEnvelope(pairSuccess())
+            transport.pair(
+                AbelPairRequest(
+                    pairToken = token,
+                    deviceLabel = "s24",
+                    strongboxPubkeySpkiB64 = "  $pubkey  ",
+                ),
+            )
+            val withKeyJson = StrictJsonCodec().parseObject(requireNotNull(fake.lastTicketJson))
+            assertEquals(pubkey, withKeyJson["strongbox_pubkey_spki_b64"])
+
+            fake.pairReply = okEnvelope(pairSuccess())
+            transport.pair(
+                AbelPairRequest(
+                    pairToken = token,
+                    deviceLabel = "s24",
+                    strongboxPubkeySpkiB64 = null,
+                ),
+            )
+            val withoutKeyJson = StrictJsonCodec().parseObject(requireNotNull(fake.lastTicketJson))
+            assertFalse(withoutKeyJson.containsKey("strongbox_pubkey_spki_b64"))
+            transport.close()
+        }
+    }
+
+    @Test
     fun pairErrorsRedactPairTokenFromMessagesAndToString() {
         withTempDir { dir ->
             val fake = FakeBindings()

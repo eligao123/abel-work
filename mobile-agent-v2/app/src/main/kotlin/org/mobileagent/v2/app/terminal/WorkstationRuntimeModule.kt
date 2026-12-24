@@ -27,6 +27,8 @@ import org.mobileagent.v2.app.fastbrain.FastBrainPrimitiveRouter
 import org.mobileagent.v2.app.fastbrain.FirstHopPlan
 import org.mobileagent.v2.app.fastbrain.Mode1FastBrainFirstHopCoordinator
 import org.mobileagent.v2.app.fastbrain.SqliteFastBrainCatalogStore
+import org.mobileagent.v2.app.hook.AgentHookRegistry
+import org.mobileagent.v2.app.hook.BuiltInAgentHooks
 import org.mobileagent.v2.app.memory.LessonObservation
 import org.mobileagent.v2.app.model.ModelPoolConfig
 import org.mobileagent.v2.app.model.ModelPoolRouter
@@ -107,8 +109,12 @@ internal class WorkstationRuntimeModule(
     private val ensurePosixWorkspaceRoot: () -> File,
     private val modelPoolProvider: (() -> ModelPoolConfig?)? = null,
     private val modelPoolRouter: ModelPoolRouter = ModelPoolRouter(),
+    private val agentHookRegistry: AgentHookRegistry = BuiltInAgentHooks.defaultRegistry(),
 ) {
     private val terminalGatewayInitialized = AtomicBoolean(false)
+    private val compactedSegmentStore: org.mobileagent.v2.app.compaction.CompactedSegmentStore by lazy {
+        org.mobileagent.v2.app.compaction.SqliteCompactedSegmentStore(appContext)
+    }
     val terminalGateway: NativeTerminalEngineGateway by lazy {
         terminalGatewayInitialized.set(true)
         NativeTerminalEngineGateway()
@@ -476,6 +482,8 @@ internal class WorkstationRuntimeModule(
                     },
                     lessonContextProvider = { projectDir, goal -> lessonContext(projectDir, goal) },
                     onLessonObservation = onLessonObservation,
+                    compactedSegmentStore = compactedSegmentStore,
+                    hookRegistry = agentHookRegistry,
                 )
             },
             skillBridge = workstationSkillBridge,
@@ -682,6 +690,8 @@ internal class WorkstationRuntimeModule(
         )
         controllerRef
     }
+
+    internal fun agentHookRegistryForTesting(): AgentHookRegistry = agentHookRegistry
 
     val workstationController: WorkstationController by workstationControllerLazy
 

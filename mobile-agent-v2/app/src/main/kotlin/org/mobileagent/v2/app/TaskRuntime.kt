@@ -231,7 +231,7 @@ internal class TaskRuntime private constructor(context: Context) {
     private val securityTooling get() = runtimeCore.securityTooling
     private val lifecycleCoordinator get() = runtimeCore.lifecycleCoordinator
     val chatHistory get() = serviceRegistry.chatHistory
-    private val memoryRuntime get() = runtimeCore.memoryRuntime
+    internal val memoryRuntime get() = runtimeCore.memoryRuntime
     val agentLessonStore get() = memoryRuntime.agentLessonStore
     val agentLessonDistiller get() = memoryRuntime.agentLessonDistiller
     val knowledgeBase get() = memoryRuntime.knowledgeBase

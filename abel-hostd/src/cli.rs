@@ -183,6 +183,18 @@ pub enum Command {
     },
     Run,
     Tunnel,
+    UdsHttpBridge {
+        uds: PathBuf,
+        listen: SocketAddr,
+    },
+    #[cfg(feature = "llm-proxy")]
+    HookGate {
+        broker: PathBuf,
+    },
+    #[cfg(feature = "llm-proxy")]
+    McpBrokerStdio {
+        broker: PathBuf,
+    },
 }
 
 fn help_text() -> String {
@@ -731,9 +743,102 @@ fn parse_supervisor_args(args: &[String]) -> Result<Command, &'static str> {
     Err("unsupported supervisor subcommand")
 }
 
+fn parse_uds_bridge_args(args: &[String]) -> Result<Command, &'static str> {
+    let mut uds: Option<PathBuf> = None;
+    let mut listen: Option<SocketAddr> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--uds" => {
+                if uds.is_some() {
+                    return Err("duplicate --uds");
+                }
+                if index + 1 >= args.len() {
+                    return Err("--uds requires a path");
+                }
+                let value = &args[index + 1];
+                if value.is_empty()
+                    || value.starts_with("--")
+                    || value.chars().any(|ch| ch.is_control())
+                {
+                    return Err("invalid --uds value");
+                }
+                uds = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--listen" => {
+                if listen.is_some() {
+                    return Err("duplicate --listen");
+                }
+                if index + 1 >= args.len() {
+                    return Err("--listen requires an address");
+                }
+                let value = &args[index + 1];
+                let parsed = value
+                    .parse::<SocketAddr>()
+                    .map_err(|_| "invalid --listen address")?;
+                if !parsed.ip().is_loopback() {
+                    return Err("--listen address must be loopback");
+                }
+                listen = Some(parsed);
+                index += 2;
+            }
+            _ => return Err("unrecognized __uds-http-bridge argument"),
+        }
+    }
+    let uds = uds.ok_or("__uds-http-bridge requires --uds")?;
+    let listen = listen.ok_or("__uds-http-bridge requires --listen")?;
+    Ok(Command::UdsHttpBridge { uds, listen })
+}
+
+#[cfg(feature = "llm-proxy")]
+fn parse_hidden_broker_args(args: &[String]) -> Result<PathBuf, &'static str> {
+    let mut broker: Option<PathBuf> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--broker" => {
+                if broker.is_some() {
+                    return Err("duplicate --broker");
+                }
+                if index + 1 >= args.len() {
+                    return Err("--broker requires a path");
+                }
+                let value = &args[index + 1];
+                if value.is_empty()
+                    || value.starts_with("--")
+                    || value.chars().any(|ch| ch.is_control())
+                {
+                    return Err("invalid --broker value");
+                }
+                broker = Some(PathBuf::from(value));
+                index += 2;
+            }
+            _ => return Err("unrecognized hidden broker argument"),
+        }
+    }
+    broker.ok_or("--broker requires a path")
+}
+
 fn parse_args(args: &[String]) -> Result<Command, &'static str> {
     if args.is_empty() {
         return Ok(Command::Help);
+    }
+    if args[0] == "__uds-http-bridge" {
+        return parse_uds_bridge_args(&args[1..]);
+    }
+    #[cfg(feature = "llm-proxy")]
+    {
+        if args[0] == "__hook-gate" {
+            return Ok(Command::HookGate {
+                broker: parse_hidden_broker_args(&args[1..])?,
+            });
+        }
+        if args[0] == "__mcp-broker-stdio" {
+            return Ok(Command::McpBrokerStdio {
+                broker: parse_hidden_broker_args(&args[1..])?,
+            });
+        }
     }
     if args[0] == "supervisor" {
         if args[1..]
@@ -1256,6 +1361,48 @@ fn execute_daemon(tunnel: bool) -> u8 {
     EXIT_NOT_IMPLEMENTED
 }
 
+#[cfg(all(feature = "llm-proxy", unix))]
+fn execute_uds_http_bridge(uds: PathBuf, listen: SocketAddr) -> u8 {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!(
+                "{}: failed to start UDS bridge runtime",
+                ERR_TRANSPORT_FAILED
+            );
+            return EXIT_TRANSPORT_FAILED;
+        }
+    };
+    let result = runtime.block_on(async move {
+        tokio::select! {
+            outcome = crate::proxy::uds_bridge::run_uds_http_bridge(&uds, listen) => outcome,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
+    });
+    match result {
+        Ok(()) => EXIT_OK,
+        Err(_) => {
+            eprintln!(
+                "{}: UDS HTTP bridge failed",
+                ERR_TRANSPORT_FAILED
+            );
+            EXIT_TRANSPORT_FAILED
+        }
+    }
+}
+
+#[cfg(not(all(feature = "llm-proxy", unix)))]
+fn execute_uds_http_bridge(_uds: PathBuf, _listen: SocketAddr) -> u8 {
+    eprintln!(
+        "{}: __uds-http-bridge requires a build with llm-proxy",
+        ERR_NOT_IMPLEMENTED
+    );
+    EXIT_NOT_IMPLEMENTED
+}
+
 #[cfg(feature = "iroh-transport")]
 fn supervisor_base_dir(state_dir: Option<&Path>) -> Result<PathBuf, String> {
     match state_dir {
@@ -1590,6 +1737,13 @@ pub(crate) fn execute(command: Command) -> u8 {
         Command::Supervisor { command } => execute_supervisor(command),
         Command::Run => execute_daemon(false),
         Command::Tunnel => execute_daemon(true),
+        Command::UdsHttpBridge { uds, listen } => execute_uds_http_bridge(uds, listen),
+        #[cfg(feature = "llm-proxy")]
+        Command::HookGate { broker } => crate::broker::mcp_broker::run_hook_gate(&broker),
+        #[cfg(feature = "llm-proxy")]
+        Command::McpBrokerStdio { broker } => {
+            crate::broker::mcp_broker::run_mcp_broker_stdio(&broker)
+        }
     }
 }
 

@@ -2,7 +2,6 @@ package org.mobileagent.v2.app.terminal
 
 import org.mobileagent.v2.app.ui.timeline.ExecutionTraceBuffer
 import org.mobileagent.v2.app.ui.timeline.ExecutionTraceEngine
-import org.mobileagent.v2.app.ui.timeline.ExecutionTraceEvent
 import org.mobileagent.v2.app.ui.timeline.ExecutionTraceKind
 import org.mobileagent.v2.app.ui.timeline.ExecutionTraceStatus
 import org.mobileagent.v2.app.ui.timeline.ExecutionTraceCopy
@@ -26,13 +25,21 @@ import org.mobileagent.v2.app.office.CalendarActionBridge
 import org.mobileagent.v2.app.office.OfficeDocumentExporter
 import org.mobileagent.v2.app.office.OfficeDocumentReader
 import org.mobileagent.v2.app.office.OfficeReadResult
+import org.mobileagent.v2.app.compaction.CompactedSegmentStore
+import org.mobileagent.v2.app.compaction.CompactedSegmentTool
+import org.mobileagent.v2.app.compaction.CompactionMessage
+import org.mobileagent.v2.app.compaction.UnifiedContextCompactor
+import org.mobileagent.v2.app.hook.AgentHookContext
+import org.mobileagent.v2.app.hook.AgentHookEvent
+import org.mobileagent.v2.app.hook.AgentHookRegistry
+import org.mobileagent.v2.app.hook.BuiltInAgentHooks
+import org.mobileagent.v2.app.hook.HookChainResult
+import org.mobileagent.v2.app.hook.containsUntrustedHookMarker
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CancellationException
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
@@ -41,192 +48,9 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import org.mobileagent.v2.kernel.StrictJsonCodec
 import org.mobileagent.v2.spi.TokenUsage
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-
-data class PendingL2Request(
-    val ticket: L2ApprovalTicket,
-    val call: WorkstationToolCall,
-    val targetDisplay: String,
-)
-
-enum class ReviewDecisionStatus {
-    PENDING,
-    CONFIRMED,
-    ROLLED_BACK,
-}
-
-data class ReadOnlyToolEntry(
-    val toolName: String,
-    val target: String,
-    val resultSummary: String,
-)
-
-sealed class WorkstationChatItem {
-    abstract val id: String
-
-    data class UserPrompt(
-        override val id: String,
-        val text: String,
-        val timestampMs: Long,
-    ) : WorkstationChatItem()
-
-    data class AssistantNote(
-        override val id: String,
-        val text: String,
-        val timestampMs: Long,
-    ) : WorkstationChatItem()
-
-    data class ReadOnlyGroupCard(
-        override val id: String,
-        val entries: List<ReadOnlyToolEntry>,
-        val expanded: Boolean = false,
-    ) : WorkstationChatItem()
-
-    data class ActionEventCard(
-        override val id: String,
-        val toolName: String,
-        val tier: WorkstationRiskTier,
-        val summary: String,
-        val success: Boolean,
-        val timestampMs: Long,
-    ) : WorkstationChatItem()
-
-    data class TaintAlertCard(
-        override val id: String,
-        val detail: String,
-        val timestampMs: Long,
-    ) : WorkstationChatItem()
-
-    data class L2ApprovalCard(
-        override val id: String,
-        val pending: PendingL2Request,
-        val resolution: String? = null,
-    ) : WorkstationChatItem()
-
-    data class FinalDiffReviewCard(
-        override val id: String,
-        val runId: String,
-        val summary: String,
-        val verificationNote: String?,
-        val diffs: List<FileDiffSummary>,
-        val status: ReviewDecisionStatus = ReviewDecisionStatus.PENDING,
-    ) : WorkstationChatItem()
-
-    data class PlanCard(
-        override val id: String,
-        val runId: String,
-        val plan: WorkstationProjectPlan,
-        val phase: PlanCardPhase,
-    ) : WorkstationChatItem()
-}
-
-sealed class AgentRunState {
-    data object Idle : AgentRunState()
-
-    data class Planning(
-        val runId: String,
-        val goal: String,
-        val statusLine: String,
-        val totalTokensUsed: Long,
-        val startedAtMs: Long,
-    ) : AgentRunState()
-
-    data class AwaitingPlanApproval(
-        val runId: String,
-        val goal: String,
-        val plan: WorkstationProjectPlan,
-        val totalTokensUsed: Long,
-        val startedAtMs: Long,
-    ) : AgentRunState()
-
-    data class Running(
-        val runId: String,
-        val round: Int,
-        val maxRounds: Int,
-        val activeToolName: String,
-        val statusLine: String,
-        val totalTokensUsed: Long,
-        val taintLockedToL2: Boolean,
-        val startedAtMs: Long,
-        val plan: WorkstationProjectPlan? = null,
-    ) : AgentRunState()
-
-    data class WaitingL2Approval(
-        val runId: String,
-        val round: Int,
-        val maxRounds: Int,
-        val pending: PendingL2Request,
-        val totalTokensUsed: Long,
-        val taintLockedToL2: Boolean,
-        val startedAtMs: Long,
-        val plan: WorkstationProjectPlan? = null,
-    ) : AgentRunState()
-
-    data class PendingFinalReview(
-        val runId: String,
-        val summary: String,
-        val verificationNote: String?,
-        val diffs: List<FileDiffSummary>,
-        val roundsUsed: Int,
-        val totalTokensUsed: Long,
-        val elapsedMs: Long,
-        val taintLockedToL2: Boolean,
-        val projectDir: String? = null,
-        val plan: WorkstationProjectPlan? = null,
-        val chatSessionId: String? = null,
-        val traceV1: List<ExecutionTraceEvent>? = null,
-    ) : AgentRunState()
-
-    data class Completed(
-        val runId: String,
-        val summary: String,
-        val roundsUsed: Int,
-        val totalTokensUsed: Long,
-        val elapsedMs: Long,
-        val projectDir: String? = null,
-        val plan: WorkstationProjectPlan? = null,
-    ) : AgentRunState()
-
-    data class HaltedByEmergencyStop(
-        val runId: String?,
-        val reason: String,
-    ) : AgentRunState()
-
-    data class Failed(
-        val runId: String,
-        val reason: String,
-        val roundsUsed: Int,
-        val totalTokensUsed: Long,
-        val plan: WorkstationProjectPlan? = null,
-    ) : AgentRunState()
-}
-
-interface WorkstationOrchestratorCallbacks {
-    fun onStateChanged(state: AgentRunState, chatItems: List<WorkstationChatItem>) = Unit
-    fun onRunningProgress(runId: String, round: Int, maxRounds: Int, activeTool: String, totalTokens: Long) = Unit
-    fun onLeavingRunningState(reason: String) = Unit
-    fun onL2ApprovalNeeded(runId: String, pending: PendingL2Request) = Unit
-    fun onFinalReviewReady(runId: String, summary: String, fileCount: Int, elapsedMs: Long, isFailure: Boolean) = Unit
-    fun onAuditEvent(eventTag: String, detail: String) = Unit
-    fun onExecutionTrace(chatSessionId: String?, event: ExecutionTraceEvent) = Unit
-    fun onPlanStateChanged(runId: String, chatSessionId: String?, payload: WorkstationPlanCardPayload) = Unit
-    fun onChatL2ApprovalChanged(runId: String, chatSessionId: String?, payload: WorkstationChatL2CardPayload) = Unit
-    fun onChatDeliveryReady(runId: String, chatSessionId: String?, payload: WorkstationDeliveryCardPayload) = Unit
-    fun onStreamingProgress(
-        runId: String,
-        chatSessionId: String?,
-        effectiveEffort: ReasoningEffort,
-        reasoningSnapshot: String,
-        textSnapshot: String,
-    ) = Unit
-
-    companion object {
-        val NO_OP = object : WorkstationOrchestratorCallbacks {}
-    }
-}
 
 /**
  * Pure-Kotlin background multi-turn coding agent orchestrator with:
@@ -261,6 +85,8 @@ class WorkstationAgentOrchestrator(
     private val streamSessionActiveProvider: (String?) -> Boolean = { true },
     private val lessonContextProvider: (String?, String) -> String? = { _, _ -> null },
     private val onLessonObservation: (LessonObservation) -> Unit = {},
+    private val compactedSegmentStore: CompactedSegmentStore? = null,
+    private val hookRegistry: AgentHookRegistry = BuiltInAgentHooks.defaultRegistry(),
 ) {
     private data class ActiveToolDispatch(
         val run: ActiveRun,
@@ -304,7 +130,7 @@ class WorkstationAgentOrchestrator(
         val effectiveHardCapRounds: Int = DEFAULT_MAX_ROUNDS,
         val checkpointIntervalRounds: Int? = null,
         val subagentsEnabled: Boolean = true,
-        val autoCompactAfterMessages: Int = DEFAULT_COMPACT_AFTER_MESSAGES,
+        val autoCompactAfterMessages: Int = WorkstationContextCompactor.DEFAULT_COMPACT_AFTER_MESSAGES,
         var plan: WorkstationProjectPlan? = null,
         var awaitingPlanApproval: Boolean = false,
         var planPhase: Boolean = false,
@@ -316,8 +142,7 @@ class WorkstationAgentOrchestrator(
         var pendingL2: PendingL2Request? = null,
         var l2Expiry: ScheduledFuture<*>? = null,
         val modelCancelHandle: AtomicReference<(() -> Unit)?> = AtomicReference(null),
-        var lastVerificationNote: String? = null,
-        var verificationNudgeSent: Boolean = false,
+        val verificationCoordinator: WorkstationVerificationCoordinator = WorkstationVerificationCoordinator(),
         val touchedFiles: LinkedHashSet<String> = linkedSetOf(),
         val trace: ExecutionTraceBuffer = ExecutionTraceBuffer(runId, ExecutionTraceEngine.WORKSTATION),
         var approvalStarted: Long? = null,
@@ -497,7 +322,8 @@ class WorkstationAgentOrchestrator(
             executionMode?.checkpointIntervalRounds
         }
         val subagentsEnabled = executionMode?.subagentsEnabled ?: true
-        val autoCompactAfter = executionMode?.autoCompactAfterMessages ?: DEFAULT_COMPACT_AFTER_MESSAGES
+        val autoCompactAfter = executionMode?.autoCompactAfterMessages
+            ?: WorkstationContextCompactor.DEFAULT_COMPACT_AFTER_MESSAGES
         val modeNotice = executionMode?.let { mode ->
             val subagentNote = if (mode.subagentsEnabled) {
                 "SUBAGENTS_ENABLED: You may autonomously call spawn_subagent (research/verifier/worker) when parallel investigation, clean-context verification, or scoped implementation helps."
@@ -518,12 +344,37 @@ class WorkstationAgentOrchestrator(
         val initialMessages = if (requirePlanApproval) {
             mutableListOf(
                 WorkstationLlmMessage("system", CloudWorkstationLlmClient.PLAN_SYSTEM_PROMPT),
-                WorkstationLlmMessage("user", buildPlanUserPrompt(trimmed, activeProjectDir, combinedNotice)),
+                WorkstationLlmMessage(
+                    "user",
+                    WorkstationOrchestratorSupport.buildPlanUserPrompt(
+                        goal = trimmed,
+                        activeProjectDir = activeProjectDir,
+                        runtimeNotice = combinedNotice,
+                        workspaceRootPath = policyGate.canonicalWorkspaceRoot.absolutePath,
+                        skillPrefixProvider = skillPrefixProvider,
+                        projectMemoryStoreProvider = { projectMemoryStore },
+                        policyGate = policyGate,
+                        lessonContextProvider = lessonContextProvider,
+                    ),
+                ),
             )
         } else {
             mutableListOf(
                 WorkstationLlmMessage("system", CloudWorkstationLlmClient.SYSTEM_PROMPT),
-                WorkstationLlmMessage("user", buildExecutionUserPrompt(trimmed, null, activeProjectDir, combinedNotice)),
+                WorkstationLlmMessage(
+                    "user",
+                    WorkstationOrchestratorSupport.buildExecutionUserPrompt(
+                        goal = trimmed,
+                        plan = null,
+                        activeProjectDir = activeProjectDir,
+                        runtimeNotice = combinedNotice,
+                        workspaceRootPath = policyGate.canonicalWorkspaceRoot.absolutePath,
+                        skillPrefixProvider = skillPrefixProvider,
+                        projectMemoryStoreProvider = { projectMemoryStore },
+                        policyGate = policyGate,
+                        lessonContextProvider = lessonContextProvider,
+                    ),
+                ),
             )
         }
         val run = ActiveRun(
@@ -626,7 +477,17 @@ class WorkstationAgentOrchestrator(
             r.messages.add(
                 WorkstationLlmMessage(
                     "user",
-                    buildExecutionUserPrompt(r.goal, plan, plan.projectDir, r.runtimeNotice),
+                    WorkstationOrchestratorSupport.buildExecutionUserPrompt(
+                        goal = r.goal,
+                        plan = plan,
+                        activeProjectDir = plan.projectDir,
+                        runtimeNotice = r.runtimeNotice,
+                        workspaceRootPath = policyGate.canonicalWorkspaceRoot.absolutePath,
+                        skillPrefixProvider = skillPrefixProvider,
+                        projectMemoryStoreProvider = { projectMemoryStore },
+                        policyGate = policyGate,
+                        lessonContextProvider = lessonContextProvider,
+                    ),
                 ),
             )
             r
@@ -726,7 +587,7 @@ class WorkstationAgentOrchestrator(
                 expireL2(run, pending)
                 return
             }
-            val cleanReason = sanitize(reason.ifBlank { "用户拒绝执行" })
+            val cleanReason = WorkstationOrchestratorSupport.sanitize(reason.ifBlank { "用户拒绝执行" })
             resolveL2(run, pending, "已拒绝 · $cleanReason")
             callbacks.onAuditEvent("WORKSTATION_L2_REJECTED", "runId=${run.runId},tool=${pending.call.toolName},id=$approvalId")
             run.messages.add(
@@ -880,7 +741,7 @@ class WorkstationAgentOrchestrator(
                     ),
                 )
             } catch (t: Throwable) {
-                val detail = sanitize(t.message ?: t::class.simpleName ?: "回滚失败")
+                val detail = WorkstationOrchestratorSupport.sanitize(t.message ?: t::class.simpleName ?: "回滚失败")
                 activityBoard?.update(WORKSTATION, runId, Status.FAILED, "工作区变更未能回滚。")
                 setState(
                     AgentRunState.Failed(
@@ -928,7 +789,7 @@ class WorkstationAgentOrchestrator(
                     finishPlanFailure(run, "计划生成超时（已等待 ${e.elapsedSeconds}s / 上限 ${e.limitSeconds}s）")
                     return
                 } catch (e: WorkstationBudgetExhaustedException) {
-                    finishPlanFailure(run, "预算熔断 · ${sanitize(e.detail)}")
+                    finishPlanFailure(run, "预算熔断 · ${WorkstationOrchestratorSupport.sanitize(e.detail)}")
                     return
                 } catch (t: Throwable) {
                     if (isHalted(run)) return
@@ -942,7 +803,7 @@ class WorkstationAgentOrchestrator(
                         )
                         continue
                     }
-                    finishPlanFailure(run, "计划生成异常 · ${modelFailureDetail(t)}")
+                    finishPlanFailure(run, "计划生成异常 · ${WorkstationOrchestratorSupport.modelFailureDetail(t)}")
                     return
                 }
 
@@ -965,7 +826,7 @@ class WorkstationAgentOrchestrator(
                             title = run.goal.take(32),
                             projectDir = run.activeProjectDir?.takeIf(String::isNotBlank)
                                 ?: WorkstationProjectPlan.sanitizeProjectDir(null, run.goal),
-                            summary = sanitize(action.summary),
+                            summary = WorkstationOrchestratorSupport.sanitize(action.summary),
                             verificationCommand = action.verificationNote,
                             todos = listOf(
                                 PlanTodoItem("1", "创建项目结构与核心代码"),
@@ -1001,7 +862,17 @@ class WorkstationAgentOrchestrator(
                             )
                             continue
                         }
-                        val outcome = executeToolCall(run, action.call, WorkstationRiskTier.L0_READ_ONLY)
+                        val beforeHook = dispatchBeforeToolCall(run, action.call, WorkstationRiskTier.L0_READ_ONLY)
+                        if (!beforeHook.allowed) {
+                            run.messages.add(WorkstationLlmMessage("user", hookBlockedFeedback(beforeHook)))
+                            continue
+                        }
+                        val outcome = executeToolCall(
+                            run,
+                            action.call,
+                            WorkstationRiskTier.L0_READ_ONLY,
+                            beforeHookChecked = true,
+                        )
                         val convergeSuffix = if (planRound >= MAX_PLAN_ROUNDS - 1) {
                             "\n\nFINAL_PLAN_TURN: You have inspected enough workspace context. Do NOT call any more tools; output ONLY {\"type\":\"plan\",...} on your next response."
                         } else ""
@@ -1117,15 +988,6 @@ class WorkstationAgentOrchestrator(
 
     private fun isRecoverableFormatError(t: Throwable): Boolean = isRecoverableJsonOrSchemaError(t)
 
-    private fun modelFailureDetail(error: Throwable): String {
-        val detail = sanitize(error.message ?: error.javaClass.simpleName)
-        return when (error) {
-            is WorkstationActionResponseException -> "${error.layer.name}: $detail"
-            is WorkstationProtocolException -> "${error.layer.name}: $detail"
-            else -> detail
-        }
-    }
-
     private fun presentPlanForApproval(run: ActiveRun, plan: WorkstationProjectPlan) {
         synchronized(stateLock) {
             if (activeRun !== run) return
@@ -1171,7 +1033,12 @@ class WorkstationAgentOrchestrator(
                     return
                 }
                 publishRunning(run, preApprovedCall.toolName, "执行已批准的 L2 操作: ${preApprovedCall.toolName}")
-                val execOutcome = executeToolCall(run, preApprovedCall, WorkstationRiskTier.L2_HUMAN_APPROVAL)
+                val execOutcome = executeToolCall(
+                    run,
+                    preApprovedCall,
+                    WorkstationRiskTier.L2_HUMAN_APPROVAL,
+                    beforeHookChecked = true,
+                )
                 recordToolResultInRun(run, preApprovedCall, execOutcome)
                 if (checkStallBreaker(run)) {
                     leaveReason = "STALL_CIRCUIT_BREAKER"
@@ -1237,7 +1104,7 @@ class WorkstationAgentOrchestrator(
                     leaveReason = "LLM_TIMEOUT"
                     return
                 } catch (e: WorkstationBudgetExhaustedException) {
-                    finishOnCircuitBreaker(run, "预算熔断 · ${sanitize(e.detail)}")
+                    finishOnCircuitBreaker(run, "预算熔断 · ${WorkstationOrchestratorSupport.sanitize(e.detail)}")
                     leaveReason = "BUDGET_EXHAUSTED"
                     return
                 } catch (t: Throwable) {
@@ -1255,7 +1122,7 @@ class WorkstationAgentOrchestrator(
                         )
                         continue
                     }
-                    val detail = modelFailureDetail(t)
+                    val detail = WorkstationOrchestratorSupport.modelFailureDetail(t)
                     finishOnCircuitBreaker(run, "模型调用异常 · $detail")
                     leaveReason = "LLM_ERROR"
                     return
@@ -1286,24 +1153,114 @@ class WorkstationAgentOrchestrator(
                     }
                     is WorkstationLlmAction.FinalAnswer -> {
                         val verificationCmd = run.plan?.verificationCommand?.takeIf { it.isNotBlank() }
-                        val hasModifiedFiles = run.touchedFiles.isNotEmpty() || snapshotManager.hasSnapshot(run.runId)
-                        if (hasModifiedFiles && verificationCmd != null &&
-                            run.lastVerificationNote == null && !run.verificationNudgeSent &&
-                            run.round < run.effectiveHardCapRounds
+                        if (!run.verificationCoordinator.gate.hasModifiedFiles &&
+                            (run.touchedFiles.isNotEmpty() || snapshotManager.hasSnapshot(run.runId))
                         ) {
-                            run.verificationNudgeSent = true
+                            markWorkspaceModified(run)
+                        }
+                        val outcome = run.verificationCoordinator.evaluateFinalAction(action, verificationCmd)
+                        if (outcome.decision == VerificationGateDecision.REJECT_AND_CONTINUE) {
+                            callbacks.onAuditEvent(
+                                "WORKSTATION_VERIFICATION_GATE_REJECTED",
+                                "runId=${run.runId},attempt=${outcome.rejectionCount}/${outcome.maxRejections}," +
+                                    "state=${outcome.observedState.name},cmd=${WorkstationOrchestratorSupport.sanitize(outcome.verificationCommand.orEmpty())}",
+                            )
+                            trace(
+                                run,
+                                ExecutionTraceKind.GATE,
+                                ExecutionTraceStatus.BLOCKED,
+                                TraceLabel.GATE_BLOCKED,
+                                "验证闸门拦截 ${outcome.rejectionCount}/${outcome.maxRejections} · ${outcome.observedState.name}",
+                            )
+                            recordActivity(
+                                run,
+                                Status.RUNNING,
+                                "验证闸门拦截（第 ${outcome.rejectionCount}/${outcome.maxRejections} 次）：需先执行验证命令。",
+                            )
                             run.messages.add(
                                 WorkstationLlmMessage(
                                     "user",
-                                    "VERIFICATION_REQUIRED: Workspace files were modified without a passing verification run. " +
-                                        "Execute `$verificationCmd` via run_command, fix any failing test/check, and only then return {\"type\":\"final\",...}.",
+                                    outcome.correctionMessage ?: "VERIFICATION_REQUIRED: Execute `$verificationCmd` via run_command first.",
                                 ),
                             )
                             continue
                         }
-                        val summary = sanitize(action.summary.ifBlank { "工作站任务已完成" })
-                        val verification = action.verificationNote?.let(::sanitize)
-                        finishNormally(run, summary, verification ?: run.lastVerificationNote, action.summary)
+                        val summary = WorkstationOrchestratorSupport.sanitize(action.summary.ifBlank { "工作站任务已完成" })
+                        if (outcome.downgraded) {
+                            val downgradedNote = run.verificationCoordinator.mergeVerificationGateNote(
+                                outcome,
+                                action.verificationNote?.let { WorkstationOrchestratorSupport.sanitize(it) },
+                            )
+                            val blockedExit = outcome.decision == VerificationGateDecision.ALLOW_AS_BLOCKED_UNVERIFIED
+                            if (blockedExit) {
+                                callbacks.onAuditEvent(
+                                    "WORKSTATION_VERIFICATION_GATE_BLOCKED_EXIT",
+                                    "runId=${run.runId},state=${outcome.observedState.name}," +
+                                        "rejections=${outcome.rejectionCount}/${outcome.maxRejections}," +
+                                        "cmd=${WorkstationOrchestratorSupport.sanitize(outcome.verificationCommand.orEmpty())},label=BLOCKED_UNVERIFIED",
+                                )
+                                trace(
+                                    run,
+                                    ExecutionTraceKind.GATE,
+                                    ExecutionTraceStatus.WARN,
+                                    TraceLabel.GATE_BLOCKED,
+                                    "显式受阻退场 · ${outcome.observedState.name} · 标记 UNVERIFIED",
+                                )
+                            } else {
+                                callbacks.onAuditEvent(
+                                    "WORKSTATION_VERIFICATION_GATE_BYPASSED_AFTER_CAP",
+                                    "runId=${run.runId},state=${outcome.observedState.name}," +
+                                        "rejections=${outcome.rejectionCount}/${outcome.maxRejections}," +
+                                        "cmd=${WorkstationOrchestratorSupport.sanitize(outcome.verificationCommand.orEmpty())}," +
+                                        "verificationGateBypassedAfterCap=true",
+                                )
+                                trace(
+                                    run,
+                                    ExecutionTraceKind.GATE,
+                                    ExecutionTraceStatus.BLOCKED,
+                                    TraceLabel.GATE_BLOCKED,
+                                    "拦截达上限降级放行 · ${outcome.observedState.name} · 标记 UNVERIFIED",
+                                )
+                            }
+                            finishNormally(
+                                run,
+                                (outcome.summaryBanner ?: "") + summary,
+                                downgradedNote,
+                                action.summary,
+                                outcome,
+                            )
+                            leaveReason = if (blockedExit) "FINAL_BLOCKED_UNVERIFIED" else "FINAL_DOWNGRADED_UNVERIFIED_AFTER_CAP"
+                            return
+                        }
+                        val verification = action.verificationNote?.let { WorkstationOrchestratorSupport.sanitize(it) }
+                        val finalHook = hookRegistry.dispatch(
+                            AgentHookEvent.BEFORE_FINAL_ANSWER,
+                            hookContext(
+                                event = AgentHookEvent.BEFORE_FINAL_ANSWER,
+                                run = run,
+                                success = true,
+                                containsUntrusted = false,
+                                metadata = mapOf("hasVerificationNote" to (verification != null).toString()),
+                            ),
+                        )
+                        if (!finalHook.allowed) {
+                            auditHookBlocked(run, AgentHookEvent.BEFORE_FINAL_ANSWER, finalHook)
+                            callbacks.onAuditEvent(
+                                "WORKSTATION_FINAL_ANSWER_HOOK_BLOCKED",
+                                "runId=${run.runId},blockedBy=${finalHook.blockedBy.orEmpty()}," +
+                                    "code=${WorkstationOrchestratorSupport.sanitize(finalHook.blockReasonCode.orEmpty())}",
+                            )
+                            run.messages.add(
+                                WorkstationLlmMessage(
+                                    "user",
+                                    "FINAL_ANSWER_HOOK_BLOCKED(${finalHook.blockReasonCode ?: "HOOK_BLOCKED"}): " +
+                                        "${WorkstationOrchestratorSupport.sanitize(finalHook.blockDetail ?: "Blocked by lifecycle hook")}. " +
+                                        "Continue working and return an updated final answer.",
+                                ),
+                            )
+                            continue
+                        }
+                        finishNormally(run, summary, verification ?: run.verificationCoordinator.lastVerificationNote, action.summary)
                         leaveReason = "FINAL_REVIEW_OR_COMPLETED"
                         return
                     }
@@ -1353,10 +1310,36 @@ class WorkstationAgentOrchestrator(
                             appendChatItem(
                                 WorkstationChatItem.AssistantNote(
                                     id = nextItemId("th"),
-                                    text = sanitize(action.thought),
+                                    text = WorkstationOrchestratorSupport.sanitize(action.thought),
                                     timestampMs = nowEpochMs(),
                                 ),
                             )
+                        }
+                        if (decision.tier != WorkstationRiskTier.HARD_DENY) {
+                            val beforeHook = dispatchBeforeToolCall(run, action.call, decision.tier)
+                            if (!beforeHook.allowed) {
+                                val blockedOutcome = ToolExecOutcome(
+                                    success = false,
+                                    modelFeedback = hookBlockedFeedback(beforeHook),
+                                    errorKey = "HOOK_BLOCKED",
+                                )
+                                appendChatItem(
+                                    WorkstationChatItem.ActionEventCard(
+                                        id = nextItemId("hook"),
+                                        toolName = action.call.toolName,
+                                        tier = decision.tier,
+                                        summary = blockedOutcome.modelFeedback,
+                                        success = false,
+                                        timestampMs = nowEpochMs(),
+                                    ),
+                                )
+                                recordToolResultInRun(run, action.call, blockedOutcome)
+                                if (checkStallBreaker(run)) {
+                                    leaveReason = "STALL_CIRCUIT_BREAKER"
+                                    return
+                                }
+                                continue
+                            }
                         }
                         when (decision.tier) {
                             WorkstationRiskTier.HARD_DENY -> {
@@ -1389,7 +1372,12 @@ class WorkstationAgentOrchestrator(
                                         action.call.toolName,
                                         "${formatRoundPrefix(run)}：自动放行执行 ${action.call.toolName}…",
                                     )
-                                    val execOutcome = executeToolCall(run, action.call, WorkstationRiskTier.L2_HUMAN_APPROVAL)
+                                    val execOutcome = executeToolCall(
+                                        run,
+                                        action.call,
+                                        WorkstationRiskTier.L2_HUMAN_APPROVAL,
+                                        beforeHookChecked = true,
+                                    )
                                     recordToolResultInRun(run, action.call, execOutcome)
                                     if (checkStallBreaker(run)) {
                                         leaveReason = "STALL_CIRCUIT_BREAKER"
@@ -1407,7 +1395,12 @@ class WorkstationAgentOrchestrator(
                                     action.call.toolName,
                                     "${formatRoundPrefix(run)}：执行 ${action.call.toolName}…",
                                 )
-                                val execOutcome = executeToolCall(run, action.call, decision.tier)
+                                val execOutcome = executeToolCall(
+                                    run,
+                                    action.call,
+                                    decision.tier,
+                                    beforeHookChecked = true,
+                                )
                                 recordToolResultInRun(run, action.call, execOutcome)
                                 if (checkStallBreaker(run)) {
                                     leaveReason = "STALL_CIRCUIT_BREAKER"
@@ -1433,30 +1426,115 @@ class WorkstationAgentOrchestrator(
         run: ActiveRun,
         call: WorkstationToolCall,
         tier: WorkstationRiskTier,
+        beforeHookChecked: Boolean = false,
     ): ToolExecOutcome {
+        if (!beforeHookChecked) {
+            val beforeHook = dispatchBeforeToolCall(run, call, tier)
+            if (!beforeHook.allowed) {
+                return ToolExecOutcome(false, hookBlockedFeedback(beforeHook), "HOOK_BLOCKED")
+            }
+        }
         val name = call.toolName.trim()
-        if (!toolRegistry.contains(name)) return executeToolCallDirect(run, call, tier)
-        val callId = "${run.runId}:$name:${toolCallSequence.incrementAndGet()}"
-        activeToolDispatches[callId] = ActiveToolDispatch(run, call, tier)
-        val timeoutMs = when (name) {
-            WorkstationPolicyGate.TOOL_RUN_COMMAND ->
-                ((call.arguments["timeout_sec"] as? String)?.toLongOrNull()?.coerceIn(1L, 180L)?.times(1_000L)
-                    ?: commandTimeoutMillis) + 5_000L
-            WorkstationPolicyGate.TOOL_SPAWN_SUBAGENT -> subagentTimeoutMillis + 10_000L
-            WorkstationPolicyGate.TOOL_ASK_USER -> 600_000L
-            WorkstationPolicyGate.TOOL_WEB_SEARCH, WorkstationPolicyGate.TOOL_READ_URL -> 60_000L
-            else -> 30_000L
+        val outcome = if (!toolRegistry.contains(name)) {
+            executeToolCallDirect(run, call, tier)
+        } else {
+            val callId = "${run.runId}:$name:${toolCallSequence.incrementAndGet()}"
+            activeToolDispatches[callId] = ActiveToolDispatch(run, call, tier)
+            val timeoutMs = when (name) {
+                WorkstationPolicyGate.TOOL_RUN_COMMAND ->
+                    ((call.arguments["timeout_sec"] as? String)?.toLongOrNull()?.coerceIn(1L, 180L)?.times(1_000L)
+                        ?: commandTimeoutMillis) + 5_000L
+                WorkstationPolicyGate.TOOL_SPAWN_SUBAGENT -> subagentTimeoutMillis + 10_000L
+                WorkstationPolicyGate.TOOL_ASK_USER -> 600_000L
+                WorkstationPolicyGate.TOOL_WEB_SEARCH, WorkstationPolicyGate.TOOL_READ_URL -> 60_000L
+                else -> 30_000L
+            }
+            val result = try {
+                toolPipeline.execute(name, call.arguments, org.mobileagent.v2.app.tool.ToolCallContext(
+                    callId = callId, sessionId = run.runId, caller = "workstation",
+                    emergencyStopBus = emergencyStopBus,
+                    timeoutMs = timeoutMs,
+                ))
+            } finally {
+                activeToolDispatches.remove(callId)
+            }
+            ToolExecOutcome(result.ok, result.output, result.errorDetail)
         }
-        val result = try {
-            toolPipeline.execute(name, call.arguments, org.mobileagent.v2.app.tool.ToolCallContext(
-                callId = callId, sessionId = run.runId, caller = "workstation",
-                emergencyStopBus = emergencyStopBus,
-                timeoutMs = timeoutMs,
-            ))
-        } finally {
-            activeToolDispatches.remove(callId)
+        dispatchAfterToolCall(run, call, tier, outcome)
+        return outcome
+    }
+
+    private fun hookContext(
+        event: AgentHookEvent,
+        run: ActiveRun,
+        toolName: String? = null,
+        riskTier: String? = null,
+        success: Boolean? = null,
+        containsUntrusted: Boolean = false,
+        metadata: Map<String, String> = emptyMap(),
+    ): AgentHookContext = AgentHookContext(
+        event = event,
+        domain = "workstation",
+        scopeKey = "workstation:${run.runId}",
+        toolName = toolName,
+        riskTier = riskTier,
+        success = success,
+        containsUntrusted = containsUntrusted,
+        metadata = mapOf("round" to run.round.toString()) + metadata,
+    )
+
+    private fun hookBlockedFeedback(hook: HookChainResult): String {
+        val reason = WorkstationOrchestratorSupport.sanitize(hook.blockReasonCode ?: "HOOK_BLOCKED")
+        val detail = WorkstationOrchestratorSupport.sanitize(hook.blockDetail ?: "Blocked by lifecycle hook")
+        return "HOOK_BLOCKED($reason): $detail"
+    }
+
+    private fun auditHookBlocked(run: ActiveRun, event: AgentHookEvent, hook: HookChainResult, tool: String? = null) {
+        callbacks.onAuditEvent(
+            "WORKSTATION_HOOK_BLOCKED",
+            "runId=${run.runId},event=${event.name},tool=${tool?.let { WorkstationOrchestratorSupport.sanitize(it) }.orEmpty()}," +
+                "blockedBy=${hook.blockedBy.orEmpty()},code=${WorkstationOrchestratorSupport.sanitize(hook.blockReasonCode.orEmpty())}," +
+                "detail=${WorkstationOrchestratorSupport.sanitize(hook.blockDetail.orEmpty())}",
+        )
+    }
+
+    private fun dispatchBeforeToolCall(
+        run: ActiveRun,
+        call: WorkstationToolCall,
+        tier: WorkstationRiskTier,
+    ): HookChainResult {
+        val result = hookRegistry.dispatch(
+            AgentHookEvent.BEFORE_TOOL_CALL,
+            hookContext(
+                event = AgentHookEvent.BEFORE_TOOL_CALL,
+                run = run,
+                toolName = call.toolName.trim(),
+                riskTier = tier.name,
+            ),
+        )
+        if (!result.allowed) {
+            auditHookBlocked(run, AgentHookEvent.BEFORE_TOOL_CALL, result, call.toolName.trim())
         }
-        return ToolExecOutcome(result.ok, result.output, result.errorDetail)
+        return result
+    }
+
+    private fun dispatchAfterToolCall(
+        run: ActiveRun,
+        call: WorkstationToolCall,
+        tier: WorkstationRiskTier,
+        outcome: ToolExecOutcome,
+    ) {
+        hookRegistry.dispatch(
+            AgentHookEvent.AFTER_TOOL_CALL,
+            hookContext(
+                event = AgentHookEvent.AFTER_TOOL_CALL,
+                run = run,
+                toolName = call.toolName.trim(),
+                riskTier = tier.name,
+                success = outcome.success,
+                containsUntrusted = containsUntrustedHookMarker(outcome.modelFeedback),
+            ),
+        )
     }
 
     private fun executeToolCallDirect(
@@ -1485,6 +1563,7 @@ class WorkstationAgentOrchestrator(
                 WorkstationPolicyGate.TOOL_DELETE_FILE -> executeDeleteFile(run, call, tier)
                 WorkstationPolicyGate.TOOL_MOVE_FILE -> executeMoveFile(run, call, tier)
                 WorkstationPolicyGate.TOOL_RUN_COMMAND -> executeRunCommand(run, call, tier)
+                WorkstationPolicyGate.TOOL_READ_COMPACTED_SEGMENT -> executeReadCompactedSegment(run, call)
                 WorkstationPolicyGate.TOOL_SPAWN_SUBAGENT -> executeSpawnSubagent(run, call, tier)
                 else -> ToolExecOutcome(
                     success = false,
@@ -1493,7 +1572,7 @@ class WorkstationAgentOrchestrator(
                 )
             }
         } catch (t: Throwable) {
-            val detail = sanitize(t.message ?: t::class.simpleName ?: "工具执行失败")
+            val detail = WorkstationOrchestratorSupport.sanitize(t.message ?: t::class.simpleName ?: "工具执行失败")
             appendChatItem(
                 WorkstationChatItem.ActionEventCard(
                     id = nextItemId("err"),
@@ -1537,7 +1616,7 @@ class WorkstationAgentOrchestrator(
                 id = nextItemId("auto"),
                 toolName = call.toolName,
                 tier = WorkstationRiskTier.L2_HUMAN_APPROVAL,
-                summary = "[${level.shortBadgeZh} 自动放行] ${summarizeCallTarget(call)} · ${evaluation.reason}",
+                summary = "[${level.shortBadgeZh} 自动放行] ${WorkstationOrchestratorSupport.summarizeCallTarget(call)} · ${evaluation.reason}",
                 success = true,
                 timestampMs = nowEpochMs(),
             ),
@@ -1550,8 +1629,8 @@ class WorkstationAgentOrchestrator(
         call: WorkstationToolCall,
         decision: PolicyDecision,
     ) {
-        val fullApprovalTarget = formatFullApprovalTarget(call)
-        val shortSummary = summarizeCallTarget(call)
+        val fullApprovalTarget = WorkstationOrchestratorSupport.formatFullApprovalTarget(call)
+        val shortSummary = WorkstationOrchestratorSupport.summarizeCallTarget(call)
         val ticket = policyGate.issueL2Ticket(
             call = call,
             decision = decision,
@@ -1604,6 +1683,16 @@ class WorkstationAgentOrchestrator(
         for ((idx, call) in calls.withIndex()) {
             if (isHalted(run)) return false
             val decision = policyGate.evaluate(call)
+            if (decision.tier != WorkstationRiskTier.HARD_DENY) {
+                val beforeHook = dispatchBeforeToolCall(run, call, decision.tier)
+                if (!beforeHook.allowed) {
+                    val blockedMsg = hookBlockedFeedback(beforeHook)
+                    entries += "[$idx:${call.toolName}]\n$blockedMsg"
+                    lastCall = call
+                    lastOutcome = ToolExecOutcome(false, blockedMsg, errorKey = "HOOK_BLOCKED")
+                    continue
+                }
+            }
             when (decision.tier) {
                 WorkstationRiskTier.HARD_DENY -> {
                     val deniedMsg = "HARD_DENY(${decision.reasonCode}): ${decision.detail}"
@@ -1614,7 +1703,12 @@ class WorkstationAgentOrchestrator(
                 }
                 WorkstationRiskTier.L2_HUMAN_APPROVAL -> {
                     if (tryAutoApproveL2(run, call, decision)) {
-                        val outcome = executeToolCall(run, call, WorkstationRiskTier.L2_HUMAN_APPROVAL)
+                        val outcome = executeToolCall(
+                            run,
+                            call,
+                            WorkstationRiskTier.L2_HUMAN_APPROVAL,
+                            beforeHookChecked = true,
+                        )
                         entries += "[$idx:${call.toolName}]\n${outcome.modelFeedback}"
                         lastCall = call
                         lastOutcome = outcome
@@ -1627,7 +1721,7 @@ class WorkstationAgentOrchestrator(
                     }
                 }
                 WorkstationRiskTier.L0_READ_ONLY, WorkstationRiskTier.L1_SANDBOX_AUTO -> {
-                    val outcome = executeToolCall(run, call, decision.tier)
+                    val outcome = executeToolCall(run, call, decision.tier, beforeHookChecked = true)
                     entries += "[$idx:${call.toolName}]\n${outcome.modelFeedback}"
                     lastCall = call
                     lastOutcome = outcome
@@ -1716,7 +1810,7 @@ class WorkstationAgentOrchestrator(
                     if (results[index] != null) return@forEachIndexed
                     val remaining = deadline - System.nanoTime()
                     results[index] = when {
-                        task.isDone -> batchResult(task)
+                        task.isDone -> WorkstationOrchestratorSupport.batchResult(task)
                         remaining <= 0L -> {
                             task.cancel(true)
                             "BATCH_ITEM_TIMEOUT"
@@ -1744,14 +1838,6 @@ class WorkstationAgentOrchestrator(
         }
     }
 
-    private fun batchResult(task: FutureTask<String>): String = try {
-        task.get()
-    } catch (_: ExecutionException) {
-        "BATCH_ITEM_ERROR"
-    } catch (_: CancellationException) {
-        "BATCH_ITEM_CANCELLED"
-    }
-
     private fun executeSpawnSubagent(
         run: ActiveRun,
         call: WorkstationToolCall,
@@ -1771,7 +1857,7 @@ class WorkstationAgentOrchestrator(
                 errorKey = "INVALID_SUBAGENT_ROLE",
             )
         val taskPrompt = call.arguments["task"]?.trim().orEmpty()
-        val specialistName = sanitize(call.arguments["name"]?.trim().orEmpty().ifBlank { role.wireId }).take(36)
+        val specialistName = WorkstationOrchestratorSupport.sanitize(call.arguments["name"]?.trim().orEmpty().ifBlank { role.wireId }).take(36)
         val scopeRelDir = call.arguments["scope"]?.trim()?.takeIf { it.isNotEmpty() }
 
         publishRunning(
@@ -1842,7 +1928,7 @@ class WorkstationAgentOrchestrator(
         }
         val baseDir = (checked as PathCheckResult.Allowed).resolved.canonicalFile
         val maxResults = (call.arguments["max_results"]?.toIntOrNull() ?: 120).coerceIn(1, 300)
-        val regex = globToRegex(pattern)
+        val regex = WorkstationWorkspaceFileTools.globToRegex(pattern)
         val rootPath = policyGate.canonicalWorkspaceRoot.path
         val hits = mutableListOf<String>()
 
@@ -1852,7 +1938,7 @@ class WorkstationAgentOrchestrator(
             for (child in children) {
                 if (hits.size >= maxResults) return
                 if (child.isDirectory) {
-                    if (child.name !in SKIP_TREE_DIRS) walk(child, depth + 1)
+                    if (child.name !in WorkstationWorkspaceFileTools.SKIP_TREE_DIRS) walk(child, depth + 1)
                 } else if (child.isFile) {
                     val rel = child.canonicalPath.removePrefix(rootPath).trimStart(File.separatorChar)
                         .replace(File.separatorChar, '/')
@@ -1980,6 +2066,7 @@ class WorkstationAgentOrchestrator(
         }
         val resolved = (checked as PathCheckResult.Allowed).resolved
         val result = snapshotManager.deleteFileWithSnapshot(run.runId, resolved)
+        markWorkspaceModified(run)
         appendChatItem(
             WorkstationChatItem.ActionEventCard(
                 id = nextItemId("del"),
@@ -2014,6 +2101,7 @@ class WorkstationAgentOrchestrator(
             source = (srcCheck as PathCheckResult.Allowed).resolved,
             destination = (dstCheck as PathCheckResult.Allowed).resolved,
         )
+        markWorkspaceModified(run)
         appendChatItem(
             WorkstationChatItem.ActionEventCard(
                 id = nextItemId("mv"),
@@ -2047,34 +2135,6 @@ class WorkstationAgentOrchestrator(
         val tail = raw.takeLast(1_400)
         val pointer = if (saved) ".mars_logs/$fileName（可用 read_file 分段查看）" else "落盘失败"
         return "$head\n... [输出过长已自动压缩并落盘，共 ${raw.length} 字符，完整日志：$pointer] ...\n$tail"
-    }
-
-    private fun globToRegex(glob: String): Regex {
-        val sb = StringBuilder("^")
-        var i = 0
-        while (i < glob.length) {
-            when (val ch = glob[i]) {
-                '*' -> {
-                    if (i + 1 < glob.length && glob[i + 1] == '*') {
-                        if (i + 2 < glob.length && glob[i + 2] == '/') {
-                            sb.append("(?:.*/)?")
-                            i += 2
-                        } else {
-                            sb.append(".*")
-                            i += 1
-                        }
-                    } else {
-                        sb.append("[^/]*")
-                    }
-                }
-                '?' -> sb.append("[^/]")
-                '.', '(', ')', '+', '|', '^', '$', '@', '%', '[', ']', '{', '}', '\\' -> sb.append('\\').append(ch)
-                else -> sb.append(ch)
-            }
-            i++
-        }
-        sb.append('$')
-        return Regex(sb.toString())
     }
 
     private fun executeReadDocument(run: ActiveRun, call: WorkstationToolCall): ToolExecOutcome {
@@ -2142,6 +2202,7 @@ class WorkstationAgentOrchestrator(
             else -> return ToolExecOutcome(false, "UNSUPPORTED_EXPORT_FORMAT: 仅支持 .docx / .xlsx / .ics", "UNSUPPORTED_EXPORT_FORMAT")
         }
         val res = snapshotManager.writeBinaryWithSnapshot(run.runId, resolved, bytes)
+        markWorkspaceModified(run)
         appendChatItem(
             WorkstationChatItem.ActionEventCard(
                 id = nextItemId("exp"),
@@ -2173,7 +2234,7 @@ class WorkstationAgentOrchestrator(
             val children = dir.listFiles()?.sortedBy { it.name } ?: return
             for (child in children) {
                 if (lines.size >= maxEntries) return
-                if (child.name in SKIP_TREE_DIRS) continue
+                if (child.name in WorkstationWorkspaceFileTools.SKIP_TREE_DIRS) continue
                 val rel = child.canonicalPath.removePrefix(rootPath).trimStart(File.separatorChar)
                     .replace(File.separatorChar, '/')
                 if (WorkstationPolicyGate.isSensitivePath(rel)) continue
@@ -2215,7 +2276,10 @@ class WorkstationAgentOrchestrator(
         val allLines = resolved.canonicalFile.readLines(StandardCharsets.UTF_8)
         val startLine = (call.arguments["start_line"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
         val requestedEnd = call.arguments["end_line"]?.toIntOrNull() ?: (startLine + 119)
-        val endLine = requestedEnd.coerceIn(startLine, (startLine + MAX_READ_LINES - 1)).coerceAtMost(allLines.size.coerceAtLeast(1))
+        val endLine = requestedEnd.coerceIn(
+            startLine,
+            (startLine + WorkstationWorkspaceFileTools.MAX_READ_LINES - 1),
+        ).coerceAtMost(allLines.size.coerceAtLeast(1))
 
         val body = buildString {
             append("FILE: ").append(resolved.relativePosixPath)
@@ -2240,6 +2304,47 @@ class WorkstationAgentOrchestrator(
         return ToolExecOutcome(true, scan.wrappedContent)
     }
 
+    private fun executeReadCompactedSegment(run: ActiveRun, call: WorkstationToolCall): ToolExecOutcome {
+        val rawOffset = call.arguments["offset_chars"]
+        val offset = if (rawOffset.isNullOrBlank()) {
+            CompactedSegmentTool.DEFAULT_OFFSET_CHARS
+        } else {
+            rawOffset.trim().toIntOrNull()
+                ?: return ToolExecOutcome(false, "INVALID_ARGUMENTS: offset_chars 须为整数", "INVALID_ARGUMENTS")
+        }
+        val rawMax = call.arguments["max_chars"]
+        val maxChars = if (rawMax.isNullOrBlank()) {
+            CompactedSegmentTool.DEFAULT_MAX_CHARS
+        } else {
+            rawMax.trim().toIntOrNull()
+                ?: return ToolExecOutcome(false, "INVALID_ARGUMENTS: max_chars 须为整数", "INVALID_ARGUMENTS")
+        }
+        val segmentId = call.arguments["segment_id"]
+        val result = CompactedSegmentTool.readForScope(
+            segmentId = segmentId,
+            expectedScopeKey = "workstation:${run.runId}",
+            offsetChars = offset,
+            maxChars = maxChars,
+            store = compactedSegmentStore,
+            secrets = emptyList(),
+        )
+        if (result.success) {
+            appendReadOnlyEntry(
+                run,
+                ReadOnlyToolEntry(
+                    toolName = WorkstationPolicyGate.TOOL_READ_COMPACTED_SEGMENT,
+                    target = segmentId.orEmpty().take(80),
+                    resultSummary = "折叠段回查 offset=$offset max=${maxChars.coerceIn(1, 16_000)}",
+                ),
+            )
+        }
+        return ToolExecOutcome(
+            success = result.success,
+            modelFeedback = result.body,
+            errorKey = if (result.success) null else result.status,
+        )
+    }
+
     private fun executeRgSearch(run: ActiveRun, call: WorkstationToolCall): ToolExecOutcome {
         val query = call.arguments["query"]?.trim().orEmpty()
         if (query.isEmpty()) {
@@ -2257,17 +2362,17 @@ class WorkstationAgentOrchestrator(
         val rootPath = policyGate.canonicalWorkspaceRoot.path
         var filesScanned = 0
         var truncatedByBudget = false
-        val scanDeadlineNanos = monotonicNanos() + TimeUnit.SECONDS.toNanos(RG_SEARCH_BUDGET_SECONDS)
-
-        fun isLikelyBinaryFile(file: File): Boolean {
-            val ext = file.extension.lowercase(Locale.ROOT)
-            return ext in SKIP_BINARY_EXTENSIONS
-        }
+        val scanDeadlineNanos = monotonicNanos() +
+            TimeUnit.SECONDS.toNanos(WorkstationWorkspaceFileTools.RG_SEARCH_BUDGET_SECONDS)
 
         fun searchFile(file: File) {
-            if (matches.size >= maxMatches || truncatedByBudget || file.length() > MAX_SEARCH_FILE_BYTES) return
-            if (isLikelyBinaryFile(file)) return
-            if (filesScanned >= RG_SEARCH_MAX_FILES || monotonicNanos() > scanDeadlineNanos) {
+            if (matches.size >= maxMatches || truncatedByBudget ||
+                file.length() > WorkstationWorkspaceFileTools.MAX_SEARCH_FILE_BYTES
+            ) return
+            if (WorkstationWorkspaceFileTools.isLikelyBinaryFile(file)) return
+            if (filesScanned >= WorkstationWorkspaceFileTools.RG_SEARCH_MAX_FILES ||
+                monotonicNanos() > scanDeadlineNanos
+            ) {
                 truncatedByBudget = true
                 return
             }
@@ -2296,7 +2401,7 @@ class WorkstationAgentOrchestrator(
             for (child in children) {
                 if (matches.size >= maxMatches || truncatedByBudget) return
                 if (child.isDirectory) {
-                    if (child.name !in SKIP_TREE_DIRS) walk(child, depth + 1)
+                    if (child.name !in WorkstationWorkspaceFileTools.SKIP_TREE_DIRS) walk(child, depth + 1)
                 } else if (child.isFile) {
                     searchFile(child)
                 }
@@ -2312,7 +2417,7 @@ class WorkstationAgentOrchestrator(
                 append(matches.joinToString("\n"))
             }
             if (truncatedByBudget) {
-                append("\n[rg_search 已达单次扫描上限 ($filesScanned 文件 / ${RG_SEARCH_BUDGET_SECONDS}s)，请缩小 path 目录后重试]")
+                append("\n[rg_search 已达单次扫描上限 ($filesScanned 文件 / ${WorkstationWorkspaceFileTools.RG_SEARCH_BUDGET_SECONDS}s)，请缩小 path 目录后重试]")
             }
         }
         val scan = scanAndAuditTaint(run, "rg_search:$query", rawOutput)
@@ -2363,7 +2468,7 @@ class WorkstationAgentOrchestrator(
         val editsRaw = call.arguments["edits_json"]?.takeIf { it.isNotBlank() }
             ?: call.arguments["edits"]?.takeIf { it.isNotBlank() }
         val result = if (editsRaw != null) {
-            val parsedEdits = parsePatchEdits(editsRaw)
+            val parsedEdits = WorkstationWorkspaceFileTools.parsePatchEdits(editsRaw)
                 ?: return ToolExecOutcome(false, "INVALID_EDITS: edits_json 必须是包含 old_text/new_text 的 JSON 数组", "INVALID_EDITS")
             snapshotManager.applyEditsWithSnapshot(run.runId, resolved, parsedEdits)
         } else {
@@ -2376,6 +2481,7 @@ class WorkstationAgentOrchestrator(
             )
         }
         run.touchedFiles += result.relativePath
+        markWorkspaceModified(run)
         appendChatItem(
             WorkstationChatItem.ActionEventCard(
                 id = nextItemId("patch"),
@@ -2398,15 +2504,13 @@ class WorkstationAgentOrchestrator(
         )
     }
 
-    private fun parsePatchEdits(rawJson: String): List<PatchEdit>? {
-        val list = runCatching { StrictJsonCodec().parse(rawJson.trim()) as? List<*> }.getOrNull() ?: return null
-        if (list.isEmpty()) return null
-        return list.mapNotNull { entry ->
-            val obj = entry as? Map<*, *> ?: return null
-            val oldText = obj["old_text"] as? String ?: return null
-            val newText = obj["new_text"] as? String ?: return null
-            PatchEdit(oldText, newText)
-        }.takeIf { it.size == list.size }
+    /**
+     * Single write-path hook for workspace modifications: marks the verification gate dirty and clears
+     * any previous verification note so a stale PASS can never leak into compaction summaries or
+     * circuit-breaker review cards.
+     */
+    private fun markWorkspaceModified(run: ActiveRun) {
+        run.verificationCoordinator.markWorkspaceModified()
     }
 
     private fun executeRunCommand(
@@ -2428,7 +2532,15 @@ class WorkstationAgentOrchestrator(
             TimeUnit.SECONDS.toMillis(sec.coerceIn(5L, MAX_COMMAND_TIMEOUT_SECONDS))
         } ?: commandTimeoutMillis
         val commandStarted = monotonicNanos()
+        val workspaceRoot = policyGate.canonicalWorkspaceRoot
+        val fingerprintBefore = if (tier == WorkstationRiskTier.L0_READ_ONLY) {
+            null
+        } else {
+            WorkstationWorkspaceFingerprint.capture(workspaceRoot)
+        }
         val (exitCode, output) = runShellViaPty(run, command, workingDir, requestedTimeoutMs)
+        val workspaceChanged = fingerprintBefore != null &&
+            WorkstationWorkspaceFingerprint.changed(fingerprintBefore, workspaceRoot)
         val spilled = spillLargeOutputIfNeeded(run, "run_command", output)
         val truncated = truncateCommandOutput(spilled)
         val scan = scanAndAuditTaint(run, "run_command:${command.take(40)}", truncated)
@@ -2453,19 +2565,39 @@ class WorkstationAgentOrchestrator(
                     timestampMs = nowEpochMs(),
                 ),
             )
-            if (exitCode == 0) {
-                run.lastVerificationNote = "${command.take(64)} → PASS"
-            }
         }
         trace(run, ExecutionTraceKind.ACTION,
             if (exitCode == 0) ExecutionTraceStatus.OK else ExecutionTraceStatus.BLOCKED,
             TraceLabel.COMMAND, "退出码 $exitCode", elapsedSince(commandStarted))
         callbacks.onAuditEvent("WORKSTATION_COMMAND_RUN", "runId=${run.runId},tier=${tier.name},exit=$exitCode")
+        val verificationCommand = run.plan?.verificationCommand
+        val commandOutcome = run.verificationCoordinator.recordCommandOutcome(
+            command = command,
+            verificationCommand = verificationCommand,
+            tier = tier,
+            exitCode = exitCode,
+            workspaceChanged = workspaceChanged,
+        )
+        if (commandOutcome.workspaceModified) {
+            callbacks.onAuditEvent(
+                "WORKSTATION_COMMAND_MODIFIED_WORKSPACE",
+                "runId=${run.runId},tier=${tier.name},command=${WorkstationOrchestratorSupport.sanitize(command.take(80))}",
+            )
+        }
+        if (commandOutcome.recordedVerificationResult) {
+            val verificationStatus = commandOutcome.verificationStatus
+                ?: run.verificationCoordinator.gate.lastVerificationStatus
+            callbacks.onAuditEvent(
+                "WORKSTATION_VERIFICATION_RESULT",
+                "runId=${run.runId},status=${verificationStatus.name},exit=$exitCode," +
+                    "command=${WorkstationOrchestratorSupport.sanitize(command.take(80))}",
+            )
+        }
 
         return ToolExecOutcome(
             success = exitCode == 0,
             modelFeedback = "COMMAND_EXIT=$exitCode\n${scan.wrappedContent}",
-            errorKey = if (exitCode == 0) null else "EXIT_$exitCode:${sanitize(truncated).take(160)}",
+            errorKey = if (exitCode == 0) null else "EXIT_$exitCode:${WorkstationOrchestratorSupport.sanitize(truncated).take(160)}",
         )
     }
 
@@ -2560,7 +2692,7 @@ class WorkstationAgentOrchestrator(
             run.consecutiveSameError = 0
             run.recentErrorHashes.clear()
         } else {
-            val hash = computeErrorSignatureHash(call, outcome.errorKey ?: outcome.modelFeedback)
+            val hash = WorkstationOrchestratorSupport.computeErrorSignatureHash(call, outcome.errorKey ?: outcome.modelFeedback)
             if (hash == run.lastErrorHash) {
                 run.consecutiveSameError += 1
             } else {
@@ -2599,36 +2731,58 @@ class WorkstationAgentOrchestrator(
     }
 
     private fun compactRunMessagesIfNeeded(run: ActiveRun) {
-        val threshold = run.autoCompactAfterMessages
-        if (run.messages.size <= threshold) return
-        val preserveTail = COMPACT_PRESERVE_RECENT_MESSAGES
-        val compactEndExclusive = (run.messages.size - preserveTail).coerceAtLeast(2)
-        if (compactEndExclusive <= 3) return
-        val tail = run.messages.subList(compactEndExclusive, run.messages.size).toList()
-        val middleCount = compactEndExclusive - 2
-        val workingSummary = buildString {
-            appendLine("$COMPACTED_MARKER (folded=$middleCount msgs, round=${run.round}):")
-            run.plan?.let { p ->
-                val done = p.todos.count { it.status == PlanTodoStatus.DONE }
-                appendLine("- Todos: $done/${p.todos.size} done | projectDir=${p.projectDir}")
-            }
-            if (run.touchedFiles.isNotEmpty()) {
-                appendLine("- Modified files: ${run.touchedFiles.joinToString(", ")}")
-            }
-            if (!run.lastVerificationNote.isNullOrBlank()) {
-                appendLine("- Latest verification: ${run.lastVerificationNote}")
-            }
-            if (run.consecutiveSameError > 0 && run.lastErrorHash != null) {
-                appendLine("- Consecutive identical failures: ${run.consecutiveSameError}")
-            }
-        }.trim()
-        val headSys = run.messages[0]
-        val headTask = run.messages[1]
-        run.messages.clear()
-        run.messages.add(headSys)
-        run.messages.add(headTask)
-        run.messages.add(WorkstationLlmMessage("user", workingSummary))
-        run.messages.addAll(tail)
+        if (run.messages.size <= run.autoCompactAfterMessages) return
+        val beforeHook = hookRegistry.dispatch(
+            AgentHookEvent.BEFORE_COMPACTION,
+            hookContext(
+                event = AgentHookEvent.BEFORE_COMPACTION,
+                run = run,
+                metadata = mapOf(
+                    "messages" to run.messages.size.toString(),
+                    "threshold" to run.autoCompactAfterMessages.toString(),
+                ),
+            ),
+        )
+        if (!beforeHook.allowed) {
+            auditHookBlocked(run, AgentHookEvent.BEFORE_COMPACTION, beforeHook)
+            return
+        }
+        val plan = run.plan
+        val context = WorkstationCompactionContext(
+            round = run.round,
+            planTodoDone = plan?.todos?.count { it.status == PlanTodoStatus.DONE },
+            planTodoTotal = plan?.todos?.size,
+            projectDir = plan?.projectDir,
+            touchedFiles = run.touchedFiles.toList(),
+            lastVerificationNote = run.verificationCoordinator.lastVerificationNote,
+            consecutiveSameError = run.consecutiveSameError,
+            hasLastErrorHash = run.lastErrorHash != null,
+        )
+        val result = WorkstationContextCompactor.compactIfNeeded(
+            messages = run.messages.toList(),
+            threshold = run.autoCompactAfterMessages,
+            context = context,
+            preserveRecent = WorkstationContextCompactor.COMPACT_PRESERVE_RECENT_MESSAGES,
+            scopeKey = "workstation:${run.runId}",
+            store = compactedSegmentStore,
+        )
+        if (result.compacted) {
+            run.messages.clear()
+            run.messages.addAll(result.messages)
+        }
+        val containsUntrusted = result.compacted && UnifiedContextCompactor.detectUntrusted(
+            result.foldedMessages.map { CompactionMessage(role = it.role, content = it.content) },
+        ).containsUntrusted
+        hookRegistry.dispatch(
+            AgentHookEvent.AFTER_COMPACTION,
+            hookContext(
+                event = AgentHookEvent.AFTER_COMPACTION,
+                run = run,
+                success = result.compacted,
+                containsUntrusted = containsUntrusted,
+                metadata = mapOf("folded" to result.foldedMessageCount.toString()),
+            ),
+        )
     }
 
     private fun formatRoundPrefix(run: ActiveRun): String =
@@ -2638,13 +2792,20 @@ class WorkstationAgentOrchestrator(
             "第 ${run.round}/${run.effectiveHardCapRounds} 轮"
         }
 
-    private fun finishNormally(run: ActiveRun, summary: String, verificationNote: String?, rawSummary: String) {
+    private fun finishNormally(
+        run: ActiveRun,
+        summary: String,
+        verificationNote: String?,
+        rawSummary: String,
+        gateOutcome: VerificationGateOutcome? = null,
+    ) {
+        val unverifiedExit = gateOutcome?.downgraded == true
         val diffs = runCatching {
             snapshotManager.buildRunDiffs(run.runId, policyGate.canonicalWorkspaceRoot)
         }.getOrDefault(emptyList())
         val elapsedMs = (nowEpochMs() - run.startedAtMs).coerceAtLeast(0L)
-        val needsReview = diffs.isNotEmpty() || snapshotManager.hasSnapshot(run.runId)
-        val finalPlan = run.plan?.markRemainingOnCompletion()
+        val needsReview = diffs.isNotEmpty() || snapshotManager.hasSnapshot(run.runId) || unverifiedExit
+        val finalPlan = if (unverifiedExit) run.plan else run.plan?.markRemainingOnCompletion()
         val resolvedProjectDir = finalPlan?.projectDir
             ?: run.activeProjectDir
             ?: diffs.firstOrNull()?.relativePath?.substringBeforeLast('/', "")?.takeIf { it.isNotBlank() }
@@ -2656,20 +2817,26 @@ class WorkstationAgentOrchestrator(
             modifiedFiles = (diffs.map { it.relativePath } + run.touchedFiles).distinct(),
             timestampMs = nowEpochMs(),
         )
-        onLessonObservation(
-            LessonObservation(
-                scope = LessonScope.WORKSTATION,
-                triggerText = run.goal,
-                pitfallText = "工作站任务完成后应保留可复用的验证要点",
-                resolutionText = verificationNote?.takeIf { it.isNotBlank() } ?: summary,
-                source = LessonSource.TASK_SUCCESS,
-                confidenceScore = 0.68,
-            ),
-        )
+        if (!unverifiedExit) {
+            onLessonObservation(
+                LessonObservation(
+                    scope = LessonScope.WORKSTATION,
+                    triggerText = run.goal,
+                    pitfallText = "工作站任务完成后应保留可复用的验证要点",
+                    resolutionText = verificationNote?.takeIf { it.isNotBlank() } ?: summary,
+                    source = LessonSource.TASK_SUCCESS,
+                    confidenceScore = 0.68,
+                ),
+            )
+        }
         synchronized(stateLock) {
             if (activeRun !== run) return
             run.plan = finalPlan
-            val receipt = if (needsReview) "已有变更等你确认。$rawSummary" else rawSummary
+            val receipt = when {
+                unverifiedExit -> "验证未通过（UNVERIFIED），等待你核对。$rawSummary"
+                needsReview -> "已有变更等你确认。$rawSummary"
+                else -> rawSummary
+            }
             recordActivity(run, if (needsReview) Status.PAUSED_FOR_HUMAN else Status.SUCCEEDED, receipt)
             activeRun = null
         }
@@ -2702,7 +2869,17 @@ class WorkstationAgentOrchestrator(
                     traceV1 = run.trace.snapshot(),
                 ),
             )
-            emitPlanCard(run, PlanCardPhase.PENDING_REVIEW, "执行完成，共变更 ${diffs.size} 个文件，待你验收", activeTool = "待验收")
+            emitPlanCard(
+                run,
+                PlanCardPhase.PENDING_REVIEW,
+                when {
+                    unverifiedExit && diffs.isEmpty() ->
+                        "验证未通过（UNVERIFIED），工作区存在命令变更（无快照 diff），待你核对"
+                    unverifiedExit -> "验证未通过（UNVERIFIED），共变更 ${diffs.size} 个文件，待你验收"
+                    else -> "执行完成，共变更 ${diffs.size} 个文件，待你验收"
+                },
+                activeTool = if (unverifiedExit) "未验证" else "待验收",
+            )
             callbacks.onChatDeliveryReady(
                 run.runId,
                 run.chatSessionId,
@@ -2715,7 +2892,7 @@ class WorkstationAgentOrchestrator(
                     status = ReviewDecisionStatus.PENDING,
                 ),
             )
-            callbacks.onFinalReviewReady(run.runId, summary, diffs.size, elapsedMs, isFailure = false)
+            callbacks.onFinalReviewReady(run.runId, summary, diffs.size, elapsedMs, isFailure = unverifiedExit)
         } else {
             appendChatItem(
                 WorkstationChatItem.AssistantNote(
@@ -2766,7 +2943,7 @@ class WorkstationAgentOrchestrator(
             recordActivity(run, Status.FAILED, "任务提前停止。$summary。$review")
             activeRun = null
         }
-        callbacks.onAuditEvent("WORKSTATION_CIRCUIT_BREAKER", "runId=${run.runId},reason=${sanitize(reason)}")
+        callbacks.onAuditEvent("WORKSTATION_CIRCUIT_BREAKER", "runId=${run.runId},reason=${WorkstationOrchestratorSupport.sanitize(reason)}")
 
         if (diffs.isNotEmpty()) {
             finishTrace(run, PlanCardPhase.FAILED)
@@ -2776,7 +2953,7 @@ class WorkstationAgentOrchestrator(
                     id = nextItemId("rev"),
                     runId = run.runId,
                     summary = "任务因熔断提前停止：$reason（以下变更可一键回滚）",
-                    verificationNote = run.lastVerificationNote,
+                    verificationNote = run.verificationCoordinator.lastVerificationNote,
                     diffs = diffs,
                 ),
             )
@@ -2785,7 +2962,7 @@ class WorkstationAgentOrchestrator(
                 AgentRunState.PendingFinalReview(
                     runId = run.runId,
                     summary = reason,
-                    verificationNote = run.lastVerificationNote,
+                    verificationNote = run.verificationCoordinator.lastVerificationNote,
                     diffs = diffs,
                     roundsUsed = run.round,
                     totalTokensUsed = run.totalTokensUsed,
@@ -2805,7 +2982,7 @@ class WorkstationAgentOrchestrator(
                     runId = run.runId,
                     projectDir = resolvedProjectDir,
                     summary = "任务因熔断提前停止：$reason",
-                    verificationNote = run.lastVerificationNote,
+                    verificationNote = run.verificationCoordinator.lastVerificationNote,
                     files = diffs.map { DeliveryFileEntry(it.relativePath, it.isNewFile, it.addedLines, it.removedLines) },
                     status = ReviewDecisionStatus.PENDING,
                 ),
@@ -2901,62 +3078,6 @@ class WorkstationAgentOrchestrator(
         val statusLine = "进度 $completed/$total · 更新步骤 #$todoId (${status.label})"
         publishRunning(run, WorkstationPolicyGate.TOOL_UPDATE_TODO, statusLine)
         return ToolExecOutcome(true, "TODO_UPDATED id=$todoId status=${status.wire} progress=$completed/$total")
-    }
-
-    private fun appendEngineeringContext(sb: StringBuilder, projectDir: String?, queryText: String = "") {
-        val skillPrefix = runCatching { skillPrefixProvider?.invoke() }.getOrNull()?.trim().orEmpty()
-        if (skillPrefix.isNotEmpty()) {
-            sb.appendLine("ACTIVE_SKILLS_AND_MEMORY:")
-            sb.appendLine(skillPrefix.take(MAX_SKILL_PREFIX_INJECT_CHARS))
-        }
-        val instructions = runCatching { projectMemoryStore.loadProjectInstructionSnippet(projectDir) }.getOrNull()
-        if (!instructions.isNullOrBlank()) {
-            val scan = policyGate.scanAndWrapUntrustedOutput("project_instructions", instructions)
-            sb.appendLine("PROJECT_INSTRUCTIONS:")
-            sb.appendLine(scan.wrappedContent)
-        }
-        val priorMemory = runCatching { projectMemoryStore.loadPromptContext(projectDir) }.getOrNull()
-        if (!priorMemory.isNullOrBlank()) {
-            sb.appendLine(priorMemory)
-        }
-        val lessons = runCatching { lessonContextProvider(projectDir, queryText) }.getOrNull()?.trim().orEmpty()
-        if (lessons.isNotEmpty()) {
-            sb.appendLine("AGENT_LESSON_MEMORY:")
-            sb.appendLine(lessons.take(1_000))
-        }
-    }
-
-    private fun buildPlanUserPrompt(goal: String, activeProjectDir: String?, runtimeNotice: String?): String =
-        buildString {
-            appendLine("WORKSPACE_ROOT: ${policyGate.canonicalWorkspaceRoot.absolutePath}")
-            if (!activeProjectDir.isNullOrBlank()) {
-                appendLine("ACTIVE_PROJECT_DIR: $activeProjectDir")
-            }
-            if (!runtimeNotice.isNullOrBlank()) {
-                appendLine("RUNTIME_NOTE: $runtimeNotice")
-            }
-            appendEngineeringContext(this, activeProjectDir, goal)
-            append("USER_TASK: ").append(goal)
-        }
-
-    private fun buildExecutionUserPrompt(
-        goal: String,
-        plan: WorkstationProjectPlan?,
-        activeProjectDir: String?,
-        runtimeNotice: String?,
-    ): String = buildString {
-        appendLine("WORKSPACE_ROOT: ${policyGate.canonicalWorkspaceRoot.absolutePath}")
-        if (!activeProjectDir.isNullOrBlank()) {
-            appendLine("ACTIVE_PROJECT_DIR: $activeProjectDir")
-        }
-        if (!runtimeNotice.isNullOrBlank()) {
-            appendLine("RUNTIME_NOTE: $runtimeNotice")
-        }
-        appendEngineeringContext(this, activeProjectDir, goal)
-        if (plan != null) {
-            appendLine(plan.toPromptSummary())
-        }
-        append("USER_TASK: ").append(goal)
     }
 
     private fun emitPlanCard(
@@ -3089,52 +3210,6 @@ class WorkstationAgentOrchestrator(
 
     private fun nextItemId(prefix: String): String = "${prefix}_${itemSeq.incrementAndGet()}"
 
-    private fun formatFullApprovalTarget(call: WorkstationToolCall): String {
-        call.arguments["command"]?.takeIf { it.isNotEmpty() }?.let { return it }
-        val path = call.arguments["path"]?.takeIf { it.isNotEmpty() }
-        if (path != null) {
-            val fullContent = call.arguments["full_content"]
-            val oldText = call.arguments["old_text"]
-            val newText = call.arguments["new_text"]
-            return when {
-                fullContent != null -> "$path\n[full_content]\n$fullContent"
-                oldText != null || newText != null ->
-                    "$path\n[old]\n${oldText.orEmpty()}\n[new]\n${newText.orEmpty()}"
-                else -> path
-            }
-        }
-        call.arguments["subcommand"]?.takeIf { it.isNotEmpty() }?.let { sub ->
-            val extra = call.arguments["args"].orEmpty()
-            return if (extra.isEmpty()) sub else "$sub $extra"
-        }
-        if (call.arguments.isNotEmpty()) {
-            return call.arguments.entries.joinToString("\n") { "${it.key}=${it.value}" }
-        }
-        return call.toolName
-    }
-
-    private fun summarizeCallTarget(call: WorkstationToolCall): String {
-        val target = call.arguments["command"]
-            ?: call.arguments["path"]
-            ?: call.arguments["subcommand"]
-            ?: call.arguments.entries.joinToString(", ") { "${it.key}=${it.value.take(32)}" }
-        return sanitize(target).ifBlank { call.toolName }.take(120)
-    }
-
-    private fun computeErrorSignatureHash(call: WorkstationToolCall, errorDetail: String): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        md.update(WorkstationPolicyGate.computeCallDigest(call).toByteArray(StandardCharsets.UTF_8))
-        md.update(0)
-        md.update(sanitize(errorDetail).take(160).toByteArray(StandardCharsets.UTF_8))
-        return md.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-    }
-
-    private fun sanitize(raw: String): String =
-        raw.replace(Regex("[\\u0000-\\u001F\\u007F]+"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(220)
-
     companion object {
         const val DEFAULT_MAX_ROUNDS: Int = 20
         const val MAX_PLAN_ROUNDS: Int = 5
@@ -3146,13 +3221,7 @@ class WorkstationAgentOrchestrator(
         private val l2Deadlines = ScheduledThreadPoolExecutor(1) { runnable ->
             Thread(runnable, "v2-workstation-l2-expiry").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
-        private const val DEFAULT_COMPACT_AFTER_MESSAGES: Int = 24
-        private const val COMPACT_PRESERVE_RECENT_MESSAGES: Int = 10
-        private const val COMPACT_MAX_OLD_USER_CHARS: Int = 450
-        private const val COMPACT_HEAD_CHARS: Int = 220
-        private const val MAX_SKILL_PREFIX_INJECT_CHARS: Int = 2_400
         private const val MAX_COMMAND_TIMEOUT_SECONDS: Long = 180L
-        private const val COMPACTED_MARKER: String = "[WORKING_MEMORY_COMPACTION]"
 
         internal fun isRecoverableJsonOrSchemaError(t: Throwable): Boolean {
             if (t is WorkstationActionResponseException) {
@@ -3177,22 +3246,7 @@ class WorkstationAgentOrchestrator(
         const val LLM_CALL_TIMEOUT_SECONDS: Long = CloudWorkstationLlmClient.DEFAULT_CALL_TIMEOUT_SECONDS
         const val OUTPUT_HEAD_BYTES: Int = 2 * 1024
         const val OUTPUT_TAIL_BYTES: Int = 6 * 1024
-        private const val MAX_READ_LINES: Int = 300
-        private const val MAX_SEARCH_FILE_BYTES: Long = 512L * 1024L
-        private const val RG_SEARCH_MAX_FILES: Int = 600
-        private const val RG_SEARCH_BUDGET_SECONDS: Long = 6L
         const val MAX_INLINE_TOOL_OUTPUT_CHARS: Int = 4_096
-        private val SKIP_TREE_DIRS = setOf(
-            ".git", "build", "target", ".gradle", "node_modules", "__pycache__", ".mars_logs",
-            "usr", "workstation_snapshots", ".snapshots", "quant_vault", ".cache", ".venv", "venv",
-        )
-        private val SKIP_BINARY_EXTENSIONS = setOf(
-            "so", "jar", "apk", "dex", "zip", "gz", "tar", "xz", "bz2", "7z",
-            "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico",
-            "mp3", "wav", "ogg", "pcm", "m4a", "mp4",
-            "onnx", "mkb", "db", "db-wal", "db-shm", "sqlite",
-            "pdf", "docx", "xlsx", "pptx", "class", "o", "a", "bin", "exe",
-        )
 
         /**
          * UTF-8 safe command output truncation preserving at most [headBytes] (2 KB) at the start
@@ -3202,46 +3256,6 @@ class WorkstationAgentOrchestrator(
             raw: String,
             headBytes: Int = OUTPUT_HEAD_BYTES,
             tailBytes: Int = OUTPUT_TAIL_BYTES,
-        ): String {
-            require(headBytes >= 0 && tailBytes >= 0)
-            val totalBytes = raw.toByteArray(StandardCharsets.UTF_8).size
-            if (totalBytes <= headBytes + tailBytes) return raw
-
-            var headEndIdx = 0
-            var headAcc = 0
-            while (headEndIdx < raw.length) {
-                val cp = raw.codePointAt(headEndIdx)
-                val cpLen = Character.charCount(cp)
-                val utf8Len = utf8ByteLength(cp)
-                if (headAcc + utf8Len > headBytes) break
-                headAcc += utf8Len
-                headEndIdx += cpLen
-            }
-
-            var tailStartIdx = raw.length
-            var tailAcc = 0
-            while (tailStartIdx > headEndIdx) {
-                val cp = raw.codePointBefore(tailStartIdx)
-                val cpLen = Character.charCount(cp)
-                val utf8Len = utf8ByteLength(cp)
-                if (tailAcc + utf8Len > tailBytes) break
-                tailAcc += utf8Len
-                tailStartIdx -= cpLen
-            }
-
-            val middle = raw.substring(headEndIdx, tailStartIdx)
-            val omittedBytes = (totalBytes - headAcc - tailAcc).coerceAtLeast(0)
-            val omittedLines = middle.count { it == '\n' } + if (middle.isNotEmpty()) 1 else 0
-            val headStr = raw.substring(0, headEndIdx)
-            val tailStr = raw.substring(tailStartIdx)
-            return "$headStr\n... [输出已截断：省略约 $omittedLines 行 / $omittedBytes 字节] ...\n$tailStr"
-        }
-
-        private fun utf8ByteLength(codePoint: Int): Int = when {
-            codePoint <= 0x7F -> 1
-            codePoint <= 0x7FF -> 2
-            codePoint <= 0xFFFF -> 3
-            else -> 4
-        }
+        ): String = WorkstationWorkspaceFileTools.truncateCommandOutput(raw, headBytes, tailBytes)
     }
 }

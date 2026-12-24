@@ -18,6 +18,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -27,6 +28,7 @@ import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -36,6 +38,7 @@ import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import org.mobileagent.v2.app.dp
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
@@ -82,6 +85,8 @@ class AbelQrScannerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        actionBar?.hide()
         val currentPalette = MarsThemeController(this).palette(resources.configuration)
         window.decorView.setBackgroundColor(currentPalette.bgCanvas)
         mainHandler = Handler(mainLooper)
@@ -196,8 +201,42 @@ class AbelQrScannerActivity : Activity() {
                 marginEnd = dp(24)
             },
         )
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val topInset: Int
+            val bottomInset: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                topInset = sys.top
+                bottomInset = sys.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                val systemTop = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                val systemBottom = insets.systemWindowInsetBottom
+                topInset = systemTop
+                bottomInset = systemBottom
+            }
+            var changed = false
+            val guideParams = guideText.layoutParams as FrameLayout.LayoutParams
+            val wantedGuideTop = topInset + dp(20)
+            if (guideParams.topMargin != wantedGuideTop) {
+                guideParams.topMargin = wantedGuideTop
+                guideText.layoutParams = guideParams
+                changed = true
+            }
+            val cancelParams = cancelButton.layoutParams as FrameLayout.LayoutParams
+            val wantedCancelBottom = bottomInset + dp(24)
+            if (cancelParams.bottomMargin != wantedCancelBottom) {
+                cancelParams.bottomMargin = wantedCancelBottom
+                cancelButton.layoutParams = cancelParams
+                changed = true
+            }
+            if (changed) root.requestLayout()
+            insets
+        }
         MarsLegacyPanelStyler.apply(root, currentPalette)
         setContentView(root)
+        root.requestApplyInsets()
 
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as? CameraManager
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -308,7 +347,7 @@ class AbelQrScannerActivity : Activity() {
             val previewOutputs = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
             val analysisOutputs = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
             val chosenPreview = pickSize(previewOutputs, 1280, 720)
-            val chosenAnalysis = pickSize(analysisOutputs, 1280, 720)
+            val chosenAnalysis = pickSize(analysisOutputs, 1920, 1080)
             if (chosenPreview == null || chosenAnalysis == null) {
                 showMessage(AbelWorkTunnelCopy.SCAN_CAMERA_UNAVAILABLE_MESSAGE)
                 return
@@ -479,21 +518,7 @@ class AbelQrScannerActivity : Activity() {
                 }
             }
         }
-        val source = PlanarYUVLuminanceSource(yBytes, width, height, 0, 0, width, height, false)
-        val bitmap = BinaryBitmap(HybridBinarizer(source))
-        val hints = mapOf<DecodeHintType, Any>(
-            DecodeHintType.TRY_HARDER to true,
-            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-        )
-        val reader = MultiFormatReader()
-        reader.setHints(hints)
-        return try {
-            reader.decodeWithState(bitmap)?.text
-        } catch (_: Exception) {
-            null
-        } finally {
-            reader.reset()
-        }
+        return decodeQrLuminance(yBytes, width, height)
     }
 
     private fun completeWithTicket(rawTicket: String) {
@@ -619,5 +644,40 @@ class AbelQrScannerActivity : Activity() {
         const val EXTRA_RAW_TICKET = "raw_ticket"
         private const val REQUEST_CAMERA_PERMISSION = 4102
         private const val DECODE_INTERVAL_MS = 160L
+
+        internal fun buildQrDecodeHints(): Map<DecodeHintType, Any> = mapOf(
+            DecodeHintType.TRY_HARDER to true,
+            DecodeHintType.ALSO_INVERTED to true,
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+        )
+
+        internal fun decodeQrLuminance(yBytes: ByteArray, width: Int, height: Int): String? {
+            if (width <= 0 || height <= 0) return null
+            val expectedPixels = width.toLong() * height.toLong()
+            if (expectedPixels <= 0L ||
+                expectedPixels > Int.MAX_VALUE.toLong() ||
+                yBytes.size.toLong() < expectedPixels
+            ) {
+                return null
+            }
+            val source = PlanarYUVLuminanceSource(yBytes, width, height, 0, 0, width, height, false)
+            val reader = MultiFormatReader().apply { setHints(buildQrDecodeHints()) }
+            return try {
+                try {
+                    reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))?.text
+                } catch (_: Exception) {
+                    null
+                } ?: run {
+                    reader.reset()
+                    try {
+                        reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source)))?.text
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            } finally {
+                reader.reset()
+            }
+        }
     }
 }

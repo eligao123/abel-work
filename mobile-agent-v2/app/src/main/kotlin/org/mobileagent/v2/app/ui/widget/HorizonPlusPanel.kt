@@ -82,7 +82,7 @@ internal class HorizonPlusPanel(
 
     private val footerBottomPad = dp(10) + maxOf(0, navBottomInsetPx - composerClearancePx)
     private val footerExtraPx = maxOf(0, footerBottomPad - dp(10))
-    private val nonScrollHeightPx = dp(1) + dp(6) + dp(40) + dp(1) + dp(46) + footerExtraPx
+    private val nonScrollHeightPx = dp(1) + dp(6) + dp(48) + dp(1) + dp(48) + footerExtraPx
     private var thinkingRowLabel: TextView? = null
     private var planRowLabel: TextView? = null
     private lateinit var scrollView: CappedScrollView
@@ -141,7 +141,7 @@ internal class HorizonPlusPanel(
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(40)
+            minimumHeight = dp(48)
         }
         header.addView(TextView(activity).apply {
             text = "工具"
@@ -164,8 +164,8 @@ internal class HorizonPlusPanel(
             addView(OrbitLineIconView(activity, HorizonToolSheet.closeIconPath(), palette.textSecondary, 1.5f),
                 android.widget.FrameLayout.LayoutParams(dp(20), dp(20)).apply { gravity = Gravity.CENTER })
             setOnClickListener { onClose() }
-        }, LinearLayout.LayoutParams(dp(40), dp(40)))
-        card.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)))
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        card.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
 
         scrollView = CappedScrollView(activity).apply {
             isVerticalScrollBarEnabled = false
@@ -264,7 +264,7 @@ internal class HorizonPlusPanel(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(palette.inkPrimary)
             gravity = Gravity.CENTER_VERTICAL
-            minHeight = dp(46)
+            minHeight = dp(48)
             setPadding(dp(10), dp(6), dp(10), footerBottomPad)
             contentDescription = "全部工具"
             pressFeedback()
@@ -361,7 +361,7 @@ internal class HorizonPlusPanel(
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(44)
+            minimumHeight = dp(48)
             setPadding(dp(10), 0, dp(8), 0)
             background = MarsDrawables.roundedRect(activity, surface, null, 12)
             contentDescription = textView.text

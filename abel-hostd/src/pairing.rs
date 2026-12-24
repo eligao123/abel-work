@@ -302,6 +302,18 @@ impl PairingManager {
         provided_token: &str,
         device_label: &str,
     ) -> Result<PairSuccess, PairError> {
+        self.try_pair_with_strongbox_pubkey(remote_node_id, provided_token, device_label, None)
+    }
+
+    /// Same as [`Self::try_pair`], optionally binding a StrongBox P-256 SPKI
+    /// public key to the paired peer during the atomic pairing handshake.
+    pub fn try_pair_with_strongbox_pubkey(
+        &self,
+        remote_node_id: &str,
+        provided_token: &str,
+        device_label: &str,
+        strongbox_pubkey_spki_b64: Option<&str>,
+    ) -> Result<PairSuccess, PairError> {
         let now = SystemTime::now();
         let mut guard = match self.inner.lock() {
             Ok(guard) => guard,
@@ -349,8 +361,19 @@ impl PairingManager {
         drop(guard);
 
         let paired_at = format_rfc3339(now);
-        let peer = peers::authorize(&state.config_dir, remote_node_id, device_label, &paired_at)
-            .map_err(|_| PairError::PersistFailed)?;
+        let peer = match peers::authorize_with_strongbox_pubkey(
+            &state.config_dir,
+            remote_node_id,
+            device_label,
+            &paired_at,
+            strongbox_pubkey_spki_b64,
+        ) {
+            Ok(peer) => peer,
+            Err(_) => {
+                let _ = fs::remove_file(state.config_dir.join(PAIRING_SESSION_FILE));
+                return Err(PairError::PersistFailed);
+            }
+        };
         let _ = fs::remove_file(state.config_dir.join(PAIRING_SESSION_FILE));
         self.success_notify.notify_one();
 

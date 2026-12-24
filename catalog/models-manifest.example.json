@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "catalogRevision": 1,
+  "publishedAtMs": 1764000000000,
+  "signatureB64": "",
+  "trustSource": "BUILTIN",
+  "models": [
+    {
+      "modelId": "qwen3-4b-instruct-q4_k_m",
+      "category": "OFFLINE_LLM",
+      "displayName": "Qwen3 4B Instruct（Q4_K_M · 中文推荐）",
+      "quantization": "Q4_K_M · 中文推荐",
+      "sizeBytes": 0,
+      "sha256": "",
+      "downloadUrls": [
+        "https://raw.githubusercontent.com/eligao123/abel-work/main/models/llm/qwen3-4b-instruct-q4_k_m/qwen3-4b-instruct-q4_k_m.gguf"
+      ],
+      "entryFiles": [
+        "qwen3-4b-instruct-q4_k_m.gguf"
+      ],
+      "version": "v1",
+      "summary": "4B 级中文推荐离线大语言模型（GGUF Q4_K_M），用于断网场景的离线问答与本地推理。模型体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+      "embeddingDim": 512,
+      "fileArtifacts": [],
+      "marsOpsRelativePath": "llm/qwen3-4b-instruct-q4_k_m/qwen3-4b-instruct-q4_k_m.gguf",
+      "maxSequenceLength": 512,
+      "poolingMode": "cls",
+      "contextLength": 4096,
+      "minRamGb": 6,
+      "parameterBillions": 4.0,
+      "promptTemplate": "chatml",
+      "recommended": true,
+      "releasedAt": "",
+      "tags": [
+        "4B",
+        "中文推荐",
+        "百科",
+        "离线"
+      ]
+    },
+    {
+      "modelId": "gemma-3-4b-it-q4_k_m",
+      "category": "OFFLINE_LLM",
+      "displayName": "Gemma 3 4B IT（Q4_K_M · 多语备选）",
+      "quantization": "Q4_K_M · 多语备选",
+      "sizeBytes": 0,
+      "sha256": "",
+      "downloadUrls": [
+        "https://raw.githubusercontent.com/eligao123/abel-work/main/models/llm/gemma-3-4b-it-q4_k_m/gemma-3-4b-it-q4_k_m.gguf"
+      ],
+      "entryFiles": [
+        "gemma-3-4b-it-q4_k_m.gguf"
+      ],
+      "version": "v1",
+      "summary": "4B 级多语备选离线大语言模型（GGUF Q4_K_M），用于断网场景的多语种本地推理。模型体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+      "embeddingDim": 512,
+      "fileArtifacts": [],
+      "marsOpsRelativePath": "llm/gemma-3-4b-it-q4_k_m/gemma-3-4b-it-q4_k_m.gguf",
+      "maxSequenceLength": 512,
+      "poolingMode": "cls",
+      "contextLength": 4096,
+      "minRamGb": 6,
+      "parameterBillions": 4.0,
+      "promptTemplate": "gemma3",
+      "recommended": false,
+      "releasedAt": "",
+      "tags": [
+        "4B",
+        "多语备选",
+        "百科",
+        "离线"
+      ]
+    },
+    {
+      "modelId": "kb-zh-emergency-full",
+      "category": "KNOWLEDGE_BASE",
+      "displayName": "离线百科知识库（应急完整版）",
+      "quantization": "SQLite FTS5 · 中文应急",
+      "sizeBytes": 0,
+      "sha256": "",
+      "downloadUrls": [
+        "https://raw.githubusercontent.com/eligao123/abel-work/main/models/kb/kb-zh-emergency-full/kb_zh.db"
+      ],
+      "entryFiles": [
+        "kb_zh.db"
+      ],
+      "version": "v1",
+      "summary": "断网应急百科完整知识库（SQLite FTS5 单文件）。文件体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+      "embeddingDim": 512,
+      "fileArtifacts": [],
+      "marsOpsRelativePath": "kb/kb-zh-emergency-full/kb_zh.db",
+      "maxSequenceLength": 512,
+      "poolingMode": "cls",
+      "contextLength": 4096,
+      "minRamGb": 0,
+      "parameterBillions": 0.0,
+      "promptTemplate": "",
+      "recommended": false,
+      "releasedAt": "",
+      "tags": [
+        "百科",
+        "离线",
+        "应急"
+      ]
+    }
+  ]
+}

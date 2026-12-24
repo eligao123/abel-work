@@ -30,6 +30,7 @@ data class EmbeddingConfig(
     val timeoutMs: Int = DEFAULT_TIMEOUT_MS,
     val maxBatchSize: Int = DEFAULT_MAX_BATCH_SIZE,
     val reusePrimaryAuth: Boolean = true,
+    val providerMode: EmbeddingProviderMode = if (enabled) EmbeddingProviderMode.REMOTE_BYOK else EmbeddingProviderMode.DISABLED,
 ) {
     val effectiveTimeoutMs: Int
         get() = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
@@ -65,7 +66,7 @@ data class EmbeddingConfig(
 
     override fun toString(): String =
         "EmbeddingConfig(enabled=$enabled, baseUrl=$baseUrl, model=$model, apiKey=***, " +
-            "timeoutMs=$timeoutMs, maxBatchSize=$maxBatchSize, reusePrimaryAuth=$reusePrimaryAuth)"
+            "timeoutMs=$timeoutMs, maxBatchSize=$maxBatchSize, reusePrimaryAuth=$reusePrimaryAuth, providerMode=$providerMode)"
 
     companion object {
         const val DEFAULT_TIMEOUT_MS = 8000

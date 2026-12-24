@@ -10,6 +10,7 @@ import org.mobileagent.v2.app.BuildConfig
 import org.mobileagent.v2.app.EmergencyStopBus
 import org.mobileagent.v2.app.EncryptedConfigStore
 import org.mobileagent.v2.app.GuiExecutionLease
+import org.mobileagent.v2.app.MarsDiagLog
 import org.mobileagent.v2.app.Mode1AccessibilityService
 import org.mobileagent.v2.app.acp.AgyAcpBridgeClient
 import org.mobileagent.v2.app.acp.AgyAcpBridgeSettings
@@ -24,16 +25,27 @@ import org.mobileagent.v2.app.chat.tool.CoreChatTools
 import org.mobileagent.v2.app.chat.tool.GuiPlaybookToolItem
 import org.mobileagent.v2.app.chat.tool.KnowledgeBaseToolMatch
 import org.mobileagent.v2.app.chat.tool.LanguageNoteStore
+import org.mobileagent.v2.app.compaction.CompactedSegmentStore
+import org.mobileagent.v2.app.compaction.CompactedSegmentTool
+import org.mobileagent.v2.app.compaction.InMemoryCompactedSegmentStore
+import org.mobileagent.v2.app.compaction.SqliteCompactedSegmentStore
 import org.mobileagent.v2.app.execution.ExecutionTools
 import org.mobileagent.v2.app.execution.FileRemoteJobStore
 import org.mobileagent.v2.app.execution.TrustedHostConfigStore
+import org.mobileagent.v2.app.hook.AgentHookRegistry
+import org.mobileagent.v2.app.hook.BuiltInAgentHooks
 import org.mobileagent.v2.app.location.UserLocationProvider
 import org.mobileagent.v2.app.model.AgentKeyPoolAllocator
+import org.mobileagent.v2.app.model.LocalModelCategory
+import org.mobileagent.v2.app.model.LocalModelPackageManager
 import org.mobileagent.v2.app.model.ModelPoolConfig
 import org.mobileagent.v2.app.model.ModelPoolRouter
 import org.mobileagent.v2.app.model.ModelProviderPreset
 import org.mobileagent.v2.app.model.ProviderModelSettings
 import org.mobileagent.v2.app.office.KnowledgeBaseStore
+import org.mobileagent.v2.app.offline.llm.OfflineLlmLifecycleManager
+import org.mobileagent.v2.app.offline.llm.OfflineLocalChatFallback
+import org.mobileagent.v2.app.offline.llm.toOfflineLlmConfig
 import org.mobileagent.v2.app.research.HeadlessWebFetcher
 import org.mobileagent.v2.app.runtime.RuntimeExecutorOwner
 import org.mobileagent.v2.app.screen.AndroidScreenCaptureBridge
@@ -46,6 +58,8 @@ import org.mobileagent.v2.app.teaching.GuiTeachingStore
 import org.mobileagent.v2.app.teaching.GuiTeachingTaskRecall
 import org.mobileagent.v2.app.terminal.SearchProviderConfig
 import org.mobileagent.v2.app.terminal.WorkstationWebTools
+import org.mobileagent.v2.app.ui.input.LocalChatFallbackMode
+import org.mobileagent.v2.app.ui.input.MarsControlPrefsStore
 import org.mobileagent.v2.app.variant.MarsVariantRuntime
 import org.mobileagent.v2.app.variant.ModelPoolVariantFastRouterClient
 import org.mobileagent.v2.app.variant.VariantSessionController
@@ -133,6 +147,11 @@ internal class RuntimeServiceRegistry(
 ) {
     val config: EncryptedConfigStore = configOverride ?: EncryptedConfigStore(appContext ?: error("appContext required"))
 
+    /** Shared lifecycle hook registry for chat tools and workstation runs; audit output is sanitized. */
+    val agentHookRegistry: AgentHookRegistry = BuiltInAgentHooks.defaultRegistry { event, summary ->
+        MarsDiagLog.agentHook(event, summary)
+    }
+
     val store: SqliteStore by lazy {
         storeOverride ?: AndroidSqliteStore(appContext ?: error("appContext required"))
     }
@@ -140,6 +159,9 @@ internal class RuntimeServiceRegistry(
     val chatHistory by lazy { ChatHistoryStore(store) }
     val worldTransitions by lazy { WorldTransitionCasStore(store) }
     val guiTeachingStore by lazy { GuiTeachingStore(store) }
+    val compactedSegmentStore: CompactedSegmentStore by lazy {
+        appContext?.let { SqliteCompactedSegmentStore(it) } ?: InMemoryCompactedSegmentStore()
+    }
     private val teachingRecorder = lazy { GuiTeachingRecorder(EmergencyStopBus.GLOBAL, android.os.SystemClock::uptimeMillis) }
     val guiTeachingRecorder get() = teachingRecorder.value
 
@@ -196,9 +218,11 @@ internal class RuntimeServiceRegistry(
     val languageNoteStore: LanguageNoteStore by lazy {
         MarsVariantRuntime.languageNoteStore(appContext ?: error("appContext required"))
     }
+    internal fun newChatToolRegistry(): ChatToolRegistry = ChatToolRegistry(hookRegistry = agentHookRegistry)
+
     val chatToolRegistry: ChatToolRegistry by lazy {
         val context = appContext ?: error("appContext required")
-        ChatToolRegistry().also { reg ->
+        newChatToolRegistry().also { reg ->
             CoreChatTools.registerAll(
                 registry = reg,
                 remoteNodeOnline = remoteNodeOnline,
@@ -255,6 +279,7 @@ internal class RuntimeServiceRegistry(
                         .toList()
                 },
             )
+            CompactedSegmentTool.register(reg, compactedSegmentStore)
         }
     }
     val variantFastRouterClient: ModelPoolVariantFastRouterClient by lazy {
@@ -291,6 +316,24 @@ internal class RuntimeServiceRegistry(
     }
 
     val textConversation: CascadeTextConversation by lazy {
+        val context = appContext
+        val localLlmFallback = context?.let { ctx ->
+            val appCtx = ctx.applicationContext ?: ctx
+            val packageManager = LocalModelPackageManager(appCtx)
+            val lifecycleManager = OfflineLlmLifecycleManager.shared(appCtx)
+            OfflineLocalChatFallback(
+                manager = lifecycleManager,
+                configProvider = {
+                    packageManager.activeInstalledModel(LocalModelCategory.OFFLINE_LLM)?.toOfflineLlmConfig()
+                },
+            )
+        }
+        val fallbackModeProvider: () -> LocalChatFallbackMode = if (context != null) {
+            val appCtx = context.applicationContext ?: context
+            { MarsControlPrefsStore.load(appCtx).offlineAsr.localChatFallbackMode }
+        } else {
+            { LocalChatFallbackMode.CLOUD_FIRST_LOCAL_FALLBACK }
+        }
         CascadeTextConversation(
             clock, config, EmergencyStopBus.GLOBAL,
             accessibilityConnected = accessibilityAlive,
@@ -299,6 +342,9 @@ internal class RuntimeServiceRegistry(
             modelPoolRouter = modelPoolRouter,
             chatToolRegistry = chatToolRegistry,
             swarmOrchestrator = swarmOrchestrator,
+            compactedSegmentStore = compactedSegmentStore,
+            localLlmFallback = localLlmFallback,
+            fallbackModeProvider = fallbackModeProvider,
         )
     }
 

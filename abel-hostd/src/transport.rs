@@ -411,6 +411,44 @@ async fn handle_stream(
                     }
                     return;
                 }
+                #[cfg(feature = "agent-sandbox")]
+                if request.tool_id == crate::rpc::TOOL_APPROVAL_SUBSCRIBE {
+                    match validate_job_subscribe_request(&request) {
+                        Some(response) => {
+                            write_response(&mut send, &value_or_error(response, ERR_INVALID_REQUEST))
+                                .await;
+                        }
+                        None => {
+                            handle_approval_subscribe_stream(
+                                &connection,
+                                &mut send,
+                                &service,
+                                &request,
+                            )
+                            .await;
+                        }
+                    }
+                    return;
+                }
+                #[cfg(feature = "agent-sandbox")]
+                if request.tool_id == crate::rpc::TOOL_PLAN_SUBSCRIBE {
+                    match validate_job_subscribe_request(&request) {
+                        Some(response) => {
+                            write_response(&mut send, &value_or_error(response, ERR_INVALID_REQUEST))
+                                .await;
+                        }
+                        None => {
+                            handle_plan_subscribe_stream(
+                                &connection,
+                                &mut send,
+                                &service,
+                                &request,
+                            )
+                            .await;
+                        }
+                    }
+                    return;
+                }
                 let response = service.execute_rpc_for_peer(Some(&remote_id), &request).await;
                 value_or_error(response, ERR_INVALID_REQUEST)
             }
@@ -535,6 +573,235 @@ async fn handle_job_subscribe_stream(
             }
         }
     }
+}
+
+#[cfg(feature = "agent-sandbox")]
+async fn handle_approval_subscribe_stream(
+    connection: &Connection,
+    send: &mut SendStream,
+    service: &Arc<HostService>,
+    request: &RpcRequest,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let request_id = request.request_id.as_str();
+    let bus = match service.approval_bus() {
+        Ok(bus) => bus,
+        Err(message) => {
+            let response = RpcResponse::error(
+                request_id,
+                "ERROR",
+                crate::rpc::ERR_APPROVAL_BUS_UNAVAILABLE,
+                &message,
+            );
+            write_response(
+                send,
+                &value_or_error(response, crate::rpc::ERR_APPROVAL_BUS_UNAVAILABLE),
+            )
+            .await;
+            return;
+        }
+    };
+    let mut receiver = bus.subscribe();
+    let ledger = bus.ledger().clone();
+    let mut seen_pending: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let initial_pending = match ledger.list_pending() {
+        Ok(records) => records,
+        Err(_) => {
+            let response = RpcResponse::error(
+                request_id,
+                "ERROR",
+                ERR_INVALID_REQUEST,
+                "failed to list pending approvals",
+            );
+            write_response(send, &value_or_error(response, ERR_INVALID_REQUEST)).await;
+            return;
+        }
+    };
+    for record in initial_pending {
+        if seen_pending.insert(record.approval_id.clone()) {
+            let response = RpcResponse::ok(
+                request_id,
+                crate::rpc::approval_pending_payload(&record),
+            );
+            if write_json_frame(send, &value_or_error(response, ERR_INVALID_REQUEST))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(150));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut broadcast_closed = false;
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let conn_closed = connection.closed();
+    tokio::pin!(conn_closed);
+
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            _ = &mut conn_closed => break,
+            event = receiver.recv(), if !broadcast_closed => {
+                match event {
+                    Ok(event) => {
+                        let payload = match event {
+                            crate::rpc::ApprovalEvent::Pending { record } => {
+                                if !seen_pending.insert(record.approval_id.clone()) {
+                                    continue;
+                                }
+                                crate::rpc::approval_pending_payload(&record)
+                            }
+                            other => other.into_payload(),
+                        };
+                        let response = RpcResponse::ok(request_id, payload);
+                        if write_json_frame(send, &value_or_error(response, ERR_INVALID_REQUEST))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        broadcast_closed = true;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if let Ok(records) = ledger.list_pending() {
+                    for record in records {
+                        if seen_pending.insert(record.approval_id.clone()) {
+                            let response = RpcResponse::ok(
+                                request_id,
+                                crate::rpc::approval_pending_payload(&record),
+                            );
+                            if write_json_frame(
+                                send,
+                                &value_or_error(response, ERR_INVALID_REQUEST),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                let _ = send.shutdown().await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = send.shutdown().await;
+}
+
+#[cfg(feature = "agent-sandbox")]
+async fn write_plan_event_frame(
+    send: &mut SendStream,
+    request_id: &str,
+    event: &crate::planner::PlanStreamEvent,
+) -> Result<(), ()> {
+    let response = RpcResponse::ok(request_id, crate::rpc::plan_event_payload(event));
+    let frame = value_or_error(response, ERR_INVALID_REQUEST);
+    write_json_frame(send, &frame).await.map_err(|_| ())
+}
+
+#[cfg(feature = "agent-sandbox")]
+async fn handle_plan_subscribe_stream(
+    connection: &Connection,
+    send: &mut SendStream,
+    service: &Arc<HostService>,
+    request: &RpcRequest,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let request_id = request.request_id.as_str();
+    let plan_id = match crate::rpc::parse_plan_subscribe_args(&request.args) {
+        Ok(plan_id) => plan_id,
+        Err(message) => {
+            let response = RpcResponse::error(
+                request_id,
+                "ERROR",
+                ERR_INVALID_REQUEST,
+                &message,
+            );
+            write_response(send, &value_or_error(response, ERR_INVALID_REQUEST)).await;
+            return;
+        }
+    };
+    let bus = match service.planner_bus() {
+        Ok(bus) => bus,
+        Err(message) => {
+            let response = RpcResponse::error(
+                request_id,
+                "ERROR",
+                crate::rpc::ERR_PLAN_BUS_UNAVAILABLE,
+                &message,
+            );
+            write_response(
+                send,
+                &value_or_error(response, crate::rpc::ERR_PLAN_BUS_UNAVAILABLE),
+            )
+            .await;
+            return;
+        }
+    };
+    let mut subscription = match bus.subscribe_plan(&plan_id) {
+        Ok(subscription) => subscription,
+        Err((code, message)) => {
+            let response = RpcResponse::error(request_id, "ERROR", code, &message);
+            write_response(send, &value_or_error(response, code)).await;
+            return;
+        }
+    };
+
+    // Replay every buffered event first (including events emitted between
+    // plan.start and plan.subscribe), then stream live events.
+    let buffered = subscription.take_buffered();
+    let mut saw_terminal = false;
+    for event in buffered {
+        if write_plan_event_frame(send, request_id, &event).await.is_err() {
+            let _ = send.shutdown().await;
+            return;
+        }
+        if crate::rpc::PlanSubscription::is_terminal_event(&event) {
+            saw_terminal = true;
+        }
+    }
+    if saw_terminal || subscription.terminal {
+        let _ = send.shutdown().await;
+        return;
+    }
+
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let conn_closed = connection.closed();
+    tokio::pin!(conn_closed);
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            _ = &mut conn_closed => break,
+            event = subscription.next_live_event() => {
+                match event {
+                    Some(event) => {
+                        if write_plan_event_frame(send, request_id, &event).await.is_err() {
+                            break;
+                        }
+                        if crate::rpc::PlanSubscription::is_terminal_event(&event) {
+                            saw_terminal = true;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    let _ = saw_terminal;
+    let _ = send.shutdown().await;
 }
 
 pub async fn wait_for_shutdown_signal() {

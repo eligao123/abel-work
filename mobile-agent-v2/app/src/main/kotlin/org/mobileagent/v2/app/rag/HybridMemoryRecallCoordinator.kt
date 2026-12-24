@@ -38,7 +38,13 @@ class HybridMemoryRecallCoordinator(
         private set
 
     /** Runs a bounded index refresh at most once per [minSyncIntervalMs] unless forced. */
-    fun syncIfStale(force: Boolean = false): RagSyncSummary? {
+    fun syncIfStale(force: Boolean = false): RagSyncSummary? =
+        syncIfStaleInternal(force) { runCatching { providerProvider() }.getOrNull() }
+
+    private fun syncIfStaleInternal(
+        force: Boolean,
+        resolveProvider: (() -> EmbeddingProvider?)?,
+    ): RagSyncSummary? {
         val now = clock()
         synchronized(syncLock) {
             if (!force && hasSynced && minSyncIntervalMs > 0L &&
@@ -48,7 +54,7 @@ class HybridMemoryRecallCoordinator(
             }
             hasSynced = true
             lastSyncAtMs = now
-            val provider = runCatching { providerProvider() }.getOrNull()
+            val provider = resolveProvider?.invoke()
             val summary = runCatching {
                 indexService.syncIndex(provider, maxEmbeddingItems = maxEmbeddingItemsPerSync.coerceAtLeast(0))
             }.getOrNull()
@@ -70,19 +76,28 @@ class HybridMemoryRecallCoordinator(
         topK: Int = MAX_TOP_K,
         sourceTypes: Set<RagSourceType>? = null,
         includeLocalOnly: Boolean = true,
+        localPrivateOnly: Boolean = false,
     ): String {
         if (query.isBlank()) return ""
         return try {
-            syncIfStale()
+            val provider: EmbeddingProvider?
+            if (localPrivateOnly) {
+                provider = runCatching { providerProvider() }.getOrNull()
+                val offlineProvider = provider?.takeIf { it.isOffline }
+                syncIfStaleInternal(force = false) { offlineProvider }
+            } else {
+                syncIfStale()
+                provider = runCatching { providerProvider() }.getOrNull()
+            }
             val limit = topK.coerceIn(0, minOf(maxTopK, MAX_TOP_K))
             if (limit == 0) return ""
-            val provider = runCatching { providerProvider() }.getOrNull()
             val result = indexService.search(
                 query = query,
                 provider = provider,
                 topK = limit,
                 sourceTypes = sourceTypes,
                 includeLocalOnly = includeLocalOnly,
+                localPrivateOnly = localPrivateOnly,
             )
             searchCount += 1
             lastEngine = result.engine

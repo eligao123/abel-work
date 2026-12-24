@@ -15,6 +15,9 @@ enum class LocalModelCategory(
 ) {
     VOICEPRINT("voiceprint", "VOICEPRINT", "声纹模型"),
     ASR("asr", "ASR", "语音识别模型"),
+    EMBEDDING("embedding", "EMBEDDING", "端侧向量模型"),
+    OFFLINE_LLM("llm", "OFFLINE_LLM", "离线百科大模型"),
+    KNOWLEDGE_BASE("kb", "KNOWLEDGE_BASE", "离线百科知识库"),
     ;
 
     companion object {
@@ -35,7 +38,8 @@ data class LocalModelFileArtifact(
     fun matchesDigest(actualSha256: String): Boolean {
         val normalized = actualSha256.trim().lowercase(Locale.ROOT)
         if (!SHA256_REGEX.matches(normalized)) return false
-        if (sha256.isBlank()) return true
+        // Fail-closed: an unverifiable blank digest must never match.
+        if (sha256.isBlank()) return false
         return normalized == sha256.lowercase(Locale.ROOT) ||
             alternateSha256s.any { it.lowercase(Locale.ROOT) == normalized }
     }
@@ -60,11 +64,21 @@ data class LocalModelPackageItem(
     val fileArtifacts: List<LocalModelFileArtifact> = emptyList(),
     val marsOpsRelativePath: String = defaultMarsOpsRelativePath(category, modelId, entryFiles),
     val alternateSha256s: Set<String> = emptySet(),
+    val maxSequenceLength: Int = 512,
+    val poolingMode: String = "cls",
+    val contextLength: Int = 4096,
+    val minRamGb: Int = 0,
+    val parameterBillions: Double = 0.0,
+    val promptTemplate: String = "",
+    val recommended: Boolean = false,
+    val releasedAt: String = "",
+    val tags: List<String> = emptyList(),
 ) {
     fun matchesDigest(actualSha256: String): Boolean {
         val normalized = actualSha256.trim().lowercase(Locale.ROOT)
         if (!SHA256_REGEX.matches(normalized)) return false
-        if (sha256.isBlank()) return true
+        // Fail-closed: an unverifiable blank digest must never match.
+        if (sha256.isBlank()) return false
         return normalized == sha256.lowercase(Locale.ROOT) ||
             alternateSha256s.any { it.lowercase(Locale.ROOT) == normalized }
     }
@@ -77,6 +91,15 @@ data class LocalModelPackageItem(
     fun primaryOnnxFileName(): String? =
         entryFiles.firstOrNull { it.endsWith(".onnx", ignoreCase = true) } ?: entryFiles.firstOrNull()
 
+    fun primaryGgufFileName(): String? =
+        entryFiles.firstOrNull { it.endsWith(".gguf", ignoreCase = true) }
+
+    fun primaryAssetFileName(): String? =
+        entryFiles.firstOrNull { it.endsWith(".onnx", ignoreCase = true) }
+            ?: entryFiles.firstOrNull { it.endsWith(".gguf", ignoreCase = true) }
+            ?: entryFiles.firstOrNull { it.endsWith(".db", ignoreCase = true) }
+            ?: entryFiles.firstOrNull()
+
     companion object {
         private const val BYTES_PER_MB = 1024L * 1024L
         private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
@@ -87,8 +110,13 @@ data class LocalModelPackageItem(
             entryFiles: List<String>,
         ): String {
             val single = entryFiles.singleOrNull()
-            val leaf = if (single != null && single.endsWith(".onnx", ignoreCase = true)) {
-                single.substringAfterLast('/')
+            val singleAsset = single != null && (
+                single.endsWith(".onnx", ignoreCase = true) ||
+                    single.endsWith(".gguf", ignoreCase = true) ||
+                    single.endsWith(".db", ignoreCase = true)
+                )
+            val leaf = if (singleAsset) {
+                single!!.substringAfterLast('/')
             } else {
                 "$modelId.zip"
             }
@@ -100,7 +128,54 @@ data class LocalModelPackageItem(
 data class LocalModelManifest(
     val schemaVersion: Int = 1,
     val models: List<LocalModelPackageItem>,
+    val catalogRevision: Long = 0L,
+    val publishedAtMs: Long = 0L,
+    val signatureB64: String = "",
+    val trustSource: String = "BUILTIN",
 ) {
+    fun toJson(): String = StrictJsonCodec.encode(
+        linkedMapOf<String, Any?>(
+            "schemaVersion" to schemaVersion,
+            "catalogRevision" to catalogRevision,
+            "publishedAtMs" to publishedAtMs,
+            "signatureB64" to signatureB64,
+            "trustSource" to trustSource,
+            "models" to models.map { item ->
+                linkedMapOf<String, Any?>(
+                    "modelId" to item.modelId,
+                    "category" to item.category.wireName,
+                    "displayName" to item.displayName,
+                    "quantization" to item.quantization,
+                    "sizeBytes" to item.sizeBytes,
+                    "sha256" to item.sha256,
+                    "downloadUrls" to item.downloadUrls,
+                    "entryFiles" to item.entryFiles,
+                    "version" to item.version,
+                    "summary" to item.summary,
+                    "embeddingDim" to item.embeddingDim,
+                    "fileArtifacts" to item.fileArtifacts.map { artifact ->
+                        linkedMapOf<String, Any?>(
+                            "fileName" to artifact.fileName,
+                            "sizeBytes" to artifact.sizeBytes,
+                            "sha256" to artifact.sha256,
+                            "downloadUrls" to artifact.downloadUrls,
+                        )
+                    },
+                    "marsOpsRelativePath" to item.marsOpsRelativePath,
+                    "maxSequenceLength" to item.maxSequenceLength,
+                    "poolingMode" to item.poolingMode,
+                    "contextLength" to item.contextLength,
+                    "minRamGb" to item.minRamGb,
+                    "parameterBillions" to item.parameterBillions,
+                    "promptTemplate" to item.promptTemplate,
+                    "recommended" to item.recommended,
+                    "releasedAt" to item.releasedAt,
+                    "tags" to item.tags,
+                )
+            },
+        ),
+    )
+
     fun modelsFor(category: LocalModelCategory): List<LocalModelPackageItem> =
         models.filter { it.category == category }
 
@@ -129,7 +204,30 @@ data class LocalModelManifest(
                 val obj = entry as? Map<*, *> ?: throw IllegalArgumentException("model item must be an object")
                 parseModelItem(obj)
             }
-            return LocalModelManifest(schemaVersion = schemaVersion, models = parsed)
+            val catalogRevision = ((root["catalogRevision"] ?: root["catalog_revision"]) as? JsonNumber)
+                ?.asLongOrNull()
+                ?.takeIf { it >= 0L }
+                ?: 0L
+            val publishedAtMs = ((root["publishedAtMs"] ?: root["published_at_ms"]) as? JsonNumber)
+                ?.asLongOrNull()
+                ?.takeIf { it >= 0L }
+                ?: 0L
+            val signatureB64 = ((root["signatureB64"] ?: root["signature_b64"]) as? String)
+                ?.trim()
+                ?.take(16384)
+                .orEmpty()
+            val trustSource = ((root["trustSource"] ?: root["trust_source"]) as? String)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "BUILTIN"
+            return LocalModelManifest(
+                schemaVersion = schemaVersion,
+                models = parsed,
+                catalogRevision = catalogRevision,
+                publishedAtMs = publishedAtMs,
+                signatureB64 = signatureB64,
+                trustSource = trustSource,
+            )
         }
 
         private fun parseModelItem(obj: Map<*, *>): LocalModelPackageItem {
@@ -176,6 +274,38 @@ data class LocalModelManifest(
             val embeddingDim = ((obj["embeddingDim"] ?: obj["embedding_dim"]) as? JsonNumber)?.asIntOrNull()
                 ?.takeIf { it in 1..2048 }
                 ?: 512
+            val maxSequenceLength = ((obj["maxSequenceLength"] ?: obj["max_sequence_length"]) as? JsonNumber)
+                ?.asIntOrNull()
+                ?.takeIf { it in 2..512 }
+                ?: 512
+            val rawPooling = ((obj["poolingMode"] ?: obj["pooling_mode"]) as? String)
+                ?.trim()
+                ?.lowercase(Locale.ROOT)
+            val poolingMode = if (rawPooling == "mean") "mean" else "cls"
+            val contextLength = ((obj["contextLength"] ?: obj["context_length"]) as? JsonNumber)
+                ?.asIntOrNull()
+                ?.takeIf { it in 1..1_048_576 }
+                ?: 4096
+            val minRamGb = ((obj["minRamGb"] ?: obj["min_ram_gb"]) as? JsonNumber)
+                ?.asIntOrNull()
+                ?.takeIf { it >= 0 }
+                ?: 0
+            val parameterBillions = ((obj["parameterBillions"] ?: obj["parameter_billions"]) as? JsonNumber)
+                ?.asDoubleOrNull()
+                ?.takeIf { it.isFinite() && it >= 0.0 }
+                ?: 0.0
+            val promptTemplate = ((obj["promptTemplate"] ?: obj["prompt_template"]) as? String)
+                ?.trim()
+                .orEmpty()
+            val recommended = (obj["recommended"] as? Boolean) ?: false
+            val releasedAt = ((obj["releasedAt"] ?: obj["released_at"]) as? String)
+                ?.trim()
+                .orEmpty()
+            val tags = (obj["tags"] as? List<*>)
+                ?.mapNotNull { raw ->
+                    (raw as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                }
+                .orEmpty()
             val marsOpsRel = ((obj["marsOpsRelativePath"] ?: obj["mars_ops_relative_path"]) as? String)
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
@@ -209,6 +339,15 @@ data class LocalModelManifest(
                 embeddingDim = embeddingDim,
                 fileArtifacts = artifacts,
                 marsOpsRelativePath = marsOpsRel,
+                maxSequenceLength = maxSequenceLength,
+                poolingMode = poolingMode,
+                contextLength = contextLength,
+                minRamGb = minRamGb,
+                parameterBillions = parameterBillions,
+                promptTemplate = promptTemplate,
+                recommended = recommended,
+                releasedAt = releasedAt,
+                tags = tags,
             )
         }
 
@@ -233,12 +372,25 @@ data class LocalModelManifest(
                         embeddingDim = incoming.embeddingDim,
                         fileArtifacts = incoming.fileArtifacts.ifEmpty { existing.fileArtifacts },
                         marsOpsRelativePath = incoming.marsOpsRelativePath.ifBlank { existing.marsOpsRelativePath },
+                        maxSequenceLength = incoming.maxSequenceLength,
+                        poolingMode = incoming.poolingMode,
+                        contextLength = incoming.contextLength,
+                        minRamGb = incoming.minRamGb.takeIf { it > 0 } ?: existing.minRamGb,
+                        parameterBillions = incoming.parameterBillions.takeIf { it > 0.0 } ?: existing.parameterBillions,
+                        promptTemplate = incoming.promptTemplate.ifBlank { existing.promptTemplate },
+                        recommended = incoming.recommended || existing.recommended,
+                        releasedAt = incoming.releasedAt.ifBlank { existing.releasedAt },
+                        tags = incoming.tags.ifEmpty { existing.tags },
                     )
                 }
             }
             return LocalModelManifest(
                 schemaVersion = maxOf(base.schemaVersion, overlay.schemaVersion),
                 models = merged.values.toList(),
+                catalogRevision = maxOf(base.catalogRevision, overlay.catalogRevision),
+                publishedAtMs = if (overlay.publishedAtMs > 0L) overlay.publishedAtMs else base.publishedAtMs,
+                signatureB64 = overlay.signatureB64.ifBlank { base.signatureB64 },
+                trustSource = overlay.trustSource.ifBlank { base.trustSource },
             )
         }
 
@@ -307,11 +459,24 @@ data class LocalModelManifest(
 
 object DefaultLocalModelManifest {
     const val DEFAULT_LOCAL_MARS_OPS_MODELS_BASE = "http://127.0.0.1:9100/models"
+    const val DEFAULT_REMOTE_CATALOG_URL =
+        "https://raw.githubusercontent.com/eligao123/abel-work/main/catalog/models-manifest.json"
     const val MODEL_CAMPP_ZH_LITE = "campp-zh-lite"
     const val MODEL_CAMPP_MULTI_STD = "campp-multi-std"
     const val MODEL_SENSEVOICE_SMALL_INT8 = OfflineVoicePackCatalog.PACK_SENSE_VOICE_SMALL
     const val MODEL_PARAFORMER_ZH_EN_INT8 = OfflineVoicePackCatalog.PACK_STREAMING_PARAFORMER
     const val MODEL_ZIPFORMER_ZH_EN_INT8 = OfflineVoicePackCatalog.PACK_STREAMING_ZIPFORMER
+    const val MODEL_BGE_SMALL_ZH_V1_5_INT8 = "bge-small-zh-v1.5-int8"
+    const val MODEL_QWEN3_4B_Q4_K_M = "qwen3-4b-instruct-q4_k_m"
+    const val MODEL_GEMMA3_4B_Q4_K_M = "gemma-3-4b-it-q4_k_m"
+    const val MODEL_KB_ZH_EMERGENCY_FULL = "kb-zh-emergency-full"
+    const val QWEN3_4B_GGUF_FILE = "qwen3-4b-instruct-q4_k_m.gguf"
+    const val GEMMA3_4B_GGUF_FILE = "gemma-3-4b-it-q4_k_m.gguf"
+    const val KNOWLEDGE_BASE_DB_FILE = "kb_zh.db"
+    const val EMBEDDING_MODEL_FILE = "model_quantized.onnx"
+    const val EMBEDDING_VOCAB_FILE = "vocab.txt"
+    const val DEFAULT_EMBEDDING_MAX_SEQUENCE_LENGTH = 512
+    const val DEFAULT_EMBEDDING_POOLING_MODE = "cls"
 
     val CAMPP_ZH_LITE = LocalModelPackageItem(
         modelId = MODEL_CAMPP_ZH_LITE,
@@ -396,6 +561,96 @@ object DefaultLocalModelManifest {
         quantization = "INT8 · 流式热词标点",
     )
 
+    val BGE_SMALL_ZH_V1_5_INT8 = LocalModelPackageItem(
+        modelId = MODEL_BGE_SMALL_ZH_V1_5_INT8,
+        category = LocalModelCategory.EMBEDDING,
+        displayName = "BGE Small 中文 INT8（512 维）",
+        quantization = "INT8 · 中文 · 校验和待签发",
+        sizeBytes = 0L,
+        sha256 = "",
+        downloadUrls = listOf(
+            "$DEFAULT_LOCAL_MARS_OPS_MODELS_BASE/embedding/$MODEL_BGE_SMALL_ZH_V1_5_INT8/$EMBEDDING_MODEL_FILE",
+        ),
+        entryFiles = listOf(EMBEDDING_MODEL_FILE, EMBEDDING_VOCAB_FILE),
+        version = "v1",
+        summary = "端侧离线 Embedding（512 维、512 上下文、CLS 池化）。默认描述符不伪造校验和与体积：model_quantized.onnx 与 vocab.txt 的 SHA-256 及大小必须由模型目录或签发清单提供。",
+        embeddingDim = 512,
+        fileArtifacts = listOf(
+            LocalModelFileArtifact(EMBEDDING_MODEL_FILE, 0L, ""),
+            LocalModelFileArtifact(EMBEDDING_VOCAB_FILE, 0L, ""),
+        ),
+        marsOpsRelativePath = "embedding/$MODEL_BGE_SMALL_ZH_V1_5_INT8/$MODEL_BGE_SMALL_ZH_V1_5_INT8.zip",
+        maxSequenceLength = DEFAULT_EMBEDDING_MAX_SEQUENCE_LENGTH,
+        poolingMode = DEFAULT_EMBEDDING_POOLING_MODE,
+    )
+
+    val QWEN3_4B_Q4_K_M = LocalModelPackageItem(
+        modelId = MODEL_QWEN3_4B_Q4_K_M,
+        category = LocalModelCategory.OFFLINE_LLM,
+        displayName = "Qwen3 4B Instruct（Q4_K_M · 中文推荐）",
+        quantization = "Q4_K_M · 中文推荐",
+        sizeBytes = 0L,
+        sha256 = "",
+        downloadUrls = listOf(
+            "$DEFAULT_LOCAL_MARS_OPS_MODELS_BASE/llm/$MODEL_QWEN3_4B_Q4_K_M/$QWEN3_4B_GGUF_FILE",
+        ),
+        entryFiles = listOf(QWEN3_4B_GGUF_FILE),
+        version = "v1",
+        summary = "4B 级中文推荐离线大语言模型（GGUF Q4_K_M），用于断网场景的离线问答与本地推理。模型体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+        contextLength = 4096,
+        minRamGb = 6,
+        parameterBillions = 4.0,
+        promptTemplate = "chatml",
+        recommended = true,
+        tags = listOf("4B", "中文推荐", "百科", "离线"),
+    )
+
+    val GEMMA3_4B_Q4_K_M = LocalModelPackageItem(
+        modelId = MODEL_GEMMA3_4B_Q4_K_M,
+        category = LocalModelCategory.OFFLINE_LLM,
+        displayName = "Gemma 3 4B IT（Q4_K_M · 多语备选）",
+        quantization = "Q4_K_M · 多语备选",
+        sizeBytes = 0L,
+        sha256 = "",
+        downloadUrls = listOf(
+            "$DEFAULT_LOCAL_MARS_OPS_MODELS_BASE/llm/$MODEL_GEMMA3_4B_Q4_K_M/$GEMMA3_4B_GGUF_FILE",
+        ),
+        entryFiles = listOf(GEMMA3_4B_GGUF_FILE),
+        version = "v1",
+        summary = "4B 级多语备选离线大语言模型（GGUF Q4_K_M），用于断网场景的多语种本地推理。模型体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+        contextLength = 4096,
+        minRamGb = 6,
+        parameterBillions = 4.0,
+        promptTemplate = "gemma3",
+        recommended = false,
+        tags = listOf("4B", "多语备选", "百科", "离线"),
+    )
+
+    val KB_ZH_EMERGENCY_FULL = LocalModelPackageItem(
+        modelId = MODEL_KB_ZH_EMERGENCY_FULL,
+        category = LocalModelCategory.KNOWLEDGE_BASE,
+        displayName = "离线百科知识库（应急完整版）",
+        quantization = "SQLite FTS5 · 中文应急",
+        sizeBytes = 0L,
+        sha256 = "",
+        downloadUrls = listOf(
+            "$DEFAULT_LOCAL_MARS_OPS_MODELS_BASE/kb/$MODEL_KB_ZH_EMERGENCY_FULL/$KNOWLEDGE_BASE_DB_FILE",
+        ),
+        entryFiles = listOf(KNOWLEDGE_BASE_DB_FILE),
+        version = "v1",
+        summary = "断网应急百科完整知识库（SQLite FTS5 单文件）。文件体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+        tags = listOf("百科", "离线", "应急"),
+    )
+
+    val OFFLINE_LLM_MODELS: List<LocalModelPackageItem> = listOf(
+        QWEN3_4B_Q4_K_M,
+        GEMMA3_4B_Q4_K_M,
+    )
+
+    val KNOWLEDGE_BASE_MODELS: List<LocalModelPackageItem> = listOf(
+        KB_ZH_EMERGENCY_FULL,
+    )
+
     val VOICEPRINT_MODELS: List<LocalModelPackageItem> = listOf(
         CAMPP_ZH_LITE,
         CAMPP_MULTI_STD,
@@ -407,8 +662,10 @@ object DefaultLocalModelManifest {
         ZIPFORMER_ZH_EN_INT8,
     )
 
+    val EMBEDDING_MODELS: List<LocalModelPackageItem> = listOf(BGE_SMALL_ZH_V1_5_INT8)
+
     val MANIFEST = LocalModelManifest(
         schemaVersion = 1,
-        models = VOICEPRINT_MODELS + ASR_MODELS,
+        models = VOICEPRINT_MODELS + ASR_MODELS + EMBEDDING_MODELS + OFFLINE_LLM_MODELS + KNOWLEDGE_BASE_MODELS,
     )
 }

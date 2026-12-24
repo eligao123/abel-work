@@ -6,8 +6,14 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mobileagent.v2.app.AuditLogStore
+import org.mobileagent.v2.app.MarsDiagLog
 import org.mobileagent.v2.app.EncryptedConfigStore
 import org.mobileagent.v2.app.acp.AgyAcpBridgeSettings
+import org.mobileagent.v2.app.chat.tool.ChatToolCall
+import org.mobileagent.v2.app.chat.tool.ChatToolExecutionResult
+import org.mobileagent.v2.app.chat.tool.ChatToolExecutionContext
+import org.mobileagent.v2.app.chat.tool.ChatToolExecutor
+import org.mobileagent.v2.app.chat.tool.ChatToolSpec
 import org.mobileagent.v2.app.model.ModelPoolProfile
 import org.mobileagent.v2.app.model.ModelProviderPreset
 import org.mobileagent.v2.app.model.ProviderModelSettings
@@ -52,6 +58,47 @@ class RuntimeServiceRegistryTest {
         storeOverride = storeOverride,
         auditProvider = auditProvider ?: { error("audit unavailable") },
     )
+
+    @Test
+    fun sharedAgentHookRegistryIsInjectedIntoChatToolsAndEmitsSanitizedAudit() {
+        val production = registry(config())
+        assertTrue(production.newChatToolRegistry().attachedHookRegistry() === production.agentHookRegistry)
+        assertTrue(production.agentHookRegistry.list().any { it.id == org.mobileagent.v2.app.hook.BuiltInAgentHooks.AUDIT_CALLBACK_HOOK_ID })
+
+        MarsDiagLog.clearBufferForTesting()
+        MarsDiagLog.dedupeWindowMillis = 0L
+        try {
+            val secretArg = "fixture-argument-value-123456"
+            var executed = false
+            val toolRegistry = production.newChatToolRegistry()
+            toolRegistry.register(
+                spec = ChatToolSpec("fixture_tool", "fixture", mapOf("type" to "object"), readOnly = true),
+                executor = ChatToolExecutor { _, _ ->
+                    executed = true
+                    ChatToolExecutionResult.Immediate(status = "ok", body = "ok")
+                },
+            )
+            val result = toolRegistry.execute(
+                ChatToolCall("call-1", "fixture_tool", "{\"query\":\"$secretArg\"}"),
+                setOf("fixture_tool"),
+                ChatToolExecutionContext(sessionId = "sess-hook"),
+            )
+            assertTrue(executed)
+            assertEquals("ok", (result as ChatToolExecutionResult.Immediate).status)
+            val messages = MarsDiagLog.recentEntries().map { it.message }
+            assertTrue(messages.any {
+                "event=AGENT_HOOK" in it && "hookEvent=BEFORE_TOOL_CALL" in it &&
+                    "toolName=fixture_tool" in it && "scopeKey=chat:sess-hook" in it
+            }, "before-tool hook audit missing: $messages")
+            assertTrue(messages.any {
+                "event=AGENT_HOOK" in it && "hookEvent=AFTER_TOOL_CALL" in it && "success=true" in it
+            }, "after-tool hook audit missing: $messages")
+            assertTrue(messages.none { secretArg in it }, "hook audit must never include tool arguments or secrets")
+        } finally {
+            MarsDiagLog.clearBufferForTesting()
+            MarsDiagLog.dedupeWindowMillis = 60_000L
+        }
+    }
 
     @Test
     fun resolveModelKeyBackfillsOnlyForMatchingBaseUrl() {

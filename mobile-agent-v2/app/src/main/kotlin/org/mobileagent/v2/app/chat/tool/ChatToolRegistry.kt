@@ -1,6 +1,10 @@
 package org.mobileagent.v2.app.chat.tool
 
 import org.mobileagent.v2.app.chat.ChatHistoryStore
+import org.mobileagent.v2.app.hook.AgentHookContext
+import org.mobileagent.v2.app.hook.AgentHookEvent
+import org.mobileagent.v2.app.hook.AgentHookRegistry
+import org.mobileagent.v2.app.hook.containsUntrustedHookMarker
 import org.mobileagent.v2.app.terminal.AuditedNodeChatTool
 import org.mobileagent.v2.app.terminal.AuditedNodeChatTurn
 import org.mobileagent.v2.app.variant.MarsVariantManifest
@@ -250,7 +254,9 @@ object ChatToolProtocol {
  * Dynamic, Fail-Closed registry of main-conversation function tools.
  * Only tools in (`allowedTools ∩ registeredTools ∩ liveAvailability`) are exposed or executed.
  */
-internal class ChatToolRegistry {
+internal class ChatToolRegistry(
+    hookRegistry: AgentHookRegistry? = null,
+) {
     private data class Entry(
         val spec: ChatToolSpec,
         val availabilityCheck: () -> Boolean,
@@ -260,7 +266,16 @@ internal class ChatToolRegistry {
     private val entries = ConcurrentHashMap<String, Entry>()
 
     @Volatile
+    private var hookRegistry: AgentHookRegistry? = hookRegistry
+
+    @Volatile
     private var deferredAdmissionPolicy: ((Set<String>, ChatToolExecutionContext) -> Set<String>)? = null
+
+    internal fun attachedHookRegistry(): AgentHookRegistry? = hookRegistry
+
+    fun setHookRegistry(registry: AgentHookRegistry?) {
+        hookRegistry = registry
+    }
 
     fun register(
         spec: ChatToolSpec,
@@ -372,7 +387,46 @@ internal class ChatToolRegistry {
                 body = "工具参数超过长度上限（$MAX_ARGUMENTS_CHARS 字符）。",
             )
         }
-        return entry.executor.execute(call, context)
+        val hooks = hookRegistry
+        val scopeKey = context.sessionId?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { "chat:$it" } ?: "chat:unscoped"
+        val riskTier = if (entry.spec.readOnly) "L0_READ_ONLY" else "L1_SANDBOX_AUTO"
+        if (hooks != null) {
+            val before = hooks.dispatch(
+                AgentHookEvent.BEFORE_TOOL_CALL,
+                AgentHookContext(
+                    event = AgentHookEvent.BEFORE_TOOL_CALL,
+                    domain = "chat",
+                    scopeKey = scopeKey,
+                    toolName = call.name,
+                    riskTier = riskTier,
+                ),
+            )
+            if (!before.allowed) {
+                val reason = before.blockReasonCode ?: "HOOK_BLOCKED"
+                val detail = before.blockDetail ?: "Blocked by lifecycle hook"
+                return ChatToolExecutionResult.Immediate(
+                    status = "hook_blocked",
+                    body = ChatToolOutputGuard.redactAll("HOOK_BLOCKED($reason): $detail", context.secrets),
+                )
+            }
+        }
+        val result = entry.executor.execute(call, context)
+        if (hooks != null && result is ChatToolExecutionResult.Immediate) {
+            hooks.dispatch(
+                AgentHookEvent.AFTER_TOOL_CALL,
+                AgentHookContext(
+                    event = AgentHookEvent.AFTER_TOOL_CALL,
+                    domain = "chat",
+                    scopeKey = scopeKey,
+                    toolName = call.name,
+                    riskTier = riskTier,
+                    success = result.status == "ok",
+                    containsUntrusted = containsUntrustedHookMarker(result.body),
+                ),
+            )
+        }
+        return result
     }
 
     companion object {

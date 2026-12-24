@@ -20,6 +20,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler.Role
 import org.mobileagent.v2.app.ui.theme.MarsPalette
@@ -476,8 +477,8 @@ class WorkstationPanelView(
             isSingleLine = true
             minWidth = 0
             minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
+            minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener { onToggleHeaderDetails() }
         }
@@ -709,8 +710,8 @@ class WorkstationPanelView(
             maxLines = 1
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
-            minHeight = 0
-            minimumHeight = 0
+            minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { onToggleTerminalDrawer() }
         }
@@ -854,6 +855,8 @@ class WorkstationPanelView(
             textSize = 13f
             setTextColor(palette.textPrimary)
             setHintTextColor(palette.textHint)
+            minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             maxLines = 4
             minLines = 1
             isFocusable = true
@@ -877,6 +880,9 @@ class WorkstationPanelView(
             if (text.isNotBlank()) {
                 onSubmitDualModeInput(text)
             }
+        }.apply {
+            minWidth = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minimumWidth = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
         }
         inputRow.addView(
             nativeInputEdit,
@@ -1782,8 +1788,8 @@ class WorkstationPanelView(
         gravity = Gravity.CENTER
         minWidth = 0
         minimumWidth = 0
-        minHeight = 0
-        minimumHeight = 0
+        minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+        minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
         setPadding(dp(10), dp(6), dp(10), dp(6))
         styleActionButton(this, role)
         if (track) trackedButtons += this to role

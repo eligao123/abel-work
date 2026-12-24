@@ -22,7 +22,10 @@ class PrimaryChatAutoRecallTest {
         assertEquals("", helper.recallForChat("   "))
         assertEquals("", helper.recallForChat(" a "))
         assertEquals(0, calls)
-        assertEquals("legacy lesson", helper.recallForChat("x", "legacy lesson"))
+        // Security upgrade (H6.3): even legacy lesson text must receive a fresh nonce fence.
+        val fencedLegacy = helper.recallForChat("x", "legacy lesson")
+        assertTrue(fencedLegacy.contains("UNTRUSTED_MEMORY_RECALL_"))
+        assertTrue(fencedLegacy.contains("legacy lesson"))
         assertEquals(0, calls)
     }
 
@@ -82,7 +85,9 @@ class PrimaryChatAutoRecallTest {
             assertTrue(second.length <= PrimaryChatRagRecallHelper.MAX_RECALL_CHARS)
 
             val combined = helper.recallForChat("帮我推荐饮品 咖啡因", "旧经验：先询问偏好")
-            assertTrue(combined.startsWith("旧经验：先询问偏好"))
+            // Security upgrade (H6.3): lessons are now nonce-fenced instead of injected raw.
+            assertTrue(combined.startsWith("<<<UNTRUSTED_MEMORY_RECALL_"))
+            assertTrue(combined.contains("旧经验：先询问偏好"))
             assertTrue(combined.contains(HybridMemoryRecallCoordinator.BLOCK_NAME))
             assertTrue(combined.length <= PrimaryChatRagRecallHelper.MAX_RECALL_CHARS)
         }
@@ -165,6 +170,26 @@ class PrimaryChatAutoRecallTest {
                 ),
             ),
         )
+
+    @Test
+    fun `plain lessons receive a fresh random nonce fence while valid surface fences are not double wrapped`() {
+        val helper = PrimaryChatRagRecallHelper { _, _ -> "" }
+        val first = helper.recallForChat("x", "旧经验：先询问偏好")
+        val second = helper.recallForChat("x", "旧经验：先询问偏好")
+        val firstNonce = Regex("<<<UNTRUSTED_MEMORY_RECALL_([A-Za-z0-9_-]+)>>>").find(first)?.groupValues?.get(1)
+        val secondNonce = Regex("<<<UNTRUSTED_MEMORY_RECALL_([A-Za-z0-9_-]+)>>>").find(second)?.groupValues?.get(1)
+        assertTrue(firstNonce != null && secondNonce != null)
+        assertTrue(firstNonce != secondNonce, "each lessons injection must use a fresh random nonce")
+        assertTrue(first.contains("旧经验：先询问偏好"))
+        assertTrue(second.contains("旧经验：先询问偏好"))
+
+        val validNonce = "0123456789abcdef0123456789abcdef"
+        val alreadyFenced = "<SURFACE_DATA_$validNonce>已有合法围栏数据</SURFACE_DATA_$validNonce>"
+        val preserved = helper.recallForChat("x", alreadyFenced)
+        assertEquals(alreadyFenced, preserved)
+        assertFalse(preserved.contains("UNTRUSTED_MEMORY_RECALL_"))
+        assertEquals(1, Regex("<SURFACE_DATA_$validNonce>").findAll(preserved).count())
+    }
 
     private fun regexNonce(text: String): String =
         Regex("<SURFACE_DATA_([0-9a-f]{32})>").find(text)?.groupValues?.get(1)

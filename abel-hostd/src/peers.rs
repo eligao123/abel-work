@@ -20,6 +20,10 @@ pub struct PeerRecord {
     pub device_label: String,
     pub paired_at: String,
     pub revoked: bool,
+    /// Optional StrongBox P-256 approval verification key (base64 X.509 SPKI).
+    /// Missing in legacy `authorized_peers.json` files and treated as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strongbox_pubkey_spki_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,27 +124,118 @@ pub fn authorize(
     device_label: &str,
     paired_at: &str,
 ) -> Result<PeerRecord, String> {
+    authorize_with_strongbox_pubkey(config_dir, client_node_id, device_label, paired_at, None)
+}
+
+pub fn authorize_with_strongbox_pubkey(
+    config_dir: &Path,
+    client_node_id: &str,
+    device_label: &str,
+    paired_at: &str,
+    strongbox_pubkey_spki_b64: Option<&str>,
+) -> Result<PeerRecord, String> {
     let node_id = client_node_id.trim();
     if node_id.is_empty() || node_id.len() > 128 || node_id.chars().any(char::is_control) {
         return Err("client_node_id is invalid".to_string());
     }
-    let record = PeerRecord {
-        client_node_id: node_id.to_string(),
-        device_label: sanitize_device_label(device_label),
-        paired_at: paired_at.to_string(),
-        revoked: false,
+    let validated_key = match strongbox_pubkey_spki_b64 {
+        Some(raw) => Some(validate_strongbox_pubkey(raw)?),
+        None => None,
     };
     let mut peers = load(config_dir)?;
-    if let Some(existing) = peers
-        .iter_mut()
-        .find(|peer| peer.client_node_id == record.client_node_id)
+    let record = if let Some(index) = peers
+        .iter()
+        .position(|peer| peer.client_node_id == node_id)
     {
-        *existing = record.clone();
+        let existing = &mut peers[index];
+        let was_revoked = existing.revoked;
+        // An explicit revoke resets the pin: re-pairing a revoked peer starts a
+        // fresh binding and may replace the previously pinned StrongBox key.
+        let merged_key = if was_revoked {
+            validated_key.clone()
+        } else {
+            match (
+                existing.strongbox_pubkey_spki_b64.clone(),
+                validated_key.clone(),
+            ) {
+                (Some(bound), Some(new_key)) if bound != new_key => {
+                    return Err(
+                        "strongbox public key is already bound to a different value".to_string(),
+                    );
+                }
+                (Some(bound), _) => Some(bound),
+                (None, Some(new_key)) => Some(new_key),
+                (None, None) => None,
+            }
+        };
+        existing.device_label = sanitize_device_label(device_label);
+        existing.paired_at = paired_at.to_string();
+        existing.revoked = false;
+        existing.strongbox_pubkey_spki_b64 = merged_key;
+        existing.clone()
     } else {
+        let record = PeerRecord {
+            client_node_id: node_id.to_string(),
+            device_label: sanitize_device_label(device_label),
+            paired_at: paired_at.to_string(),
+            revoked: false,
+            strongbox_pubkey_spki_b64: validated_key,
+        };
         peers.push(record.clone());
-    }
+        record
+    };
     save(config_dir, &peers)?;
     Ok(record)
+}
+
+#[cfg(feature = "agent-sandbox")]
+fn validate_strongbox_pubkey(raw: &str) -> Result<String, String> {
+    let point = crate::sandbox::strongbox::validate_p256_spki_b64(raw)
+        .map_err(|error| format!("invalid strongbox public key: {error}"))?;
+    crate::sandbox::strongbox::build_p256_spki_b64_from_uncompressed_point(&point)
+        .map_err(|error| format!("invalid strongbox public key: {error}"))
+}
+
+#[cfg(not(feature = "agent-sandbox"))]
+fn validate_strongbox_pubkey(_raw: &str) -> Result<String, String> {
+    Err("strongbox public key validation requires the agent-sandbox feature".to_string())
+}
+
+/// Registers (or idempotently confirms) a StrongBox P-256 SPKI public key for
+/// an already-authorized peer. Invalid keys and attempts to overwrite a
+/// different bound key are rejected without modifying `authorized_peers.json`.
+#[cfg(feature = "agent-sandbox")]
+pub fn register_peer_strongbox_pubkey(
+    config_dir: &Path,
+    peer_id: &str,
+    pubkey_spki_b64: &str,
+) -> Result<PeerRecord, String> {
+    let node_id = peer_id.trim();
+    if node_id.is_empty() || node_id.chars().any(char::is_control) {
+        return Err("client_node_id is invalid".to_string());
+    }
+    let validated_key = validate_strongbox_pubkey(pubkey_spki_b64)?;
+    let mut peers = load(config_dir)?;
+    let peer_index = peers
+        .iter()
+        .position(|peer| peer.client_node_id == node_id)
+        .ok_or_else(|| "peer is not paired".to_string())?;
+    if peers[peer_index].revoked {
+        return Err("peer has been revoked".to_string());
+    }
+    match peers[peer_index].strongbox_pubkey_spki_b64.as_deref() {
+        Some(existing) if existing == validated_key => return Ok(peers[peer_index].clone()),
+        Some(_) => {
+            return Err(
+                "strongbox public key is already bound to a different value".to_string(),
+            );
+        }
+        None => {
+            peers[peer_index].strongbox_pubkey_spki_b64 = Some(validated_key);
+        }
+    }
+    save(config_dir, &peers)?;
+    Ok(peers[peer_index].clone())
 }
 
 /// Always reloads from disk so an out-of-process `--revoke` takes effect
@@ -331,6 +426,7 @@ mod tests {
             device_label: "laptop".to_string(),
             paired_at: "2026-12-19T00:00:00Z".to_string(),
             revoked: false,
+            strongbox_pubkey_spki_b64: None,
         }];
         let rendered = views(&peers);
         assert_eq!(rendered[0].short_id, "0123456789ab");

@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.mobileagent.v2.app.CloudSlowBrainProtocol
 import org.mobileagent.v2.app.MarsDiagLog
 import org.mobileagent.v2.app.EmergencyStopBus
 import org.mobileagent.v2.app.EmergencyStopSource
@@ -146,6 +147,82 @@ class StreamingAndPrefixCacheTest {
         assertArrayEquals(stableMessages[1][0], stableMessages[2][0])
         assertArrayEquals(stableMessages[0][1], stableMessages[1][1])
         assertArrayEquals(stableMessages[1][1], stableMessages[2][1])
+        val cacheKeys = requests.map { connection ->
+            StrictJsonCodec().parseObject(connection.requestBody.toString(Charsets.UTF_8))["prompt_cache_key"]
+        }
+        assertEquals(1, cacheKeys.distinct().size)
+        val lastMessages = StrictJsonCodec().parseObject(requests.last().requestBody.toString(Charsets.UTF_8))["messages"] as List<*>
+        val system = (lastMessages.first() as Map<*, *>)["content"] as String
+        val stable = (lastMessages[1] as Map<*, *>)["content"] as String
+        assertTrue(system.contains(PromptPrefixCacheGovernor.STATIC_CACHE_ANCHOR))
+        assertTrue(CloudSlowBrainProtocol.estimateInputTokens(system + "\n" + stable) >= 1024)
+        assertFalse("steps_left" in system || "com.example" in system)
+        assertFalse("steps_left" in stable || "com.example" in stable)
+        val dynamic = (lastMessages.last() as Map<*, *>)["content"] as String
+        assertTrue("steps_left" in dynamic && "SURFACE_DATA" in dynamic)
+    }
+
+    @Test
+    fun plainChatWithoutDeltaCallbackUsesSseAndFallsBackWhenStreamIsRejected() {
+        EndpointCapabilityCache.clearForTesting()
+        val sse = FakeHttpsURLConnection(
+            URL("https://provider.test/v1/chat/completions"),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"流式回复\"},\"finish_reason\":\"stop\"}]}\n\n" +
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n" +
+                "data: [DONE]\n\n",
+            mime = "text/event-stream; charset=utf-8",
+        )
+        val streamed = HttpsCloudSlowBrain(
+            "https://provider.test/v1", "model", "fixture", connectionFactory = { sse },
+        ).voiceConversationBackend().invoke(surface(1), "你好", System.nanoTime() + 10_000_000_000L)
+        assertEquals("流式回复", streamed.summary)
+        assertTrue("\"stream\":true" in sse.requestBody.toString(Charsets.UTF_8))
+        assertTrue("\"stream_options\":{\"include_usage\":true}" in sse.requestBody.toString(Charsets.UTF_8))
+        val streamMetric = MarsDiagLog.recentEntries().last { it.event == "LLM_STREAM_METRICS" }.message
+        assertTrue("channel=chat" in streamMetric)
+        assertTrue("streamed=true" in streamMetric && "fallback_non_stream=false" in streamMetric)
+        assertFalse("ttft_ms=-1" in streamMetric)
+
+        EndpointCapabilityCache.clearForTesting()
+        val rejected = FakeHttpsURLConnection(
+            URL("https://provider.test/v1/chat/completions"),
+            """{"error":{"message":"Unsupported parameter: stream"}}""",
+            status = 400,
+        )
+        val fallback = FakeHttpsURLConnection(
+            URL("https://provider.test/v1/chat/completions"),
+            """{"choices":[{"finish_reason":"stop","message":{"content":"非流式回退"}}],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}""",
+        )
+        val attempts = ArrayDeque(listOf(rejected, fallback))
+        val plain = HttpsCloudSlowBrain(
+            "https://provider.test/v1", "model", "fixture", connectionFactory = { attempts.removeFirst() },
+        ).voiceConversationBackend().invoke(surface(2), "你好", System.nanoTime() + 10_000_000_000L)
+        assertEquals("非流式回退", plain.summary)
+        assertTrue(attempts.isEmpty())
+        assertTrue("\"stream\":true" in rejected.requestBody.toString(Charsets.UTF_8))
+        val fallbackBody = fallback.requestBody.toString(Charsets.UTF_8)
+        assertFalse("\"stream\":true" in fallbackBody)
+        assertFalse("stream_options" in fallbackBody)
+        val fallbackMetric = MarsDiagLog.recentEntries().last { it.event == "LLM_STREAM_METRICS" }.message
+        assertTrue("channel=chat" in fallbackMetric)
+        assertTrue("streamed=false" in fallbackMetric && "fallback_non_stream=true" in fallbackMetric)
+    }
+
+    @Test
+    fun anthropicBreakpointStaysOnFrozenPrefixAfterHistoryGrows() {
+        val governor = PromptPrefixCacheGovernor("anthropic-breakpoint", "model", CacheProtocolDialect.ANTHROPIC_COMPATIBLE)
+        val prompt = "DEVICE_ENV locale=en\nTASK_GOAL\nGoal\nRECENT_ACTION_HISTORY\n<SURFACE_DATA_a>screen</SURFACE_DATA_a>"
+        val first = StrictJsonCodec().parseObject(
+            governor.applyCacheProtocol(mapOf("model" to "m", "messages" to governor.buildMessages("rules", prompt)), EndpointCacheCapabilities(), true),
+        )
+        governor.recordCompletedTurn("turn result", "completed")
+        val second = StrictJsonCodec().parseObject(
+            governor.applyCacheProtocol(mapOf("model" to "m", "messages" to governor.buildMessages("rules", prompt)), EndpointCacheCapabilities(), true),
+        )
+        val firstMessages = second["messages"] as List<*>
+        assertTrue("cache_control" in CanonicalJsonSerializer.encode(firstMessages[0]))
+        assertFalse("cache_control" in CanonicalJsonSerializer.encode(firstMessages.last()))
+        assertTrue(first["system"] is List<*>)
     }
 
     @Test

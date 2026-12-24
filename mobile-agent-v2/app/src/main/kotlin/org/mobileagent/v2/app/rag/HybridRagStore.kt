@@ -170,12 +170,10 @@ class HybridRagStore(
         var skippedTainted = 0
         val selected = ArrayList<PendingEmbedding>()
         for (row in pendingRows) {
-            if (!provider.isOffline) {
-                if (row.localOnly) continue
-                if (Gate1TaintScanner.containsTaint(row.title) || Gate1TaintScanner.containsTaint(row.text)) {
-                    skippedTainted += 1
-                    continue
-                }
+            if (!provider.isOffline && row.localOnly) continue
+            if (Gate1TaintScanner.containsTaint(row.title) || Gate1TaintScanner.containsTaint(row.text)) {
+                skippedTainted += 1
+                continue
             }
             selected.add(row)
         }
@@ -294,6 +292,7 @@ class HybridRagStore(
         topK: Int = 10,
         sourceTypes: Set<RagSourceType>? = null,
         includeLocalOnly: Boolean = true,
+        localPrivateOnly: Boolean = false,
     ): RagSearchResult {
         val lexicalEngine = if (fts5Available) RagEngine.FTS5 else RagEngine.FALLBACK_LIKE
         val trimmedQuery = query.trim()
@@ -305,10 +304,22 @@ class HybridRagStore(
             )
         }
         val limit = topK.coerceAtMost(MAX_TOP_K)
-        val lexicalHits = searchLexical(trimmedQuery, limit, sourceTypes, includeLocalOnly, lexicalEngine)
+        val lexicalHits = searchLexical(
+            query = trimmedQuery,
+            topK = limit,
+            sourceTypes = sourceTypes,
+            includeLocalOnly = includeLocalOnly,
+            localPrivateOnly = localPrivateOnly,
+            preferredEngine = lexicalEngine,
+        )
         if (provider == null) {
             return degradedResult(lexicalHits, limit, lexicalEngine, "no_provider")
         }
+        if (localPrivateOnly && !provider.isOffline) {
+            return degradedResult(lexicalHits, limit, lexicalEngine, "local_private_fts_only")
+        }
+        val requestedIncludeLocalOnly = includeLocalOnly || localPrivateOnly
+        val effectiveVectorIncludeLocalOnly = requestedIncludeLocalOnly && provider.isOffline
 
         val safeQuery = SensitiveTextRedactor.redact(trimmedQuery)
             .take(provider.maxChars.coerceAtLeast(1))
@@ -365,7 +376,8 @@ class HybridRagStore(
                     modelId = provider.modelId.trim(),
                     topK = limit,
                     sourceTypes = sourceTypes,
-                    includeLocalOnly = includeLocalOnly,
+                    includeLocalOnly = effectiveVectorIncludeLocalOnly,
+                    localPrivateOnly = localPrivateOnly,
                 )
                 if (vectorHits.isEmpty()) {
                     return degradedResult(lexicalHits, limit, lexicalEngine, "no_vector_candidates")
@@ -407,10 +419,11 @@ class HybridRagStore(
         topK: Int,
         sourceTypes: Set<RagSourceType>?,
         includeLocalOnly: Boolean,
+        localPrivateOnly: Boolean,
         preferredEngine: RagEngine,
     ): List<LexicalHit> {
         if (preferredEngine != RagEngine.FTS5 || !fts5Available) {
-            return searchFallbackLike(query, topK, sourceTypes, includeLocalOnly)
+            return searchFallbackLike(query, topK, sourceTypes, includeLocalOnly, localPrivateOnly)
         }
         val tokens = CjkTokenizer.tokenizeTokens(query, MAX_QUERY_TOKENS)
         if (tokens.isEmpty()) return emptyList()
@@ -424,7 +437,7 @@ class HybridRagStore(
         sql.append("bm25(rag_chunks_fts) AS lexical_score ")
         sql.append("FROM rag_chunks_fts JOIN rag_chunks c ON c.chunk_key = rag_chunks_fts.chunk_key ")
         sql.append("WHERE rag_chunks_fts MATCH ? ")
-        appendChunkFilters(sql, args, sourceTypes, includeLocalOnly)
+        appendChunkFilters(sql, args, sourceTypes, includeLocalOnly, localPrivateOnly)
         sql.append("ORDER BY lexical_score ASC, c.chunk_key ASC LIMIT ?")
         val candidateLimit = candidateLimit(topK)
         args.add(candidateLimit)
@@ -432,7 +445,7 @@ class HybridRagStore(
             store.transaction { query(sql.toString(), args) }
         } catch (_: Exception) {
             fts5Available = false
-            return searchFallbackLike(query, topK, sourceTypes, includeLocalOnly)
+            return searchFallbackLike(query, topK, sourceTypes, includeLocalOnly, localPrivateOnly)
         }
         return rows.mapNotNull { map ->
             val chunk = map.toStoredChunk() ?: return@mapNotNull null
@@ -448,6 +461,7 @@ class HybridRagStore(
         topK: Int,
         sourceTypes: Set<RagSourceType>?,
         includeLocalOnly: Boolean,
+        localPrivateOnly: Boolean,
     ): List<LexicalHit> {
         val tokens = CjkTokenizer.tokenizeTokens(query, MAX_QUERY_TOKENS)
         if (tokens.isEmpty()) return emptyList()
@@ -455,7 +469,7 @@ class HybridRagStore(
         val sql = StringBuilder()
         sql.append("SELECT c.chunk_key, c.source_type, c.source_id, c.title, c.redacted_text, c.local_only ")
         sql.append("FROM rag_chunks c WHERE 1 = 1 ")
-        appendChunkFilters(sql, args, sourceTypes, includeLocalOnly)
+        appendChunkFilters(sql, args, sourceTypes, includeLocalOnly, localPrivateOnly)
         sql.append("AND (")
         tokens.forEachIndexed { index, token ->
             if (index > 0) sql.append(" OR ")
@@ -489,6 +503,7 @@ class HybridRagStore(
         topK: Int,
         sourceTypes: Set<RagSourceType>?,
         includeLocalOnly: Boolean,
+        localPrivateOnly: Boolean,
     ): List<VectorHit> {
         if (modelId.isBlank()) return emptyList()
         val args = ArrayList<Any?>()
@@ -499,7 +514,7 @@ class HybridRagStore(
         sql.append("e.vec_blob, e.dim ")
         sql.append("FROM rag_embeddings e JOIN rag_chunks c ON c.chunk_key = e.chunk_key ")
         sql.append("WHERE e.model_id = ? AND e.dim = ? ")
-        appendChunkFilters(sql, args, sourceTypes, includeLocalOnly)
+        appendChunkFilters(sql, args, sourceTypes, includeLocalOnly, localPrivateOnly)
         val rows = store.transaction { query(sql.toString(), args) }
         val hits = ArrayList<VectorHit>()
         for (map in rows) {
@@ -522,6 +537,7 @@ class HybridRagStore(
         args: MutableList<Any?>,
         sourceTypes: Set<RagSourceType>?,
         includeLocalOnly: Boolean,
+        localPrivateOnly: Boolean = false,
     ) {
         if (!sourceTypes.isNullOrEmpty()) {
             sql.append("AND c.source_type IN (")
@@ -532,7 +548,10 @@ class HybridRagStore(
             }
             sql.append(") ")
         }
-        if (!includeLocalOnly) sql.append("AND c.local_only = 0 ")
+        when {
+            localPrivateOnly -> sql.append("AND c.local_only = 1 ")
+            !includeLocalOnly -> sql.append("AND c.local_only = 0 ")
+        }
     }
 
     private fun degradedResult(

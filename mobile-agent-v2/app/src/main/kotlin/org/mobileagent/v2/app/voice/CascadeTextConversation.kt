@@ -14,6 +14,9 @@ import org.mobileagent.v2.app.chat.ChatAttachment
 import org.mobileagent.v2.app.chat.tool.ChatToolExecutionContext
 import org.mobileagent.v2.app.chat.tool.ChatToolRegistry
 import org.mobileagent.v2.app.chat.tool.ChatToolTurnRunner
+import org.mobileagent.v2.app.compaction.CompactedSegmentStore
+import org.mobileagent.v2.app.compaction.CompactedSegmentTool
+import org.mobileagent.v2.app.compaction.UnifiedContextCompactor
 import org.mobileagent.v2.app.location.UserLocationProvider
 import org.mobileagent.v2.app.model.ModelPoolExhaustedException
 import org.mobileagent.v2.app.model.ModelPoolFailureKind
@@ -21,6 +24,10 @@ import org.mobileagent.v2.app.model.ModelPoolProfile
 import org.mobileagent.v2.app.model.ModelPoolRouter
 import org.mobileagent.v2.app.model.TaskTokenLedger
 import org.mobileagent.v2.app.model.TokenUsageSnapshot
+import org.mobileagent.v2.app.offline.llm.ChatExecutionRoute
+import org.mobileagent.v2.app.offline.llm.FallbackDecision
+import org.mobileagent.v2.app.offline.llm.LocalChatFallbackPolicy
+import org.mobileagent.v2.app.offline.llm.LocalChatLlmFallback
 import org.mobileagent.v2.app.orchestration.invokeConversationModel
 import org.mobileagent.v2.app.swarm.MarsSwarmOrchestrator
 import org.mobileagent.v2.app.swarm.OrchestrationPlanResult
@@ -29,6 +36,7 @@ import org.mobileagent.v2.app.swarm.SwarmSynthesisReply
 import org.mobileagent.v2.app.terminal.AuditedNodeChatTool
 import org.mobileagent.v2.app.terminal.AuditedNodeChatTurn
 import org.mobileagent.v2.app.terminal.RemoteMarsNodeHttpException
+import org.mobileagent.v2.app.ui.input.LocalChatFallbackMode
 import org.mobileagent.v2.app.variant.MarsVariantManifest
 import org.mobileagent.v2.app.variant.ModelRoleSlot
 import org.mobileagent.v2.app.variant.ResolvedVariant
@@ -36,6 +44,7 @@ import org.mobileagent.v2.app.variant.VariantToolPolicy
 import org.mobileagent.v2.app.voice.plugins.CascadeConversationReply
 import org.mobileagent.v2.spi.Clock
 import org.mobileagent.v2.spi.RefusedResponseWithUsageException
+import org.mobileagent.v2.spi.TokenUsage
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -66,6 +75,10 @@ internal class CascadeTextConversation(
     private val modelPoolRouter: ModelPoolRouter = ModelPoolRouter(),
     private val chatToolRegistry: ChatToolRegistry? = null,
     private val swarmOrchestrator: MarsSwarmOrchestrator? = null,
+    private val compactedSegmentStore: CompactedSegmentStore? = null,
+    private val localLlmFallback: LocalChatLlmFallback? = null,
+    private val fallbackModeProvider: () -> LocalChatFallbackMode = { LocalChatFallbackMode.CLOUD_FIRST_LOCAL_FALLBACK },
+    private val includeLocalOnlyProvider: () -> Boolean = { false },
 ) {
     fun reply(
         taskId: String,
@@ -86,6 +99,7 @@ internal class CascadeTextConversation(
         publishAuditedPending: ((AuditedNodeChatTurn.Pending) -> Boolean)? = null,
         navigationGuide: String = "",
         onSwarmProgress: (SwarmLiveProgress) -> Unit = {},
+        includeLocalOnly: Boolean = includeLocalOnlyProvider(),
     ): CascadeConversationReply {
         val generation = emergencyStopBus.dispatchGeneration() ?: throw InterruptedException()
         val cancelled = {
@@ -99,8 +113,30 @@ internal class CascadeTextConversation(
         val slot = resolvedVariant?.modelSlot ?: ModelRoleSlot.DEFAULT_CHAT
         val hasAnyKey = !settings.apiKey.isNullOrBlank() ||
             pool.effectiveSlotProfiles(slot).any { it.enabled && it.hasApiKey }
-        if (!hasAnyKey) {
-            return CascadeConversationReply("尚未配置云端文本模型 API Key，请在「设置与体检」保存。", failed = true)
+        val preCloudDecision = LocalChatFallbackPolicy.decidePreCloud(
+            mode = fallbackModeProvider(),
+            hasCloudKey = hasAnyKey,
+            hasLocalModelInstalled = hasInstalledLocalLlmFallback(),
+            includeLocalOnly = includeLocalOnly,
+            hasImageAttachment = attachment is ChatAttachment.Image,
+        )
+        when (preCloudDecision.route) {
+            ChatExecutionRoute.CLOUD -> Unit
+            ChatExecutionRoute.LOCAL_FALLBACK -> return runLocalFallbackReply(
+                decision = preCloudDecision,
+                systemPrompt = localFallbackSystemPrompt(resolvedVariant?.promptOverlay.orEmpty(), navigationGuide),
+                history = history,
+                utterance = utterance,
+                isCancelled = cancelled,
+                onTextDelta = onTextDelta,
+            )
+            ChatExecutionRoute.BLOCKED_NO_KEY_NO_LOCAL,
+            ChatExecutionRoute.BLOCKED_PRIVACY_NO_LOCAL,
+            ChatExecutionRoute.BLOCKED_IMAGE_OFFLINE,
+            -> return CascadeConversationReply(
+                preCloudDecision.reasonZh ?: LocalChatFallbackPolicy.MESSAGE_BLOCKED_NO_KEY_NO_LOCAL,
+                failed = true,
+            )
         }
 
         val effectiveEffort = resolvedVariant?.reasoningEffort
@@ -112,6 +148,15 @@ internal class CascadeTextConversation(
         val tokens = TaskTokenLedger()
         val locationLabel = userLocationProvider.getCachedOrCurrentLocationLabel()
         if (cancelled()) throw InterruptedException()
+        val canReadCompactedSegments = chatToolRegistry?.registeredToolNames()
+            ?.contains(CompactedSegmentTool.NAME) == true
+        val modelHistory = UnifiedContextCompactor.compactChatHistory(
+            history = history,
+            sessionId = sessionId,
+            store = if (canReadCompactedSegments) compactedSegmentStore else null,
+        )
+        val hasCompactedSegmentPointer = canReadCompactedSegments &&
+            modelHistory.any { it.content.contains("segment_id=") }
         onHandoff()
 
         fun buildBrain(profile: ModelPoolProfile): HttpsCloudSlowBrain {
@@ -140,6 +185,7 @@ internal class CascadeTextConversation(
         val requestedTools = buildSet {
             addAll(resolvedVariant?.effectiveTools.orEmpty())
             if (auditedTurn != null) add(AuditedNodeChatTool.NAME)
+            if (hasCompactedSegmentPointer) add(CompactedSegmentTool.NAME)
         }
         val availableSpecs = chatToolRegistry?.specsFor(requestedTools).orEmpty()
         val hasToolCapableProfile = availableSpecs.isNotEmpty() && modelPoolRouter.resolveCapableCandidatesIgnoringCooldown(
@@ -177,7 +223,7 @@ internal class CascadeTextConversation(
                     ) { profile ->
                         val brain = buildBrain(profile)
                         val backend = brain.voiceConversationBackend(
-                            history = history,
+                            history = modelHistory,
                             onTextDelta = onTextDelta,
                             spokenReply = false,
                             accessibilityConnected = accessibilityConnected(),
@@ -239,7 +285,7 @@ internal class CascadeTextConversation(
                                 )
                                 val modelFn = steeredBrain.chatWithToolsModel(
                                     utterance = utterance,
-                                    history = history,
+                                    history = modelHistory,
                                     accessibilityConnected = accessibilityConnected(),
                                     locationLabel = locationLabel,
                                     webResearch = webResearch,
@@ -256,7 +302,7 @@ internal class CascadeTextConversation(
                                 runner.run(modelFn)
                             } else {
                                 val backend = steeredBrain.voiceConversationBackend(
-                                    history = history,
+                                    history = modelHistory,
                                     onTextDelta = onTextDelta,
                                     spokenReply = false,
                                     accessibilityConnected = accessibilityConnected(),
@@ -318,7 +364,7 @@ internal class CascadeTextConversation(
                     val brain = buildBrain(profile)
                     auditedTurn.run(
                         brain.auditedChatModel(
-                            utterance, history, accessibilityConnected(), locationLabel, webResearch,
+                            utterance, modelHistory, accessibilityConnected(), locationLabel, webResearch,
                             recentModuleActivity, persona, languageMode, lessonMemory,
                             (auditedTurn.secrets + allPoolSecrets).distinct(),
                         ),
@@ -366,7 +412,7 @@ internal class CascadeTextConversation(
                     val brain = buildBrain(profile)
                     val modelFn = brain.chatWithToolsModel(
                         utterance = utterance,
-                        history = history,
+                        history = modelHistory,
                         accessibilityConnected = accessibilityConnected(),
                         locationLabel = locationLabel,
                         webResearch = webResearch,
@@ -409,7 +455,7 @@ internal class CascadeTextConversation(
             ) { profile ->
                 val brain = buildBrain(profile)
                 val backend = brain.voiceConversationBackend(
-                    history = history,
+                    history = modelHistory,
                     onTextDelta = onTextDelta,
                     spokenReply = spokenReply,
                     accessibilityConnected = accessibilityConnected(),
@@ -436,6 +482,23 @@ internal class CascadeTextConversation(
             MarsDiagLog.cascadeConversationFailure(
                 "CHAT_TURN", elapsedMillis(startedAt), error.javaClass.simpleName, httpStatus(error),
             )
+            val fallbackDecision = LocalChatFallbackPolicy.decideOnCloudFailure(
+                mode = fallbackModeProvider(),
+                hasLocalModelInstalled = hasInstalledLocalLlmFallback(),
+                includeLocalOnly = includeLocalOnly,
+                hasImageAttachment = needsVision,
+                isCancelled = false,
+            )
+            if (fallbackDecision.route == ChatExecutionRoute.LOCAL_FALLBACK) {
+                return runLocalFallbackReply(
+                    decision = fallbackDecision,
+                    systemPrompt = localFallbackSystemPrompt(resolvedVariant?.promptOverlay.orEmpty(), navigationGuide),
+                    history = modelHistory,
+                    utterance = utterance,
+                    isCancelled = cancelled,
+                    onTextDelta = onTextDelta,
+                )
+            }
             val usage = (error as? RefusedResponseWithUsageException)?.usage
             val text = when {
                 error is ChatImageUnsupported || (needsVision && error is ModelPoolExhaustedException) ->
@@ -449,6 +512,66 @@ internal class CascadeTextConversation(
                 failed = true,
             )
         }
+    }
+
+    private fun hasInstalledLocalLlmFallback(): Boolean {
+        val fallback = localLlmFallback ?: return false
+        return fallback.isAvailable() && !fallback.activeModelId().isNullOrBlank()
+    }
+
+    private fun localFallbackSystemPrompt(promptOverlay: String, navigationGuide: String): String {
+        val overlay = listOf(promptOverlay, navigationGuide)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+        return buildString {
+            append("你是 Abel 的离线本地助手。请直接、准确、简洁地回答用户，不要编造事实、来源或医疗建议。")
+            if (overlay.isNotBlank()) append("\n").append(overlay)
+        }
+    }
+
+    private fun runLocalFallbackReply(
+        decision: FallbackDecision,
+        systemPrompt: String,
+        history: List<VoiceMemoryTurn>,
+        utterance: String,
+        isCancelled: () -> Boolean,
+        onTextDelta: ((String) -> Unit)?,
+    ): CascadeConversationReply {
+        if (isCancelled()) throw InterruptedException()
+        val fallback = localLlmFallback
+        if (fallback == null) {
+            return CascadeConversationReply("离线本地模型不可用：尚未安装本地模型。", failed = true)
+        }
+        val modelId = fallback.activeModelId()?.trim().orEmpty().ifEmpty { "offline-llm" }
+        val attempt = runCatching {
+            fallback.generate(
+                systemPrompt = systemPrompt,
+                history = history,
+                utterance = utterance,
+                isCancelled = isCancelled,
+                onTextDelta = onTextDelta,
+            )
+        }
+        if (isCancelled()) throw InterruptedException()
+        val result = attempt.getOrNull()
+        val body = result?.getOrNull()?.trim().orEmpty()
+        if (result != null && result.isSuccess && body.isNotEmpty()) {
+            val zeroUsage = TokenUsage(0L, 0L)
+            return CascadeConversationReply(
+                text = LocalChatFallbackPolicy.formatReplyWithBadge(body, modelId, decision.reasonZh),
+                usage = zeroUsage,
+                displayUsage = TokenUsageSnapshot.fromExact(zeroUsage),
+                failed = false,
+            )
+        }
+        val error = attempt.exceptionOrNull() ?: result?.exceptionOrNull()
+        val detail = error?.message?.trim()?.take(120)?.takeIf { it.isNotEmpty() }
+        val text = if (decision.reasonZh == LocalChatFallbackPolicy.REASON_CLOUD_FALLBACK) {
+            "云端请求失败，且离线本地模型推理失败（${detail ?: "请检查本地模型是否已加载"}）；请稍后重试。"
+        } else {
+            "离线本地模型推理失败：${detail ?: "请检查本地模型是否已加载或内存是否充足"}。"
+        }
+        return CascadeConversationReply(text, failed = true)
     }
 
     private fun failureMessage(error: Throwable): String = when {

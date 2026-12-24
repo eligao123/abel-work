@@ -4,6 +4,12 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+/** Typed approval stream event carried by `approval.subscribe`. */
+internal sealed class HostApprovalStreamEvent {
+    data class Pending(val event: HostApprovalPendingEvent) : HostApprovalStreamEvent()
+    data class Resolved(val event: HostApprovalResolvedEvent) : HostApprovalStreamEvent()
+}
+
 /**
  * Fail-closed client facade around [AbelTunnelTransport]: local protocol and preview-token gates,
  * bounded transient retries (never for gated operations), in-flight tracking, and paired-host state.
@@ -22,6 +28,7 @@ internal class AbelTunnelClient(
     @Volatile
     private var activeHost: String? = null
     private val inFlight = ConcurrentHashMap<String, InFlightRequest>()
+    private val requestSequence = AtomicLong(0L)
 
     private data class InFlightRequest(
         val requestId: String,
@@ -37,6 +44,7 @@ internal class AbelTunnelClient(
     fun pair(
         ticket: AbelPairingTicket,
         deviceLabel: String,
+        strongboxPubkeySpkiB64: String? = null,
         displayLabel: String? = null,
     ): AbelPairingResult {
         val now = nowMs()
@@ -56,6 +64,7 @@ internal class AbelTunnelClient(
             protocolVersion = AbelTunnelProtocol.PROTOCOL_VERSION,
             pairToken = ticket.pairToken,
             deviceLabel = safeDeviceLabel,
+            strongboxPubkeySpkiB64 = strongboxPubkeySpkiB64?.trim()?.takeIf { it.isNotEmpty() },
         )
         val response = try {
             transport.pair(request)
@@ -180,6 +189,100 @@ internal class AbelTunnelClient(
         }
     }
 
+    fun planStart(request: HostPlanStartRequest): HostPlanStartResponse {
+        val response = call(
+            AbelRpcRequest(
+                requestId = nextRequestId("plan-start"),
+                effectTier = EffectTier.GATED,
+                toolId = AbelTunnelProtocol.TOOL_PLAN_START,
+                args = request.toJsonObject(),
+            ),
+        )
+        return HostPlanStartResponse.fromJsonObject(requireOkPayload(response, "规划启动失败"))
+    }
+
+    fun planApprove(request: HostPlanApproveRequest): HostPlanApproveResponse {
+        val response = call(
+            AbelRpcRequest(
+                requestId = nextRequestId("plan-approve"),
+                effectTier = EffectTier.GATED,
+                toolId = AbelTunnelProtocol.TOOL_PLAN_APPROVE,
+                args = request.toJsonObject(),
+            ),
+        )
+        return HostPlanApproveResponse.fromJsonObject(requireOkPayload(response, "规划审批失败"))
+    }
+
+    fun approvalDecide(request: HostApprovalDecideRequest): HostApprovalDecideResponse {
+        val response = call(
+            AbelRpcRequest(
+                requestId = nextRequestId("approval-decide"),
+                effectTier = EffectTier.GATED,
+                toolId = AbelTunnelProtocol.TOOL_APPROVAL_DECIDE,
+                args = request.toJsonObject(),
+            ),
+        )
+        return HostApprovalDecideResponse.fromJsonObject(requireOkPayload(response, "审批决定失败"))
+    }
+
+    /**
+     * Pulls `plan.event` frames from the host `plan.subscribe` stream until a terminal stage
+     * (`FROZEN` / `BLOCKED` / `FAILED`), cancellation, or stream close. Returns true when a
+     * terminal stage was observed.
+     */
+    fun planSubscribe(
+        planId: String,
+        onEvent: (HostPlanStreamEvent) -> Unit,
+        isCancelled: () -> Boolean = { false },
+        pollTimeoutMs: Long = DEFAULT_STREAM_POLL_TIMEOUT_MS,
+    ): Boolean {
+        val id = planId.trim()
+        if (id.isEmpty()) {
+            throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划编号无效")
+        }
+        return pullStream(
+            toolId = AbelTunnelProtocol.TOOL_PLAN_SUBSCRIBE,
+            args = linkedMapOf("plan_id" to id),
+            requestId = nextRequestId("plan-sub"),
+            pollTimeoutMs = pollTimeoutMs,
+            isCancelled = isCancelled,
+        ) { tail ->
+            val event = decodePlanEvent(tail)
+            if (event.planId != id) {
+                throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划事件与当前计划不匹配")
+            }
+            onEvent(event)
+            if (event.stage == PlanStage.FROZEN ||
+                event.stage == PlanStage.BLOCKED ||
+                event.stage == PlanStage.FAILED
+            ) {
+                PullFrameResult.TERMINAL
+            } else {
+                PullFrameResult.CONTINUE
+            }
+        }
+    }
+
+    fun approvalSubscribe(
+        onEvent: (HostApprovalStreamEvent) -> Unit,
+        approvalId: String? = null,
+        isCancelled: () -> Boolean = { false },
+        pollTimeoutMs: Long = DEFAULT_STREAM_POLL_TIMEOUT_MS,
+    ): Boolean {
+        val args = linkedMapOf<String, Any?>()
+        approvalId?.trim()?.takeIf { it.isNotEmpty() }?.let { args["approval_id"] = it }
+        return pullStream(
+            toolId = AbelTunnelProtocol.TOOL_APPROVAL_SUBSCRIBE,
+            args = args,
+            requestId = nextRequestId("approval-sub"),
+            pollTimeoutMs = pollTimeoutMs,
+            isCancelled = isCancelled,
+        ) { tail ->
+            onEvent(decodeApprovalEvent(tail))
+            PullFrameResult.CONTINUE
+        }
+    }
+
     fun cancel(requestId: String): AbelControlResult {
         val id = requestId.trim()
         if (id.isEmpty()) return controlError(AbelTunnelErrors.INVALID_REQUEST, null)
@@ -278,11 +381,161 @@ internal class AbelTunnelClient(
         }
         if (request.toolId.isBlank()) return AbelTunnelErrors.INVALID_REQUEST
         if (request.deadlineMs < 0L) return AbelTunnelErrors.INVALID_REQUEST
-        if (request.effectTier == EffectTier.GATED && request.previewToken.isNullOrBlank()) {
+        // MCP has no host preview-token endpoint in H5b: phone-side L2 human approval is
+        // enforced by HostMcpToolCatalogAdapter, while the host still requires paired peer +
+        // effect_tier=gated + strict server/tool allowlists for mcp.call_tool.
+        if (request.effectTier == EffectTier.GATED &&
+            request.previewToken.isNullOrBlank() &&
+            request.toolId != AbelTunnelProtocol.TOOL_MCP_CALL_TOOL &&
+            request.toolId !in SIGNATURE_AUTHORIZED_GATED_TOOLS
+        ) {
             return AbelTunnelErrors.PREVIEW_TOKEN_REQUIRED
         }
         return null
     }
+
+    private enum class PullFrameResult { CONTINUE, TERMINAL }
+
+    private fun requireOkPayload(
+        response: AbelRpcResponse,
+        fallbackMessage: String,
+    ): Map<String, Any?> {
+        if (!response.ok || response.status != AbelRpcStatus.OK) {
+            val code = response.errorCode?.takeIf { it.isNotBlank() }
+                ?: AbelTunnelErrors.INVALID_REQUEST
+            val message = response.message?.takeIf { it.isNotBlank() } ?: fallbackMessage
+            throw AbelTunnelException(code, message)
+        }
+        return response.payloadObject()
+            ?: throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "响应数据格式无效")
+    }
+
+    private fun pullStream(
+        toolId: String,
+        args: Map<String, Any?>,
+        requestId: String,
+        pollTimeoutMs: Long,
+        isCancelled: () -> Boolean,
+        onFrame: (JobTailResult) -> PullFrameResult,
+    ): Boolean {
+        val hostNodeId = activeHost
+        if (hostNodeId == null || !pairedHostStore.isAuthorized(hostNodeId)) {
+            throw AbelTunnelException(
+                AbelTunnelErrors.PEER_UNAUTHORIZED,
+                AbelTunnelErrorPolicy.describe(AbelTunnelErrors.PEER_UNAUTHORIZED, developerMode()),
+            )
+        }
+        val request = AbelRpcRequest(
+            requestId = requestId,
+            effectTier = EffectTier.READ_ONLY,
+            toolId = toolId,
+            args = args,
+        )
+        val opened = try {
+            transport.openStream(request)
+        } catch (e: AbelTunnelException) {
+            throw e
+        } catch (e: Exception) {
+            throw AbelTunnelException(
+                AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                AbelTunnelErrorPolicy.describe(AbelTunnelErrors.TRANSPORT_UNAVAILABLE, developerMode()),
+                e,
+            )
+        }
+        val handle = when (opened) {
+            is AbelStreamOpenResult.Opened -> opened.streamHandle
+            is AbelStreamOpenResult.Failure -> throw AbelTunnelException(
+                opened.errorCode,
+                opened.message.ifBlank {
+                    AbelTunnelErrorPolicy.describe(opened.errorCode, developerMode())
+                },
+            )
+        }
+        try {
+            val timeout = pollTimeoutMs.coerceAtLeast(1L)
+            while (true) {
+                if (isCancelled()) return false
+                val event = try {
+                    transport.pollStream(handle, timeout)
+                } catch (e: AbelTunnelException) {
+                    throw e
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                } catch (e: Exception) {
+                    throw AbelTunnelException(
+                        AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                        AbelTunnelErrorPolicy.describe(
+                            AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                            developerMode(),
+                        ),
+                        e,
+                    )
+                }
+                when (event) {
+                    is AbelStreamPollEvent.Frame -> {
+                        if (onFrame(event.tail) == PullFrameResult.TERMINAL) return true
+                    }
+                    is AbelStreamPollEvent.Lagged -> Unit
+                    AbelStreamPollEvent.Timeout -> Unit
+                    AbelStreamPollEvent.Closed -> return false
+                    is AbelStreamPollEvent.Error -> throw AbelTunnelException(
+                        event.code,
+                        event.message.ifBlank {
+                            AbelTunnelErrorPolicy.describe(event.code, developerMode())
+                        },
+                    )
+                }
+            }
+        } finally {
+            try {
+                transport.closeStream(handle)
+            } catch (_: Exception) {
+                // Closing a finished stream handle is best effort.
+            }
+        }
+    }
+
+    private fun decodePlanEvent(tail: JobTailResult): HostPlanStreamEvent {
+        tail.streamPayload?.let { payload ->
+            return try {
+                HostPlanStreamEvent.fromJsonObject(payload)
+            } catch (e: AbelTunnelException) {
+                throw e
+            } catch (e: Exception) {
+                throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划进度事件格式无效", e)
+            }
+        }
+        val chunk = tail.chunk.trim()
+        if (chunk.startsWith("{")) return HostPlanStreamEvent.parse(chunk)
+        throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "规划进度事件格式无效")
+    }
+
+    private fun decodeApprovalEvent(tail: JobTailResult): HostApprovalStreamEvent {
+        val payload = tail.streamPayload
+        if (payload != null) {
+            return when (payload["event"] as? String) {
+                AbelTunnelProtocol.EVENT_APPROVAL_PENDING ->
+                    HostApprovalStreamEvent.Pending(HostApprovalPendingEvent.fromJsonObject(payload))
+                AbelTunnelProtocol.EVENT_APPROVAL_RESOLVED ->
+                    HostApprovalStreamEvent.Resolved(HostApprovalResolvedEvent.fromJsonObject(payload))
+                else -> throw AbelTunnelException(
+                    AbelTunnelErrors.INVALID_REQUEST,
+                    "审批流事件格式无效",
+                )
+            }
+        }
+        val chunk = tail.chunk.trim()
+        if (chunk.startsWith("{")) {
+            val resolved = runCatching { HostApprovalResolvedEvent.parse(chunk) }.getOrNull()
+            if (resolved != null) return HostApprovalStreamEvent.Resolved(resolved)
+            return HostApprovalStreamEvent.Pending(HostApprovalPendingEvent.parse(chunk))
+        }
+        throw AbelTunnelException(AbelTunnelErrors.INVALID_REQUEST, "审批流事件格式无效")
+    }
+
+    private fun nextRequestId(prefix: String): String =
+        "abel-w1-$prefix-${requestSequence.incrementAndGet()}"
 
     private fun executeOnce(request: AbelRpcRequest): AbelRpcResponse = try {
         transport.call(request)
@@ -329,5 +582,11 @@ internal class AbelTunnelClient(
     companion object {
         private const val MAX_DEVICE_LABEL_CHARS = 120
         private const val MAX_REQUEST_ID_CHARS = 128
+        private const val DEFAULT_STREAM_POLL_TIMEOUT_MS = 250L
+        private val SIGNATURE_AUTHORIZED_GATED_TOOLS = setOf(
+            AbelTunnelProtocol.TOOL_PLAN_START,
+            AbelTunnelProtocol.TOOL_PLAN_APPROVE,
+            AbelTunnelProtocol.TOOL_APPROVAL_DECIDE,
+        )
     }
 }

@@ -30,16 +30,36 @@ iroh-transport = [
     "dep:sha2",
     "dep:qrcodegen",
 ]
+llm-proxy = [
+    "iroh-transport",
+    "dep:axum",
+    "dep:reqwest",
+    "dep:rusqlite",
+    "dep:unicode-normalization",
+    "dep:bytes",
+    "dep:futures-util",
+]
+# Sandboxed agent execution composes the local LLM proxy transport and adds
+# ring (already locked for iroh's TLS backend) only for StrongBox P-256
+# approval signature verification.
+agent-sandbox = ["llm-proxy", "dep:ring"]
 
 [dependencies]
 iroh = { version = "1.7", optional = true, default-features = false, features = ["tls-ring"] }
-tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs", "process"] }
 serde = { version = "1", optional = true, features = ["derive"] }
 serde_json = { version = "1", optional = true }
 subtle = { version = "2", optional = true }
 rand = { version = "0.8", optional = true }
 sha2 = { version = "0.10", optional = true }
 qrcodegen = { version = "1.8", optional = true }
+axum = { version = "0.8", optional = true }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls", "json", "stream"] }
+rusqlite = { version = "0.32", optional = true, features = ["bundled"] }
+unicode-normalization = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true }
+ring = { version = "0.17", optional = true }
 
 [profile.release]
 strip = true

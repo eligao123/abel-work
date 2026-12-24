@@ -276,6 +276,9 @@ internal class NativeAbelTunnelTransport(
         )
         if (endpoint.addr != null) fields["addr"] = endpoint.addr
         if (endpoint.relayHint != null) fields["relay_hint"] = endpoint.relayHint
+        request.strongboxPubkeySpkiB64?.trim()?.takeIf { it.isNotEmpty() }?.let { pubkey ->
+            fields["strongbox_pubkey_spki_b64"] = pubkey
+        }
         return StrictJsonCodec.encode(fields)
     }
 

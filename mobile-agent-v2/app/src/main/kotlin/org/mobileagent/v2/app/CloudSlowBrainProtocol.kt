@@ -7,6 +7,8 @@ import org.mobileagent.v2.app.chat.ChatAttachment
 import org.mobileagent.v2.app.orchestration.conversationIdentity
 import org.mobileagent.v2.app.orchestration.conversationUserContent
 import org.mobileagent.v2.app.rag.HybridMemoryRecallCoordinator
+import org.mobileagent.v2.app.memory.CoreMemoryAssembler
+import org.mobileagent.v2.app.memory.PromptAssemblyBudgetPolicy
 
 import java.net.URI
 import java.util.Locale
@@ -158,6 +160,7 @@ object CloudSlowBrainProtocol {
     private const val MAX_PLAN_GOAL_CHARS = 120
     private const val MAX_PLAN_STEP_TITLE_CHARS = 48
     private const val MAX_PLAN_STEP_APP_CHARS = 32
+    private const val MAX_WORKSTREAM_STATE_CHARS = 300
 
     data class ClarificationPayload(
         val question: String,
@@ -170,6 +173,7 @@ object CloudSlowBrainProtocol {
         Return only JSON with exactly these keys: actionKind, nodeId, xPx, yPx, endXPx, endYPx, text, done, summary (null for unused fields, int px). One action: done=false and summary=null.
         Use LAUNCH_APP (text=app/package) over launcher icons; OPEN_QUICK_SETTINGS for Wi-Fi/BT/flashlight.
         TAP/LONG_PRESS: nodeId/xy. TYPE_TEXT: editable nodeId+text (auto-submits; skip TAP if editable). SWIPE: nodeId or xy->endXY. BACK/HOME: no target.
+        Allowed actionKind values ONLY: TAP, LONG_PRESS, SWIPE, TYPE_TEXT, BACK, HOME, OPEN_QUICK_SETTINGS, LAUNCH_APP, SUBMIT, SEND, DELETE, PAY. Never invent other kinds (e.g. ADD_ALARM, SET_ALARM); for Clock alarms, open Clock with LAUNCH_APP, TAP the Alarm tab or Add alarm (+) button, adjust time with TAP/TYPE_TEXT, and never modify/delete existing alarms unless asked.
         If RECENT_ACTION_HISTORY shows one-shot action succeeded, finish. On completion set done=true, provide a brief summary, and set every action field to null.
         SKU sheets: pick required specs first. Unspecified variants: browse <=2 screens then ASK_USER (done=false, actionKind and summary set to null, clarificationQuestion + 0-3 clarificationOptions). Never ask on routine steps.
         For ride-hailing (打车): 你要去哪儿 -> 请输入终点 -> suggestion -> TAP 立即打车 for Gate 2 (never tap final 呼叫/下单 without approval).
@@ -194,6 +198,12 @@ object CloudSlowBrainProtocol {
             "OTHER_INSTALLED_APPS label or null. Prefer the matching category and relevant local/long-tail apps. With one " +
             "suitable app, refine searches and filters there. With none, use an installed browser or ask with no steps."
     private val ACTION_FIELDS = setOf("actionKind", "nodeId", "xPx", "yPx", "endXPx", "endYPx", "text", "done", "summary")
+    private val ACTION_KIND_ALIASES = mapOf(
+        "CLICK" to ActionKind.TAP,
+        "OPEN_APP" to ActionKind.LAUNCH_APP,
+        "INPUT_TEXT" to ActionKind.TYPE_TEXT,
+        "ENTER_TEXT" to ActionKind.TYPE_TEXT,
+    )
     private val OPTIONAL_LAUNCH_FIELDS = setOf("packageName", "appName")
     private val OPTIONAL_CLARIFICATION_FIELDS = setOf("clarificationQuestion", "clarificationOptions")
     private val OPTIONAL_PLAN_PROGRESS_FIELDS = setOf("planStepCompleted", "planNote")
@@ -1131,7 +1141,7 @@ object CloudSlowBrainProtocol {
         reasoningEffort == ReasoningEffort.HIGH
     ) 8192 else 4096
 
-    private fun systemPrompt(
+    internal fun systemPrompt(
         entry: PromptBudgetPolicy.Entry,
         protocol: String,
         mode: String,
@@ -1140,14 +1150,13 @@ object CloudSlowBrainProtocol {
         persona: PersonaPreference,
         webResearch: String? = null,
         activity: CrossModuleActivityBoard.PromptData? = null,
+        workstreamState: String? = null,
+        coreInvariants: String? = null,
+        dynamicRecall: String? = null,
     ): String {
-        val safety = listOfNotNull(
-            SoulDocumentStore.IMMUTABLE_CORE,
-            PromptBudgetPolicy.DATA_BOUNDARY,
-            protocol.takeIf(String::isNotBlank),
-            WebResearchContext.GUIDANCE.takeIf { !webResearch.isNullOrBlank() },
-            CrossModuleActivityBoard.GUIDANCE.takeIf { !activity?.text.isNullOrBlank() },
-        ).joinToString("\n")
+        val totalBudget = (entry.ceiling - 1).coerceAtLeast(0)
+        val soul = SoulDocumentStore.IMMUTABLE_CORE
+        val workstream = workstreamState.orEmpty().trim()
         val channel = listOf(identity.take(PromptBudgetPolicy.IDENTITY_CHARS), mode, PersonaPreference.INTERACTION_CORE)
             .filter(String::isNotBlank).joinToString("\n")
         val style = if (persona.style == PersonaStyle.CUSTOM) PersonaPreference.EXPRESSION_ONLY else persona.expression()
@@ -1155,7 +1164,40 @@ object CloudSlowBrainProtocol {
             PersonaPreference.DATA_LABEL.length + 2 + persona.customText.length
         } else 0
         check(PersonaPreference.INTERACTION_CORE.length + style.length + styleDataChars + 1 <= PromptBudgetPolicy.STYLE_CHARS)
-        return PromptBudgetPolicy.assemble(entry, safety, languageMode, channel, style)
+        val core = listOfNotNull(
+            coreInvariants?.trim()?.takeIf(String::isNotBlank),
+            PromptBudgetPolicy.DATA_BOUNDARY,
+            protocol.takeIf(String::isNotBlank),
+            WebResearchContext.GUIDANCE.takeIf { !webResearch.isNullOrBlank() },
+            CrossModuleActivityBoard.GUIDANCE.takeIf { !activity?.text.isNullOrBlank() },
+            PromptBudgetPolicy.language(languageMode),
+            channel,
+            style,
+        ).filter(String::isNotBlank).joinToString("\n")
+        val soulReserved = minOf(soul.length, totalBudget)
+        val remainingAfterSoul = (totalBudget - soulReserved - 1).coerceAtLeast(0)
+        val workstreamReserved = if (workstream.isBlank()) 0
+            else minOf(workstream.length, MAX_WORKSTREAM_STATE_CHARS, remainingAfterSoul)
+        val separators = 1 + if (workstreamReserved > 0) 1 else 0
+        val coreReserved = (totalBudget - soulReserved - workstreamReserved - separators).coerceAtLeast(0)
+        val policy = PromptAssemblyBudgetPolicy(
+            totalMaxChars = totalBudget,
+            soulReservedChars = soulReserved,
+            workstreamReservedChars = workstreamReserved,
+            coreInvariantsReservedChars = coreReserved,
+            dynamicRecallMaxChars = totalBudget,
+        )
+        val assembled = CoreMemoryAssembler().assembleUnifiedPrompt(
+            soulDocument = soul,
+            workstreamState = workstream.takeIf(String::isNotBlank),
+            coreInvariants = core,
+            hybridRecall = dynamicRecall?.takeIf(String::isNotBlank),
+            policy = policy,
+            includeSlotLabels = false,
+        )
+        val result = assembled.combinedBlock
+        check(result.length < entry.ceiling) { "System prompt exceeds the budget for " + entry.name }
+        return result
     }
 
     internal fun buildStructuredReadOnlyRequestJson(
@@ -1753,8 +1795,7 @@ object CloudSlowBrainProtocol {
                 resolvedLaunchPkg = null
                 resolvedLaunchApp = null
             } else {
-                actionKind = ActionKind.entries.singleOrNull { it.name == kindName && it != ActionKind.UNKNOWN }
-                    ?: fail("unknown actionKind")
+                actionKind = resolveActionKind(kindName)
                 require(summary == null) { "summary is only valid when done=true" }
                 if (actionKind == ActionKind.LAUNCH_APP) {
                     val trimmedText = text?.trim()?.takeIf { it.isNotEmpty() }
@@ -1838,6 +1879,18 @@ object CloudSlowBrainProtocol {
         val result = number.asLongOrNull() ?: fail("$field must be an integer")
         require(result >= 0) { "$field must be non-negative" }
         return result
+    }
+
+    private fun resolveActionKind(rawKindName: String?): ActionKind {
+        val normalized = rawKindName
+            ?.trim()
+            ?.uppercase(Locale.ROOT)
+            ?.replace(Regex("[\\s-]+"), "_")
+            ?: fail("unknown actionKind")
+        require(normalized.isNotEmpty()) { "unknown actionKind" }
+        ACTION_KIND_ALIASES[normalized]?.let { return it }
+        return ActionKind.entries.singleOrNull { it.name == normalized && it != ActionKind.UNKNOWN }
+            ?: fail("unknown actionKind")
     }
 
     private fun validateActionShape(

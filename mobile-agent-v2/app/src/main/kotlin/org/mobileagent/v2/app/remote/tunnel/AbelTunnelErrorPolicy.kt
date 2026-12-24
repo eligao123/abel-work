@@ -45,6 +45,14 @@ internal object AbelTunnelErrorPolicy {
         AbelTunnelErrors.JOB_DUPLICATE_CLIENT_KEY to "这项任务已经提交过，请先查看任务状态，避免重复启动。",
         AbelTunnelErrors.JOB_SPAWN_FAILED to "任务未能启动，请检查命令和目录后重试。",
         AbelTunnelErrors.JOB_INTERNAL_ERROR to "主机处理任务时出现异常，请稍后重试。",
+        AbelMcpErrors.MCP_INVALID_REQUEST to "MCP 请求内容无效，请检查后重试。",
+        AbelMcpErrors.MCP_SERVER_NOT_FOUND to "主机上没有配置这个 MCP 服务器。",
+        AbelMcpErrors.MCP_TOOL_NOT_ALLOWED to "该 MCP 工具不在主机白名单内，已拒绝执行。",
+        AbelMcpErrors.MCP_EXEC_FAILED to "MCP 服务器启动或执行失败，请稍后重试。",
+        AbelMcpErrors.MCP_TIMEOUT to "MCP 工具执行超时，已终止本次操作。",
+        AbelMcpErrors.MCP_FRAME_TOO_LARGE to "MCP 返回内容过大，已停止本次操作。",
+        AbelMcpErrors.MCP_PROTOCOL_ERROR to "MCP 协议响应无效，已停止本次操作。",
+        AbelMcpErrors.MCP_TOOL_ERROR to "MCP 工具报告执行失败。",
     )
 
     private const val FALLBACK_MESSAGE = "操作未完成，请稍后重试。"

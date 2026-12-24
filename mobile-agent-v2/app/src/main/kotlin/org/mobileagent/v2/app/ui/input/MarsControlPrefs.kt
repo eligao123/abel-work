@@ -51,6 +51,13 @@ enum class OfflineAsrRoutingMode {
     LOCAL_FIRST,
 }
 
+/** Local chat routing policy: cloud first with offline fallback, privacy-first local only, or cloud only. */
+enum class LocalChatFallbackMode(val wireName: String, val labelZh: String) {
+    CLOUD_FIRST_LOCAL_FALLBACK("cloud_first_local_fallback", "优先云端，断网自动切本地"),
+    LOCAL_ONLY_PRIVACY("local_only_privacy", "全程仅本机（最隐私）"),
+    CLOUD_ONLY("cloud_only", "仅用云端"),
+}
+
 /** Pure-Kotlin configuration model for on-device sherpa-onnx offline ASR routing and active pack selection. */
 data class OfflineAsrConfig(
     val routingMode: OfflineAsrRoutingMode = OfflineAsrRoutingMode.AUTO_FALLBACK,
@@ -60,6 +67,10 @@ data class OfflineAsrConfig(
     val customCorrectionsRaw: String = "",
     val activeVoiceprintModelId: String? = null,
     val modelMirrorPrefix: String = "",
+    val activeOfflineLlmModelId: String? = null,
+    val remoteCatalogUrl: String = "",
+    val allowUnsignedCustomCatalog: Boolean = false,
+    val localChatFallbackMode: LocalChatFallbackMode = LocalChatFallbackMode.CLOUD_FIRST_LOCAL_FALLBACK,
 ) {
     val activeAsrModelId: String? get() = activePackId
 
@@ -68,6 +79,9 @@ data class OfflineAsrConfig(
         customCorrectionsRaw = customCorrectionsRaw.take(4096),
         activeVoiceprintModelId = activeVoiceprintModelId?.trim()?.takeIf { it.isNotEmpty() },
         modelMirrorPrefix = modelMirrorPrefix.trim().trimEnd('/').take(512),
+        activeOfflineLlmModelId = activeOfflineLlmModelId?.trim()?.takeIf { it.isNotEmpty() },
+        remoteCatalogUrl = remoteCatalogUrl.trim().take(1024),
+        localChatFallbackMode = localChatFallbackMode,
     )
 
     companion object {
@@ -78,6 +92,12 @@ data class OfflineAsrConfig(
             OfflineAsrRoutingMode.AUTO_FALLBACK -> "自动兜底（默认）"
             OfflineAsrRoutingMode.LOCAL_FIRST -> "优先本地离线"
         }
+
+        fun parseLocalChatFallbackMode(raw: String?): LocalChatFallbackMode =
+            LocalChatFallbackMode.entries.firstOrNull { it.name == raw || it.wireName == raw }
+                ?: LocalChatFallbackMode.CLOUD_FIRST_LOCAL_FALLBACK
+
+        fun localChatFallbackModeLabel(mode: LocalChatFallbackMode): String = mode.labelZh
     }
 }
 
@@ -160,6 +180,10 @@ object MarsControlPrefsStore {
     private const val KEY_OFFLINE_ASR_CUSTOM_CORRECTIONS = "offline_asr_custom_corrections"
     private const val KEY_ACTIVE_VOICEPRINT_MODEL_ID = "local_voiceprint_active_model_id"
     private const val KEY_MODEL_MIRROR_PREFIX = "local_model_mirror_prefix"
+    private const val KEY_ACTIVE_OFFLINE_LLM_MODEL_ID = "local_offline_llm_active_model_id"
+    private const val KEY_REMOTE_CATALOG_URL = "local_model_remote_catalog_url"
+    private const val KEY_ALLOW_UNSIGNED_CUSTOM_CATALOG = "local_model_allow_unsigned_custom_catalog"
+    private const val KEY_LOCAL_CHAT_FALLBACK_MODE = "local_chat_fallback_mode"
     private const val KEY_FAST_ORCHESTRATOR_ENABLED = "fast_orchestrator_enabled"
     private const val KEY_PREFER_LOCAL_EMBEDDED_MODEL = "prefer_local_embedded_model"
     private const val KEY_PATHWAY_EXECUTION_MODE = "pathway_execution_mode"
@@ -193,6 +217,12 @@ object MarsControlPrefsStore {
             customCorrectionsRaw = prefs.getString(KEY_OFFLINE_ASR_CUSTOM_CORRECTIONS, "").orEmpty(),
             activeVoiceprintModelId = prefs.getString(KEY_ACTIVE_VOICEPRINT_MODEL_ID, null),
             modelMirrorPrefix = prefs.getString(KEY_MODEL_MIRROR_PREFIX, "").orEmpty(),
+            activeOfflineLlmModelId = prefs.getString(KEY_ACTIVE_OFFLINE_LLM_MODEL_ID, null),
+            remoteCatalogUrl = prefs.getString(KEY_REMOTE_CATALOG_URL, "").orEmpty(),
+            allowUnsignedCustomCatalog = prefs.getBoolean(KEY_ALLOW_UNSIGNED_CUSTOM_CATALOG, false),
+            localChatFallbackMode = OfflineAsrConfig.parseLocalChatFallbackMode(
+                prefs.getString(KEY_LOCAL_CHAT_FALLBACK_MODE, null),
+            ),
         ).normalized()
         return MarsControlConfig(
             bindings = bindings,
@@ -272,6 +302,10 @@ object MarsControlPrefsStore {
             .putString(KEY_OFFLINE_ASR_CUSTOM_CORRECTIONS, offlineAsr.customCorrectionsRaw)
             .putString(KEY_ACTIVE_VOICEPRINT_MODEL_ID, offlineAsr.activeVoiceprintModelId)
             .putString(KEY_MODEL_MIRROR_PREFIX, offlineAsr.modelMirrorPrefix)
+            .putString(KEY_ACTIVE_OFFLINE_LLM_MODEL_ID, offlineAsr.activeOfflineLlmModelId)
+            .putString(KEY_REMOTE_CATALOG_URL, offlineAsr.remoteCatalogUrl)
+            .putBoolean(KEY_ALLOW_UNSIGNED_CUSTOM_CATALOG, offlineAsr.allowUnsignedCustomCatalog)
+            .putString(KEY_LOCAL_CHAT_FALLBACK_MODE, offlineAsr.localChatFallbackMode.wireName)
             .putBoolean(KEY_FAST_ORCHESTRATOR_ENABLED, normalized.fastOrchestratorEnabled)
             .putBoolean(KEY_PREFER_LOCAL_EMBEDDED_MODEL, normalized.preferLocalEmbeddedModel)
             .putString(KEY_PATHWAY_EXECUTION_MODE, normalized.pathwayExecutionMode.name)

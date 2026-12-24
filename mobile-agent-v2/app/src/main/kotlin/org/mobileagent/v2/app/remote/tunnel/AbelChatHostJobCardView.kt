@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
@@ -13,6 +14,8 @@ import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
+import org.mobileagent.v2.app.ui.theme.MarsType
+import java.util.Locale
 
 /** Non-developer copy for the docked chat approval/progress card. */
 internal object AbelChatHostJobCardCopy {
@@ -51,6 +54,13 @@ internal object AbelChatHostJobCardCopy {
     const val SUMMARY_FETCH_FAILED_MESSAGE = "暂时无法读取任务结果，请稍后再试"
     const val SUMMARY_SEND_FAILED_MESSAGE = "当前对话暂时无法发送，请先处理当前任务后再试"
     const val STOP_REQUEST_FAILED_MESSAGE = "暂时无法停止任务，请稍后再试"
+    const val APPROVAL_LOCAL_ONLY_BADGE = "本地私有"
+    const val APPROVAL_CLOUD_BYOK_BADGE = "云端外发"
+    const val APPROVAL_UNKNOWN_SCOPE_BADGE = "范围未知"
+    const val APPROVAL_WORKSPACE_LABEL = "基线 "
+    const val APPROVAL_INTENT_LABEL = "意图 "
+    const val APPROVAL_METADATA_SEPARATOR = " · "
+    const val APPROVAL_EMPTY_VALUE = "—"
 
     fun expiryHint(remainingSeconds: Long): String {
         val seconds = remainingSeconds.coerceAtLeast(0L)
@@ -89,6 +99,47 @@ internal object AbelChatHostJobCardCopy {
             append(if (cleanTail.isEmpty()) SUMMARY_EMPTY_TAIL else cleanTail)
         }
     }
+}
+
+internal data class AbelApprovalAuditSummary(
+    val scopeBadge: String,
+    val scopeSemantic: MarsSemantic,
+    val metadataText: String,
+)
+
+internal fun approvalAuditSummary(card: HostJobApprovalCardState): AbelApprovalAuditSummary? {
+    if (
+        card.dataEgressScope == null && card.workspaceBaseRev == null &&
+        card.intentHash == null && card.ledgerSeqId == null
+    ) {
+        return null
+    }
+    val scope = card.dataEgressScope?.trim().orEmpty()
+    val (badge, semantic) = when (scope.lowercase(Locale.ROOT)) {
+        "local_only" -> AbelChatHostJobCardCopy.APPROVAL_LOCAL_ONLY_BADGE to MarsSemantic.SUCCESS
+        "cloud_byok" -> AbelChatHostJobCardCopy.APPROVAL_CLOUD_BYOK_BADGE to MarsSemantic.WARNING
+        else -> AbelChatHostJobCardCopy.APPROVAL_UNKNOWN_SCOPE_BADGE to MarsSemantic.DANGER
+    }
+    val revision = truncateApprovalMetadata(card.workspaceBaseRev, 8)
+    val intent = truncateApprovalMetadata(card.intentHash, 12)
+    val ledger = card.ledgerSeqId?.let { "#$it" } ?: "#${AbelChatHostJobCardCopy.APPROVAL_EMPTY_VALUE}"
+    val metadata = buildString {
+        append(AbelChatHostJobCardCopy.APPROVAL_WORKSPACE_LABEL).append(revision)
+        append(AbelChatHostJobCardCopy.APPROVAL_METADATA_SEPARATOR)
+        append(AbelChatHostJobCardCopy.APPROVAL_INTENT_LABEL).append(intent)
+        append(AbelChatHostJobCardCopy.APPROVAL_METADATA_SEPARATOR).append(ledger)
+    }
+    return AbelApprovalAuditSummary(
+        scopeBadge = badge,
+        scopeSemantic = semantic,
+        metadataText = metadata,
+    )
+}
+
+internal fun truncateApprovalMetadata(raw: String?, maxChars: Int): String {
+    val cleaned = raw.orEmpty().filterNot { it.isISOControl() }.trim()
+    if (cleaned.isEmpty()) return AbelChatHostJobCardCopy.APPROVAL_EMPTY_VALUE
+    return if (cleaned.length <= maxChars) cleaned else cleaned.take(maxChars)
 }
 
 internal data class AbelChatHostJobNotice(
@@ -379,6 +430,7 @@ internal class AbelChatHostJobCardView(
         )
         taskName.setPadding(0, dp(4), 0, 0)
         addView(taskName)
+        addApprovalAuditSummary(card)
         val highRisk = card.riskTier == HostJobRiskTier.HIGH_RISK
         if (highRisk) {
             val riskRow = LinearLayout(context).apply {
@@ -448,6 +500,7 @@ internal class AbelChatHostJobCardView(
 
     private fun renderExpired(card: HostJobApprovalCardState, busy: Boolean) {
         addView(messageView(AbelChatHostJobCardCopy.EXPIRED_MESSAGE, emphasized = true))
+        addApprovalAuditSummary(card)
         addActionRow(
             listOf(
                 actionSpec(
@@ -475,6 +528,7 @@ internal class AbelChatHostJobCardView(
                 bold = true,
             ),
         )
+        addApprovalAuditSummary(card)
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL
             setPadding(0, dp(10), 0, 0)
@@ -532,6 +586,7 @@ internal class AbelChatHostJobCardView(
         }
         header.addView(badge)
         addView(header)
+        addApprovalAuditSummary(card)
         if (job != null) {
             val subtitle = textView(
                 text = AbelHostJobCopy.cardSubtitle(
@@ -614,6 +669,7 @@ internal class AbelChatHostJobCardView(
         )
         taskName.setPadding(0, dp(4), 0, 0)
         addView(taskName)
+        addApprovalAuditSummary(card)
         val reconciling = uiState.isReconcilingPending || busy
         addActionRow(
             listOf(
@@ -647,6 +703,7 @@ internal class AbelChatHostJobCardView(
         val message = messageView(AbelChatHostJobCardCopy.failureMessage(card), emphasized = false)
         message.setPadding(0, dp(6), 0, 0)
         addView(message)
+        addApprovalAuditSummary(card)
         addActionRow(
             listOf(
                 actionSpec(
@@ -657,6 +714,57 @@ internal class AbelChatHostJobCardView(
                 ) { host.onDismissCard(card.proposalId) },
             ),
         )
+    }
+
+    private fun addApprovalAuditSummary(card: HostJobApprovalCardState) {
+        val summary = approvalAuditSummary(card) ?: return
+        val row = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val badge = TextView(context).apply {
+            text = summary.scopeBadge
+            textSize = MarsType.BADGE_SP
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            fontFeatureSettings = MarsType.TABULAR_NUMS
+            setTextColor(palette.ink(summary.scopeSemantic))
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = MarsLegacyPanelStyler.rounded(
+                context,
+                palette.badgeContainer(summary.scopeSemantic),
+                palette.accent(summary.scopeSemantic),
+                12,
+            )
+        }
+        row.addView(
+            badge,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        val metadata = TextView(context).apply {
+            text = summary.metadataText
+            textSize = MarsType.BADGE_SP
+            setTextColor(palette.textSecondary)
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            fontFeatureSettings = MarsType.TABULAR_NUMS
+        }
+        val metadataParams = LinearLayout.LayoutParams(
+            0,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            1f,
+        ).apply {
+            marginStart = dp(8)
+        }
+        row.addView(metadata, metadataParams)
+        addView(row)
     }
 
     private data class ActionSpec(
@@ -714,6 +822,7 @@ internal class AbelChatHostJobCardView(
             maxLines = 1
             isSingleLine = true
             minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minimumWidth = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             setPadding(dp(10), dp(6), dp(10), dp(6))
             setTextColor(ink)
             isEnabled = enabled

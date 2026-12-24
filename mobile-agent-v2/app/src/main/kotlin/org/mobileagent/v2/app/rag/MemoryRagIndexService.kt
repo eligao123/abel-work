@@ -155,6 +155,7 @@ class MemoryRagIndexService(
         topK: Int = DEFAULT_SEARCH_TOP_K,
         sourceTypes: Set<RagSourceType>? = null,
         includeLocalOnly: Boolean = true,
+        localPrivateOnly: Boolean = false,
     ): RagSearchResult {
         val limit = topK.coerceIn(0, MAX_SEARCH_TOP_K)
         val lexicalEngine = if (ragStore.fts5Available) RagEngine.FTS5 else RagEngine.FALLBACK_LIKE
@@ -172,6 +173,7 @@ class MemoryRagIndexService(
                 topK = limit,
                 sourceTypes = sourceTypes,
                 includeLocalOnly = includeLocalOnly,
+                localPrivateOnly = localPrivateOnly,
             )
         }.getOrElse {
             RagSearchResult(emptyList(), lexicalEngine, "search_failed")

@@ -117,6 +117,11 @@ class WorkstationPolicyGate(
                 reasonCode = "L0_UPDATE_TODO",
                 detail = "更新任务 Todo 清单进度放行",
             )
+            TOOL_READ_COMPACTED_SEGMENT -> PolicyDecision(
+                tier = WorkstationRiskTier.L0_READ_ONLY,
+                reasonCode = "L0_READ_COMPACTED_SEGMENT",
+                detail = "只读回查已折叠历史片段放行",
+            )
             TOOL_SPAWN_SUBAGENT -> evaluateSpawnSubagent(call.arguments)
             TOOL_APPLY_PATCH, TOOL_EXPORT_DOCUMENT -> evaluateApplyPatch(call.arguments)
             TOOL_DELETE_FILE -> evaluateDeleteFile(call.arguments)
@@ -708,6 +713,7 @@ class WorkstationPolicyGate(
         const val TOOL_MOVE_FILE = "move_file"
         const val TOOL_RUN_COMMAND = "run_command"
         const val TOOL_SPAWN_SUBAGENT = "spawn_subagent"
+        const val TOOL_READ_COMPACTED_SEGMENT = org.mobileagent.v2.app.compaction.CompactedSegmentTool.NAME
 
         const val DEFAULT_APPROVAL_TTL_NANOS: Long = 10L * 60L * 1_000_000_000L
         private const val UNTRUSTED_START_PREFIX = "<<<UNTRUSTED_TOOL_OUTPUT"

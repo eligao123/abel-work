@@ -18,6 +18,7 @@ import org.mobileagent.v2.app.dp
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler.Role
 import org.mobileagent.v2.app.ui.theme.MarsPalette
+import org.mobileagent.v2.app.ui.theme.MarsType
 
 /** Solid matte dialog for pairing and managing direct-linked Abel Work computers. */
 internal class AbelWorkTunnelDialog(
@@ -44,6 +45,10 @@ internal class AbelWorkTunnelDialog(
     private lateinit var deviceNameInput: EditText
     private lateinit var pairButton: TextView
     private lateinit var scanButton: TextView
+    private lateinit var manualPairToggle: TextView
+    private lateinit var manualPairBody: LinearLayout
+    private lateinit var bottomGuideText: TextView
+    private var manualPairExpanded = false
     private lateinit var jobsCard: LinearLayout
     private lateinit var jobsPendingContainer: LinearLayout
     private lateinit var jobsBannerText: TextView
@@ -71,8 +76,9 @@ internal class AbelWorkTunnelDialog(
         content.addView(hostsCard, spaced(8))
         pairingCard = buildPairingCard()
         content.addView(pairingCard, spaced(8))
+        bottomGuideText = label(AbelWorkTunnelCopy.PAIRING_GUIDE, 12f, Role.HINT)
         content.addView(
-            label(AbelWorkTunnelCopy.PAIRING_GUIDE, 12f, Role.HINT),
+            bottomGuideText,
             spaced(8),
         )
 
@@ -393,6 +399,34 @@ internal class AbelWorkTunnelDialog(
                 typeface = Typeface.DEFAULT_BOLD
             },
         )
+        scanButton = actionButton("扫码连接电脑", Role.PRIMARY_ACTION) {
+            localFeedback = null
+            onScanRequested()
+        }
+        addView(scanButton, spaced(8))
+        addView(
+            label("1. 在电脑终端运行 abel-hostd up\n2. 点击上方按钮扫码配对", 13f, Role.SECONDARY_TEXT),
+            spaced(4),
+        )
+
+        manualPairToggle = TextView(activity).apply {
+            textSize = 14f
+            minHeight = activity.dp(48)
+            setPaddingRelative(activity.dp(14), activity.dp(6), activity.dp(14), activity.dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            MarsLegacyPanelStyler.mark(this, Role.SECONDARY_ACTION)
+            setOnClickListener { toggleManualPairSection() }
+        }
+        addView(manualPairToggle, spaced(8))
+        updateManualPairHeader()
+
+        manualPairBody = column().apply {
+            visibility = View.GONE
+        }
+        addView(manualPairBody, spaced(4))
+
         ticketInput = EditText(activity).apply {
             id = View.generateViewId()
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -401,6 +435,8 @@ internal class AbelWorkTunnelDialog(
             setSingleLine(false)
             minLines = 4
             maxLines = 6
+            minHeight = activity.dp(96)
+            textSize = MarsType.BODY_SP
             gravity = Gravity.TOP or Gravity.START
             hint = AbelWorkTunnelCopy.TICKET_HINT
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
@@ -408,15 +444,16 @@ internal class AbelWorkTunnelDialog(
             isSaveEnabled = false
         }
         val ticketId = ticketInput.id
-        addView(
+        manualPairBody.addView(
             label(AbelWorkTunnelCopy.TICKET_LABEL, 13f, Role.SECONDARY_TEXT).apply { labelFor = ticketId },
             spaced(10),
         )
-        addView(ticketInput, spaced(4))
+        manualPairBody.addView(ticketInput, spaced(4))
         deviceNameInput = EditText(activity).apply {
             id = View.generateViewId()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setSingleLine(true)
+            minHeight = activity.dp(48)
             hint = controller.defaultDeviceLabel
             setText(controller.defaultDeviceLabel)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
@@ -424,32 +461,31 @@ internal class AbelWorkTunnelDialog(
             isSaveEnabled = false
         }
         val deviceId = deviceNameInput.id
-        addView(
+        manualPairBody.addView(
             label(AbelWorkTunnelCopy.DEVICE_LABEL, 13f, Role.SECONDARY_TEXT).apply { labelFor = deviceId },
             spaced(10),
         )
-        addView(deviceNameInput, spaced(4))
-        val actions = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        pairButton = actionButton(AbelWorkTunnelCopy.PAIR_ACTION, Role.PRIMARY_ACTION) {
+        manualPairBody.addView(deviceNameInput, spaced(4))
+        pairButton = actionButton(AbelWorkTunnelCopy.PAIR_ACTION, Role.SECONDARY_ACTION) {
             val rawTicket = ticketInput.text.toString()
             val deviceLabel = deviceNameInput.text.toString()
             ticketInput.text.clear()
             localFeedback = null
             controller.pairWithTicketJson(rawTicket, deviceLabel)
         }
-        scanButton = actionButton(AbelWorkTunnelCopy.SCAN_ACTION, Role.SECONDARY_ACTION) {
-            localFeedback = null
-            onScanRequested()
-        }
-        actions.addView(pairButton, LinearLayout.LayoutParams(0, -2, 1f))
-        actions.addView(
-            scanButton,
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) },
-        )
-        addView(actions, spaced(10))
+        manualPairBody.addView(pairButton, spaced(10))
+    }
+
+    private fun toggleManualPairSection() {
+        manualPairExpanded = !manualPairExpanded
+        manualPairBody.visibility = if (manualPairExpanded) View.VISIBLE else View.GONE
+        updateManualPairHeader()
+    }
+
+    private fun updateManualPairHeader() {
+        val arrow = if (manualPairExpanded) "▾" else "▸"
+        manualPairToggle.text = "手动粘贴配对码  $arrow"
+        manualPairToggle.contentDescription = "手动粘贴配对码，${if (manualPairExpanded) "已展开" else "已收起"}"
     }
 
     internal fun onQrScanResult(rawTicket: String?) {
@@ -521,14 +557,14 @@ internal class AbelWorkTunnelDialog(
         }.apply {
             isEnabled = idle && state.nativeBackendReady
         }
-        val revoke = actionButton(AbelWorkTunnelCopy.REVOKE_ACTION, Role.DANGER_ACTION) {
+        val unpairButton = actionButton(AbelWorkTunnelCopy.REVOKE_ACTION, Role.SECONDARY_ACTION) {
             controller.revokeHost(host.hostNodeId)
         }.apply {
             isEnabled = idle
         }
         actions.addView(probe, LinearLayout.LayoutParams(0, -2, 1f))
         actions.addView(
-            revoke,
+            unpairButton,
             LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) },
         )
         val row = column().apply {
@@ -538,6 +574,18 @@ internal class AbelWorkTunnelDialog(
             addView(actions, spaced(8))
         }
         MarsLegacyPanelStyler.apply(row, palette)
+        unpairButton.setTextColor(if (unpairButton.isEnabled) palette.inkDanger else palette.disabledText)
+        val unpairBg = MarsLegacyPanelStyler.rounded(
+            activity,
+            if (unpairButton.isEnabled) palette.surfaceContainer else palette.disabledFill,
+            if (unpairButton.isEnabled) palette.borderSubtle else palette.disabledBorder,
+            12,
+        )
+        unpairButton.background = if (unpairButton.isEnabled) {
+            MarsLegacyPanelStyler.ripple(palette, unpairBg)
+        } else {
+            unpairBg
+        }
         row.background = MarsLegacyPanelStyler.rounded(
             activity,
             palette.surfaceContainer,
@@ -596,14 +644,18 @@ internal class AbelWorkTunnelDialog(
         estopButton.visibility = if (hosts.isEmpty()) View.GONE else View.VISIBLE
         estopButton.isEnabled = idle && state.nativeBackendReady
         val desktopEyeHostId = currentActiveHostId()
-        desktopEyeButton.isEnabled = idle && state.nativeBackendReady && desktopEyeHostId != null
+        val desktopEyeVisible = hosts.isNotEmpty()
+        desktopEyeButton.visibility = if (desktopEyeVisible) View.VISIBLE else View.GONE
+        desktopEyeButton.isEnabled = desktopEyeVisible && idle && state.nativeBackendReady && desktopEyeHostId != null
         val desktopEyeHint = when {
+            !desktopEyeVisible -> ""
             desktopEyeHostId == null -> AbelDesktopEyeCopy.NO_HOST_HINT
             !state.nativeBackendReady -> AbelDesktopEyeCopy.BACKEND_NOT_READY_HINT
             else -> ""
         }
         desktopEyeHintText.text = desktopEyeHint
-        desktopEyeHintText.visibility = if (desktopEyeHint.isBlank()) View.GONE else View.VISIBLE
+        desktopEyeHintText.visibility = if (desktopEyeVisible && desktopEyeHint.isNotBlank()) View.VISIBLE else View.GONE
+        bottomGuideText.visibility = if (hosts.isEmpty()) View.GONE else View.VISIBLE
         renderJobs(controller.hostJobUiController.state)
     }
 

@@ -323,6 +323,7 @@ internal class RuntimeFeatureAssembler(
             ensurePosixWorkspaceRoot = { remoteProjectRuntime.ensurePosixWorkspaceRoot() },
             modelPoolProvider = { coreProvider().serviceRegistry.loadModelPool() },
             modelPoolRouter = coreProvider().serviceRegistry.modelPoolRouter,
+            agentHookRegistry = coreProvider().serviceRegistry.agentHookRegistry,
         )
     }
     val workstationRuntime: WorkstationRuntimeModule get() = workstationRuntimeLazy.value

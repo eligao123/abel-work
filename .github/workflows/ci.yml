@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   rust-tests:
-    name: Rust tests (abel-hostd / abel-tunnel-jni)
+    name: Rust tests (abel-hostd / abel-tunnel-jni / abel-embed-jni)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -31,8 +31,72 @@ jobs:
       - name: Test abel-hostd (iroh-transport)
         run: cargo test --manifest-path abel-hostd/Cargo.toml --features iroh-transport
 
+      - name: Test abel-hostd (full features)
+        run: cargo test --manifest-path abel-hostd/Cargo.toml --features iroh-transport,llm-proxy,agent-sandbox
+
       - name: Test abel-tunnel-jni
         run: cargo test --manifest-path abel-tunnel-jni/Cargo.toml
+
+      - name: Test abel-embed-jni
+        run: cargo test --manifest-path abel-embed-jni/Cargo.toml
+
+  abel-llm-jni-tests:
+    name: abel-llm-jni host C++ unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y cmake ninja-build
+          fi
+
+      - name: Load pinned llama.cpp metadata
+        id: llama_pin
+        run: |
+          set -euo pipefail
+          source abel-llm-jni/PINNED_LLAMA_CPP.env
+          echo "tag=${LLAMA_CPP_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=${LLAMA_CPP_TARBALL_SHA256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache pinned llama.cpp source
+        id: llama_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llama-cpp-${{ steps.llama_pin.outputs.tag }}
+          key: llama-cpp-${{ steps.llama_pin.outputs.tag }}-${{ steps.llama_pin.outputs.sha256 }}
+
+      - name: Fetch and verify pinned llama.cpp
+        if: steps.llama_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          source abel-llm-jni/PINNED_LLAMA_CPP.env
+          tarball="${RUNNER_TEMP}/llama-${LLAMA_CPP_TAG}.tar.gz"
+          dest="${RUNNER_TEMP}/llama-cpp-${LLAMA_CPP_TAG}"
+          curl -fSL --retry 3 \
+            "https://github.com/ggml-org/llama.cpp/archive/refs/tags/${LLAMA_CPP_TAG}.tar.gz" \
+            -o "${tarball}"
+          echo "${LLAMA_CPP_TARBALL_SHA256}  ${tarball}" | sha256sum -c -
+          rm -rf "${dest}"
+          mkdir -p "${dest}"
+          tar -xzf "${tarball}" --strip-components=1 -C "${dest}"
+          rm -f "${tarball}"
+
+      - name: Build and run abel_llm_core_test
+        run: |
+          set -euo pipefail
+          source abel-llm-jni/PINNED_LLAMA_CPP.env
+          cmake -G Ninja -S abel-llm-jni -B "${RUNNER_TEMP}/abel-llm-host-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_CPP_DIR="${RUNNER_TEMP}/llama-cpp-${LLAMA_CPP_TAG}" \
+            -DABEL_BUILD_JNI=OFF \
+            -DABEL_BUILD_HOST_TESTS=ON
+          cmake --build "${RUNNER_TEMP}/abel-llm-host-build" --target abel_llm_core_test -j "$(nproc)"
+          "${RUNNER_TEMP}/abel-llm-host-build/abel_llm_core_test"
 
   desktop-eye-tests:
     name: DesktopEye Python tests

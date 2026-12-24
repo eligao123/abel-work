@@ -50,6 +50,11 @@ EMBEDDING_TIMEOUT_DEFAULT_MS = 2000
 EMBEDDING_TIMEOUT_MIN_MS = 200
 EMBEDDING_TIMEOUT_MAX_MS = 5000
 DB_FILE_NAME = "local_rag.db"
+PRIVACY_SCOPE_STANDARD = "standard"
+PRIVACY_SCOPE_LOCAL_ONLY = "local_only"
+PRIVACY_SCOPES = (PRIVACY_SCOPE_STANDARD, PRIVACY_SCOPE_LOCAL_ONLY)
+LOCAL_ONLY_SENTINEL = ".abel-local-only"
+LOCAL_ONLY_SCOPE_MARKER = "abel:scope=local_only"
 
 DENY_DIR_NAMES = {
     ".git",
@@ -498,6 +503,46 @@ def _fts_table_exists(conn):
     return row is not None
 
 
+def _table_has_column(conn, table_name, column_name):
+    rows = conn.execute("PRAGMA table_info(%s)" % table_name).fetchall()
+    return any(row[1] == column_name for row in rows)
+
+
+def _ensure_privacy_scope_columns(conn):
+    for table_name in ("rag_files", "rag_chunks"):
+        if not _table_has_column(conn, table_name, "privacy_scope"):
+            conn.execute(
+                "ALTER TABLE %s ADD COLUMN privacy_scope TEXT NOT NULL DEFAULT 'standard'"
+                % table_name
+            )
+
+
+def _has_local_only_sentinel(root_path, rel_path):
+    parts = rel_path.split("/")[:-1]
+    current = os.path.join(root_path, *parts) if parts else root_path
+    root_norm = os.path.normpath(root_path)
+    while True:
+        current_norm = os.path.normpath(current)
+        try:
+            if os.path.commonpath([root_norm, current_norm]) != root_norm:
+                return False
+        except ValueError:
+            return False
+        sentinel = os.path.join(current_norm, LOCAL_ONLY_SENTINEL)
+        try:
+            sentinel_meta = os.lstat(sentinel)
+            if stat.S_ISREG(sentinel_meta.st_mode):
+                return True
+        except OSError:
+            pass
+        if current_norm == root_norm:
+            return False
+        parent = os.path.dirname(current_norm)
+        if parent == current_norm:
+            return False
+        current = parent
+
+
 def _init_schema(conn, allow_fts5):
     conn.executescript(
         """
@@ -508,6 +553,7 @@ def _init_schema(conn, allow_fts5):
             size_bytes INTEGER NOT NULL,
             content_sha256 TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
+            privacy_scope TEXT NOT NULL DEFAULT 'standard',
             PRIMARY KEY (root_path, rel_path)
         );
         CREATE TABLE IF NOT EXISTS rag_chunks (
@@ -521,10 +567,9 @@ def _init_schema(conn, allow_fts5):
             redacted_text TEXT NOT NULL,
             cjk_tokens TEXT NOT NULL,
             content_hash TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            privacy_scope TEXT NOT NULL DEFAULT 'standard'
         );
-        CREATE INDEX IF NOT EXISTS idx_local_rag_chunks_file
-            ON rag_chunks(root_path, rel_path);
         CREATE TABLE IF NOT EXISTS rag_embeddings (
             chunk_key TEXT NOT NULL,
             model_id TEXT NOT NULL,
@@ -535,6 +580,15 @@ def _init_schema(conn, allow_fts5):
             PRIMARY KEY (chunk_key, model_id, dim)
         );
         """
+    )
+    _ensure_privacy_scope_columns(conn)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_local_rag_chunks_file "
+        "ON rag_chunks(root_path, rel_path)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_local_rag_chunks_privacy "
+        "ON rag_chunks(privacy_scope)"
     )
     fts_available = _probe_fts5(conn, allow_fts5)
     if fts_available:
@@ -672,7 +726,9 @@ def _decode_cursor(raw_cursor):
     return (data["root"], data["path"])
 
 
-def _filter_sql(roots_filter, path_prefix, alias="c"):
+def _filter_sql(
+    roots_filter, path_prefix, alias="c", include_local_only=False, privacy_filter_supported=True
+):
     clauses = []
     args = []
     if roots_filter:
@@ -682,6 +738,8 @@ def _filter_sql(roots_filter, path_prefix, alias="c"):
     if path_prefix:
         clauses.append("%s.rel_path LIKE ? ESCAPE '\\'" % alias)
         args.append(_escaped_like(path_prefix) + "%")
+    if not include_local_only and privacy_filter_supported:
+        clauses.append("%s.privacy_scope = 'standard'" % alias)
     if clauses:
         return " AND " + " AND ".join(clauses), args
     return "", args
@@ -884,7 +942,9 @@ def _dot_product(left, right):
     return sum(a * b for a, b in zip(left, right))
 
 
-def _lexical_search(conn, query, top_k, roots_filter, path_prefix, fts_available):
+def _lexical_search(
+    conn, query, top_k, roots_filter, path_prefix, fts_available, include_local_only=False
+):
     tokens = tokenize(query, MAX_QUERY_TOKENS)
     lexical_engine = "FTS5" if fts_available else "FALLBACK_LIKE"
     if not tokens:
@@ -892,15 +952,24 @@ def _lexical_search(conn, query, top_k, roots_filter, path_prefix, fts_available
     candidate_limit = max(20, min(200, top_k * 6))
     if not (fts_available and _fts_table_exists(conn)):
         lexical_engine = "FALLBACK_LIKE"
+    has_privacy = _table_has_column(conn, "rag_chunks", "privacy_scope")
+    privacy_select = "c.privacy_scope" if has_privacy else "'standard'"
     if fts_available and _fts_table_exists(conn):
         match_expression = " OR ".join(
             '"' + token.replace('"', '""') + '"' for token in tokens
         )
-        filter_sql, filter_args = _filter_sql(roots_filter, path_prefix, "c")
+        filter_sql, filter_args = _filter_sql(
+            roots_filter,
+            path_prefix,
+            "c",
+            include_local_only=include_local_only,
+            privacy_filter_supported=has_privacy,
+        )
         sql = (
             "SELECT c.chunk_key, c.root_path, c.rel_path, c.chunk_index, "
             "c.title_or_path, c.start_line, c.end_line, c.redacted_text, "
-            "c.content_hash, c.cjk_tokens, bm25(rag_chunks_fts) AS lexical_bm25 "
+            "c.content_hash, c.cjk_tokens, " + privacy_select + " AS privacy_scope, "
+            "bm25(rag_chunks_fts) AS lexical_bm25 "
             "FROM rag_chunks_fts JOIN rag_chunks c ON c.chunk_key = rag_chunks_fts.chunk_key "
             "WHERE rag_chunks_fts MATCH ?" + filter_sql + " "
             "ORDER BY lexical_bm25 ASC, c.chunk_key ASC LIMIT ?"
@@ -924,6 +993,8 @@ def _lexical_search(conn, query, top_k, roots_filter, path_prefix, fts_available
                         "start_line": int(row["start_line"]),
                         "end_line": int(row["end_line"]),
                         "redacted_text": row["redacted_text"],
+                        "content_hash": row["content_hash"],
+                        "privacy_scope": row["privacy_scope"] or PRIVACY_SCOPE_STANDARD,
                         "score": base_score + path_bonus,
                         "engine": "FTS5",
                     }
@@ -932,12 +1003,18 @@ def _lexical_search(conn, query, top_k, roots_filter, path_prefix, fts_available
             return hits[:candidate_limit], "FTS5"
         except sqlite3.Error:
             lexical_engine = "FALLBACK_LIKE"
-    filter_sql, filter_args = _filter_sql(roots_filter, path_prefix, "c")
+    filter_sql, filter_args = _filter_sql(
+        roots_filter,
+        path_prefix,
+        "c",
+        include_local_only=include_local_only,
+        privacy_filter_supported=has_privacy,
+    )
     sql = (
         "SELECT c.chunk_key, c.root_path, c.rel_path, c.chunk_index, "
         "c.title_or_path, c.start_line, c.end_line, c.redacted_text, "
-        "c.content_hash, c.cjk_tokens FROM rag_chunks c WHERE 1 = 1"
-        + filter_sql
+        "c.content_hash, c.cjk_tokens, " + privacy_select + " AS privacy_scope "
+        "FROM rag_chunks c WHERE 1 = 1" + filter_sql
     )
     rows = conn.execute(sql, filter_args).fetchall()
     hits = []
@@ -964,6 +1041,8 @@ def _lexical_search(conn, query, top_k, roots_filter, path_prefix, fts_available
                 "start_line": int(row["start_line"]),
                 "end_line": int(row["end_line"]),
                 "redacted_text": row["redacted_text"],
+                "content_hash": row["content_hash"],
+                "privacy_scope": row["privacy_scope"] or PRIVACY_SCOPE_STANDARD,
                 "score": score,
                 "engine": "FALLBACK_LIKE",
             }
@@ -972,12 +1051,30 @@ def _lexical_search(conn, query, top_k, roots_filter, path_prefix, fts_available
     return hits[:candidate_limit], "FALLBACK_LIKE"
 
 
-def _vector_search(conn, model_id, dim, query_vector, top_k, roots_filter, path_prefix):
-    filter_sql, filter_args = _filter_sql(roots_filter, path_prefix, "c")
+def _vector_search(
+    conn,
+    model_id,
+    dim,
+    query_vector,
+    top_k,
+    roots_filter,
+    path_prefix,
+    include_local_only=False,
+):
+    has_privacy = _table_has_column(conn, "rag_chunks", "privacy_scope")
+    privacy_select = "c.privacy_scope" if has_privacy else "'standard'"
+    filter_sql, filter_args = _filter_sql(
+        roots_filter,
+        path_prefix,
+        "c",
+        include_local_only=include_local_only,
+        privacy_filter_supported=has_privacy,
+    )
     sql = (
         "SELECT c.chunk_key, c.root_path, c.rel_path, c.chunk_index, "
         "c.title_or_path, c.start_line, c.end_line, c.redacted_text, "
-        "c.content_hash, c.cjk_tokens, e.vec_blob, e.dim "
+        "c.content_hash, c.cjk_tokens, " + privacy_select + " AS privacy_scope, "
+        "e.vec_blob, e.dim "
         "FROM rag_embeddings e JOIN rag_chunks c ON c.chunk_key = e.chunk_key "
         "WHERE e.model_id = ? AND e.dim = ?" + filter_sql
     )
@@ -1001,6 +1098,8 @@ def _vector_search(conn, model_id, dim, query_vector, top_k, roots_filter, path_
                 "start_line": int(row["start_line"]),
                 "end_line": int(row["end_line"]),
                 "redacted_text": row["redacted_text"],
+                "content_hash": row["content_hash"],
+                "privacy_scope": row["privacy_scope"] or PRIVACY_SCOPE_STANDARD,
                 "score": score,
                 "engine": "HYBRID",
             }
@@ -1019,7 +1118,8 @@ def _snippet_of(text):
 def _to_public_hit(hit):
     line_start = int(hit["start_line"])
     line_end = int(hit["end_line"])
-    return {
+    privacy_scope = hit.get("privacy_scope") or PRIVACY_SCOPE_STANDARD
+    public_hit = {
         "source": "host_local_rag",
         "source_type": "HOST_FILE",
         "doc_id": hit["rel_path"],
@@ -1027,6 +1127,44 @@ def _to_public_hit(hit):
         "snippet": _snippet_of(hit["redacted_text"]),
         "score": round(float(hit["score"]), 8),
         "engine": hit["engine"],
+        "privacy_scope": privacy_scope,
+    }
+    if privacy_scope == PRIVACY_SCOPE_LOCAL_ONLY:
+        public_hit["scope_marker"] = LOCAL_ONLY_SCOPE_MARKER
+    return public_hit
+
+
+def _build_search_payload(
+    status,
+    mode,
+    effect_tier,
+    engine,
+    degraded_reason,
+    hits,
+):
+    public_hits = [_to_public_hit(hit) for hit in hits]
+    taint_chunks = []
+    for hit in hits:
+        if (hit.get("privacy_scope") or PRIVACY_SCOPE_STANDARD) != PRIVACY_SCOPE_LOCAL_ONLY:
+            continue
+        taint_chunks.append(
+            {
+                "doc_hash": hit.get("content_hash") or "",
+                "rel_path": hit.get("rel_path") or "",
+                "text": _snippet_of(hit.get("redacted_text") or ""),
+            }
+        )
+    return {
+        "status": status,
+        "mode": mode,
+        "effect_tier": effect_tier,
+        "engine": engine,
+        "degraded_reason": degraded_reason,
+        "truncated": False,
+        "hit_count": len(public_hits),
+        "hits": public_hits,
+        "contains_local_only": bool(taint_chunks),
+        "local_only_taint_chunks": taint_chunks,
     }
 
 
@@ -1056,6 +1194,17 @@ def _resolve_data_dir(data_dir):
 
 
 def _handle_index(conn, db_path, data, allow_fts5):
+    requested_scope = data.get("privacy_scope")
+    if requested_scope is None:
+        requested_scope = PRIVACY_SCOPE_STANDARD
+    if (
+        not isinstance(requested_scope, str)
+        or requested_scope not in PRIVACY_SCOPES
+    ):
+        raise RequestError(
+            "INVALID_ARGUMENT",
+            "privacy_scope must be one of standard, local_only",
+        )
     if not isinstance(data.get("roots"), list):
         raise RequestError("INVALID_ARGUMENT", "roots must be a non-empty list of directory strings")
     roots = _normalize_roots(data.get("roots"))
@@ -1077,6 +1226,7 @@ def _handle_index(conn, db_path, data, allow_fts5):
     skipped_files = 0
     denied_files = 0
     indexed_chunks = 0
+    local_only_files = 0
     pending_embeddings = []
     last_key = cursor_key
     examined = 0
@@ -1133,8 +1283,13 @@ def _handle_index(conn, db_path, data, allow_fts5):
             continue
         mtime_ns = int(metadata.st_mtime_ns)
         size_bytes = len(raw_bytes)
+        effective_scope = requested_scope
+        if _has_local_only_sentinel(root_path, rel_path):
+            effective_scope = PRIVACY_SCOPE_LOCAL_ONLY
+        if effective_scope == PRIVACY_SCOPE_LOCAL_ONLY:
+            local_only_files += 1
         existing = conn.execute(
-            "SELECT mtime_ns, size_bytes, content_sha256 FROM rag_files "
+            "SELECT mtime_ns, size_bytes, content_sha256, privacy_scope FROM rag_files "
             "WHERE root_path = ? AND rel_path = ?",
             (root_path, rel_path),
         ).fetchone()
@@ -1142,6 +1297,7 @@ def _handle_index(conn, db_path, data, allow_fts5):
             existing is not None
             and int(existing["mtime_ns"]) == mtime_ns
             and int(existing["size_bytes"]) == size_bytes
+            and (existing["privacy_scope"] or PRIVACY_SCOPE_STANDARD) == effective_scope
         ):
             skipped_files += 1
             continue
@@ -1149,12 +1305,20 @@ def _handle_index(conn, db_path, data, allow_fts5):
         now_ms = _now_ms()
         if existing is not None and existing["content_sha256"] == file_hash:
             conn.execute(
-                "UPDATE rag_files SET mtime_ns = ?, size_bytes = ?, updated_at = ? "
+                "UPDATE rag_files SET mtime_ns = ?, size_bytes = ?, privacy_scope = ?, "
+                "updated_at = ? WHERE root_path = ? AND rel_path = ?",
+                (mtime_ns, size_bytes, effective_scope, now_ms, root_path, rel_path),
+            )
+            conn.execute(
+                "UPDATE rag_chunks SET privacy_scope = ?, updated_at = ? "
                 "WHERE root_path = ? AND rel_path = ?",
-                (mtime_ns, size_bytes, now_ms, root_path, rel_path),
+                (effective_scope, now_ms, root_path, rel_path),
             )
             conn.commit()
-            skipped_files += 1
+            if (existing["privacy_scope"] or PRIVACY_SCOPE_STANDARD) != effective_scope:
+                processed_files += 1
+            else:
+                skipped_files += 1
             continue
         old_keys = [
             row["chunk_key"]
@@ -1192,6 +1356,7 @@ def _handle_index(conn, db_path, data, allow_fts5):
                     tokens,
                     content_hash,
                     now_ms,
+                    effective_scope,
                 )
             )
             pending_embeddings.append((chunk_key, content_hash, clean))
@@ -1199,7 +1364,8 @@ def _handle_index(conn, db_path, data, allow_fts5):
         conn.executemany(
             "INSERT INTO rag_chunks(chunk_key, root_path, rel_path, chunk_index, "
             "title_or_path, start_line, end_line, redacted_text, cjk_tokens, "
-            "content_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "content_hash, updated_at, privacy_scope) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             new_chunks,
         )
         if fts_available and _fts_table_exists(conn):
@@ -1210,11 +1376,20 @@ def _handle_index(conn, db_path, data, allow_fts5):
             )
         conn.execute(
             "INSERT INTO rag_files(root_path, rel_path, mtime_ns, size_bytes, "
-            "content_sha256, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "content_sha256, updated_at, privacy_scope) VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(root_path, rel_path) DO UPDATE SET "
             "mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, "
-            "content_sha256 = excluded.content_sha256, updated_at = excluded.updated_at",
-            (root_path, rel_path, mtime_ns, size_bytes, file_hash, now_ms),
+            "content_sha256 = excluded.content_sha256, updated_at = excluded.updated_at, "
+            "privacy_scope = excluded.privacy_scope",
+            (
+                root_path,
+                rel_path,
+                mtime_ns,
+                size_bytes,
+                file_hash,
+                now_ms,
+                effective_scope,
+            ),
         )
         conn.commit()
         processed_files += 1
@@ -1280,6 +1455,7 @@ def _handle_index(conn, db_path, data, allow_fts5):
         "skipped_files": skipped_files,
         "denied_files": denied_files,
         "indexed_chunks": indexed_chunks,
+        "local_only_files": local_only_files,
         "embedded_chunks": embedded_chunks,
         "pruned_files": pruned_files,
         "elapsed_ms": elapsed_ms,
@@ -1289,6 +1465,13 @@ def _handle_index(conn, db_path, data, allow_fts5):
 
 
 def _handle_search(conn, data, allow_fts5):
+    raw_include = data.get("include_local_only", False)
+    if raw_include is None:
+        include_local_only = False
+    elif isinstance(raw_include, bool):
+        include_local_only = raw_include
+    else:
+        raise RequestError("INVALID_ARGUMENT", "include_local_only must be a boolean")
     query = data.get("query")
     if not isinstance(query, str) or not query.strip():
         raise RequestError("INVALID_ARGUMENT", "query must be a non-empty string")
@@ -1304,34 +1487,36 @@ def _handle_search(conn, data, allow_fts5):
     path_prefix = _normalize_prefix(data.get("path_prefix"))
     fts_available = _probe_fts5(conn, allow_fts5)
     lexical_hits, lexical_engine = _lexical_search(
-        conn, query, top_k, roots_filter, path_prefix, fts_available
+        conn,
+        query,
+        top_k,
+        roots_filter,
+        path_prefix,
+        fts_available,
+        include_local_only=include_local_only,
     )
     embed_config, degraded_reason = _embedding_config(data.get("embedding"))
     if embed_config is None:
-        return {
-            "status": "ok",
-            "mode": "search",
-            "effect_tier": MODE_TIERS["search"],
-            "engine": lexical_engine,
-            "degraded_reason": degraded_reason,
-            "truncated": False,
-            "hit_count": len(lexical_hits[:top_k]),
-            "hits": [_to_public_hit(hit) for hit in lexical_hits[:top_k]],
-        }
+        return _build_search_payload(
+            "ok",
+            "search",
+            MODE_TIERS["search"],
+            lexical_engine,
+            degraded_reason,
+            lexical_hits[:top_k],
+        )
     vectors, embed_error = _request_embeddings(
         embed_config, [redact_text(query)]
     )
     if embed_error is not None:
-        return {
-            "status": "ok",
-            "mode": "search",
-            "effect_tier": MODE_TIERS["search"],
-            "engine": lexical_engine,
-            "degraded_reason": embed_error,
-            "truncated": False,
-            "hit_count": len(lexical_hits[:top_k]),
-            "hits": [_to_public_hit(hit) for hit in lexical_hits[:top_k]],
-        }
+        return _build_search_payload(
+            "ok",
+            "search",
+            MODE_TIERS["search"],
+            lexical_engine,
+            embed_error,
+            lexical_hits[:top_k],
+        )
     query_vector = vectors[0]
     vector_hits = _vector_search(
         conn,
@@ -1341,29 +1526,26 @@ def _handle_search(conn, data, allow_fts5):
         top_k,
         roots_filter,
         path_prefix,
+        include_local_only=include_local_only,
     )
     if not vector_hits:
-        return {
-            "status": "ok",
-            "mode": "search",
-            "effect_tier": MODE_TIERS["search"],
-            "engine": lexical_engine,
-            "degraded_reason": "no_vector_candidates",
-            "truncated": False,
-            "hit_count": len(lexical_hits[:top_k]),
-            "hits": [_to_public_hit(hit) for hit in lexical_hits[:top_k]],
-        }
+        return _build_search_payload(
+            "ok",
+            "search",
+            MODE_TIERS["search"],
+            lexical_engine,
+            "no_vector_candidates",
+            lexical_hits[:top_k],
+        )
     fused = _rrf_fuse(lexical_hits, vector_hits, top_k)
-    return {
-        "status": "ok",
-        "mode": "search",
-        "effect_tier": MODE_TIERS["search"],
-        "engine": "HYBRID",
-        "degraded_reason": None,
-        "truncated": False,
-        "hit_count": len(fused),
-        "hits": [_to_public_hit(hit) for hit in fused],
-    }
+    return _build_search_payload(
+        "ok",
+        "search",
+        MODE_TIERS["search"],
+        "HYBRID",
+        None,
+        fused,
+    )
 
 
 def _handle_status(conn, db_path, allow_fts5):
@@ -1376,6 +1558,20 @@ def _handle_status(conn, db_path, allow_fts5):
     ]
     file_count = conn.execute("SELECT COUNT(*) FROM rag_files").fetchone()[0]
     chunk_count = conn.execute("SELECT COUNT(*) FROM rag_chunks").fetchone()[0]
+    if _table_has_column(conn, "rag_files", "privacy_scope"):
+        local_only_file_count = conn.execute(
+            "SELECT COUNT(*) FROM rag_files WHERE privacy_scope = ?",
+            (PRIVACY_SCOPE_LOCAL_ONLY,),
+        ).fetchone()[0]
+    else:
+        local_only_file_count = 0
+    if _table_has_column(conn, "rag_chunks", "privacy_scope"):
+        local_only_chunk_count = conn.execute(
+            "SELECT COUNT(*) FROM rag_chunks WHERE privacy_scope = ?",
+            (PRIVACY_SCOPE_LOCAL_ONLY,),
+        ).fetchone()[0]
+    else:
+        local_only_chunk_count = 0
     embedding_rows = conn.execute(
         "SELECT model_id, dim, COUNT(*) AS count FROM rag_embeddings "
         "GROUP BY model_id, dim ORDER BY model_id, dim"
@@ -1399,6 +1595,8 @@ def _handle_status(conn, db_path, allow_fts5):
         "indexed_roots": indexed_roots,
         "file_count": int(file_count),
         "chunk_count": int(chunk_count),
+        "local_only_file_count": int(local_only_file_count),
+        "local_only_chunk_count": int(local_only_chunk_count),
         "embedding_models": embedding_models,
     }
 
@@ -1499,12 +1697,14 @@ def handle_request(data, data_dir=None, allow_fts5=True):
         if writable or not db_existed:
             _init_schema(conn, allow_fts5)
         if mode == "index":
-            return _handle_index(conn, db_path, data, allow_fts5)
-        if mode == "search":
-            return _handle_search(conn, data, allow_fts5)
-        if mode == "status":
-            return _handle_status(conn, db_path, allow_fts5)
-        return _handle_clear(conn, db_path, data, allow_fts5)
+            result = _handle_index(conn, db_path, data, allow_fts5)
+        elif mode == "search":
+            result = _handle_search(conn, data, allow_fts5)
+        elif mode == "status":
+            result = _handle_status(conn, db_path, allow_fts5)
+        else:
+            result = _handle_clear(conn, db_path, data, allow_fts5)
+        return _fit_response_to_budget(result)
     except RequestError as error:
         return _error_response(error.code, error.message, mode)
     except sqlite3.Error:
@@ -1524,6 +1724,16 @@ def _fit_response_to_budget(payload):
         return payload
     trimmed = dict(payload)
     trimmed["truncated"] = True
+    taint = trimmed.get("local_only_taint_chunks")
+    if isinstance(taint, list):
+        trimmed_taint = [dict(item) for item in taint if isinstance(item, dict)]
+        trimmed["local_only_taint_chunks"] = trimmed_taint
+        for limit in (240, 120, 64, 32, 16, 8, 4, 0):
+            for item in trimmed_taint:
+                if isinstance(item.get("text"), str):
+                    item["text"] = item["text"][:limit]
+            if len(_serialize(trimmed)) < MAX_RESPONSE_BYTES:
+                return trimmed
     hits = trimmed.get("hits")
     if isinstance(hits, list):
         trimmed_hits = [dict(hit) for hit in hits if isinstance(hit, dict)]
@@ -1538,6 +1748,13 @@ def _fit_response_to_budget(payload):
             if len(_serialize(trimmed)) < MAX_RESPONSE_BYTES:
                 return trimmed
         trimmed["hit_count"] = len(trimmed_hits)
+    trimmed_taint = trimmed.get("local_only_taint_chunks")
+    if isinstance(trimmed_taint, list):
+        while (
+            len(_serialize(trimmed)) >= MAX_RESPONSE_BYTES
+            and len(trimmed_taint) > 1
+        ):
+            trimmed_taint.pop()
     if len(_serialize(trimmed)) >= MAX_RESPONSE_BYTES:
         return {
             "status": trimmed.get("status", "ok"),

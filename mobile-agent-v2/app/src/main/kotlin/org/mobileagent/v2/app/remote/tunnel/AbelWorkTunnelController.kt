@@ -3,11 +3,14 @@ package org.mobileagent.v2.app.remote.tunnel
 import android.content.Context
 import android.os.Build
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 internal enum class AbelWorkTunnelBusyAction { IDLE, PAIRING, PROBING, REVOKING }
 
@@ -76,9 +79,23 @@ internal class AbelWorkTunnelController(
     private val pendingStoreNotice: String? = null,
     injectedExtensionClient: AbelHostExtensionClient? = null,
     injectedDesktopEyeController: AbelDesktopEyeController? = null,
+    private val approvalSigner: ApprovalSignatureProvider? = null,
 ) : AutoCloseable {
     private val lock = Any()
     private val listeners = CopyOnWriteArrayList<(AbelWorkTunnelUiState) -> Unit>()
+    private val planLock = Any()
+    private val planListeners = CopyOnWriteArrayList<(HostPlanProgressUiState) -> Unit>()
+    private val planGeneration = AtomicLong(0L)
+    private val planCancelSignal = AtomicReference<AtomicBoolean?>(null)
+    @Volatile private var planStreamThread: Thread? = null
+    @Volatile private var planStateValue: HostPlanProgressUiState = HostPlanProgressUiState()
+    @Volatile private var planCardVisible: Boolean = false
+    @Volatile private var lastPlanGoal: String? = null
+    @Volatile private var lastPlanMode: String = "standard"
+    @Volatile private var lastPlanIncludeLocalOnly: Boolean = false
+    private val resolvedApprovalSigner: ApprovalSignatureProvider by lazy {
+        approvalSigner ?: AndroidStrongBoxApprovalSigner()
+    }
     private val requestSequence = AtomicLong(0L)
     private val diagnosticDeduper = AbelTunnelDiagnosticDeduper(nowMs = nowMs)
     private val client = AbelTunnelClient(
@@ -172,6 +189,23 @@ internal class AbelWorkTunnelController(
 
     val state: AbelWorkTunnelUiState get() = stateValue
 
+    /** Monotonic host plan progress state; starts in card EMPTY state and is updated by `plan.event`. */
+    val hostPlanState: HostPlanProgressUiState get() = planStateValue
+
+    /** False until a plan is requested or fails; cleared by cancel/dismiss/clean completion. */
+    val hostPlanVisible: Boolean get() = planCardVisible
+
+    fun hasPairedHostForPlanning(): Boolean =
+        runCatching { pairedHostStore.listAuthorized().isNotEmpty() }.getOrDefault(false)
+
+    fun addHostPlanListener(listener: (HostPlanProgressUiState) -> Unit) {
+        planListeners.addIfAbsent(listener)
+    }
+
+    fun removeHostPlanListener(listener: (HostPlanProgressUiState) -> Unit) {
+        planListeners.remove(listener)
+    }
+
     fun addListener(listener: (AbelWorkTunnelUiState) -> Unit) {
         listeners.addIfAbsent(listener)
     }
@@ -247,10 +281,15 @@ internal class AbelWorkTunnelController(
                 )
             }
             val label = AbelWorkTunnelCopy.sanitizeDeviceLabel(deviceLabel).ifBlank { defaultDeviceLabel }
+            val pairingPubkey = resolveApprovalSignerPublicKey()
             val result = try {
                 // `label` identifies this phone to the computer; the computer's own
                 // display name comes from host_label with a neutral fallback.
-                client.pair(ticket, deviceLabel = label)
+                client.pair(
+                    ticket = ticket,
+                    deviceLabel = label,
+                    strongboxPubkeySpkiB64 = pairingPubkey,
+                )
             } catch (e: AbelTunnelException) {
                 val code = safeErrorCode(e.errorCode, AbelTunnelErrors.TRANSPORT_UNAVAILABLE)
                 return@submitOperation OperationOutcome(
@@ -566,7 +605,440 @@ internal class AbelWorkTunnelController(
             )
         }
 
+    fun startHostPlan(
+        goal: String,
+        mode: String = "standard",
+        includeLocalOnly: Boolean = false,
+    ): Boolean {
+        val safeGoal = goal.trim()
+        if (safeGoal.isEmpty() || closed) return false
+        val normalizedMode = mode.trim().lowercase().takeIf { it == "standard" || it == "deep" }
+            ?: return false
+        val generation = planGeneration.incrementAndGet()
+        cancelPlanStreamOnly()
+        val loading = synchronized(planLock) {
+            lastPlanGoal = safeGoal
+            lastPlanMode = normalizedMode
+            lastPlanIncludeLocalOnly = includeLocalOnly
+            HostPlanProgressUiState(
+                stage = PlanStage.SCOUTING,
+                detail = "正在连接电脑并启动规划…",
+            ).also {
+                planStateValue = it
+                planCardVisible = true
+            }
+        }
+        deliverHostPlanState(loading)
+        return schedulePlanWork(generation) {
+            runHostPlanStart(generation, safeGoal, normalizedMode, includeLocalOnly, null)
+        }
+    }
+
+    fun cancelHostPlan(): Boolean {
+        if (closed) return false
+        planGeneration.incrementAndGet()
+        cancelPlanStreamOnly()
+        clearHostPlanState()
+        return true
+    }
+
+    fun dismissHostPlan(): Boolean = cancelHostPlan()
+
+    fun retryLocalHostPlan(): Boolean {
+        val goal = lastPlanGoal?.takeIf { it.isNotBlank() } ?: return false
+        return startHostPlan(goal, lastPlanMode, includeLocalOnly = true)
+    }
+
+    fun startCleanHostPlan(): Boolean {
+        val goal = lastPlanGoal?.takeIf { it.isNotBlank() }
+        if (goal == null) {
+            clearHostPlanState()
+            return true
+        }
+        val generation = planGeneration.incrementAndGet()
+        cancelPlanStreamOnly()
+        val loading = synchronized(planLock) {
+            HostPlanProgressUiState(
+                stage = PlanStage.SCOUTING,
+                detail = "正在另开干净会话并启动规划…",
+            ).also {
+                planStateValue = it
+                planCardVisible = true
+            }
+        }
+        deliverHostPlanState(loading)
+        return schedulePlanWork(generation) {
+            runHostPlanStart(generation, goal, lastPlanMode, lastPlanIncludeLocalOnly, null)
+        }
+    }
+
+    fun decideHostPlan(decision: String): Boolean {
+        val normalized = decision.trim().lowercase()
+        if (normalized != "approve" && normalized != "deny") return false
+        val generation = planGeneration.get()
+        var expiredState: HostPlanProgressUiState? = null
+        var submittingState: HostPlanProgressUiState? = null
+        val artifact = synchronized(planLock) {
+            if (closed) return false
+            if (planStateValue.approvalState != HostPlanApprovalState.PENDING) return false
+            val currentArtifact = planStateValue.frozenArtifact ?: return false
+            if (currentArtifact.privacyMode == PlanPrivacyMode.LOCAL_BLOCKED_NO_BACKEND) return false
+            if (nowMs() >= currentArtifact.expiresAtMs) {
+                val expired = planStateValue.copy(
+                    errorCode = AbelTunnelErrors.ERR_APPROVAL_EXPIRED,
+                    detail = "本次计划审批已过期，请重新检查。",
+                )
+                planStateValue = expired
+                planCardVisible = true
+                expiredState = expired
+                return@synchronized null
+            }
+            val submitting = planStateValue.copy(
+                approvalState = HostPlanApprovalState.SUBMITTING,
+                errorCode = null,
+                detail = if (normalized == "approve") {
+                    "正在提交批准并校验签名…"
+                } else {
+                    "正在提交拒绝决定…"
+                },
+            )
+            planStateValue = submitting
+            planCardVisible = true
+            submittingState = submitting
+            currentArtifact
+        }
+        expiredState?.let { expired ->
+            deliverHostPlanState(expired)
+            return false
+        }
+        val frozen = artifact ?: return false
+        submittingState?.let(::deliverHostPlanState)
+        val scheduled = schedulePlanWork(generation) {
+            if (closed || generation != planGeneration.get()) return@schedulePlanWork
+            try {
+                val request = buildSignedPlanApproveRequest(
+                    artifact = frozen,
+                    decision = normalized,
+                    nowMs = nowMs(),
+                    signer = resolvedApprovalSigner,
+                )
+                val response = client.planApprove(request)
+                val updated = synchronized(planLock) {
+                    if (closed || generation != planGeneration.get()) return@schedulePlanWork
+                    val errCode = response.errorCode?.takeIf { it.isNotBlank() }
+                    val wireState = response.state.trim().uppercase(Locale.ROOT)
+                    val nextApprovalState: HostPlanApprovalState
+                    val nextDetail: String
+                    if (errCode == null) {
+                        if (normalized == "approve" || wireState in setOf("EXECUTING", "APPROVED", "COMPLETED")) {
+                            nextApprovalState = HostPlanApprovalState.APPROVED_EXECUTING
+                            nextDetail = "计划已批准，正在交由电脑执行。"
+                        } else {
+                            nextApprovalState = HostPlanApprovalState.DENIED
+                            nextDetail = "计划已拒绝。"
+                        }
+                    } else if (
+                        errCode == AbelTunnelErrors.ERR_APPROVAL_REPLAY ||
+                        wireState in setOf("EXECUTING", "APPROVED")
+                    ) {
+                        nextApprovalState = HostPlanApprovalState.APPROVED_EXECUTING
+                        nextDetail = AbelTunnelErrorPolicy.describe(errCode, developerMode())
+                    } else if (wireState == "DENIED") {
+                        nextApprovalState = HostPlanApprovalState.DENIED
+                        nextDetail = AbelTunnelErrorPolicy.describe(errCode, developerMode())
+                    } else {
+                        nextApprovalState = HostPlanApprovalState.PENDING
+                        nextDetail = AbelTunnelErrorPolicy.describe(errCode, developerMode())
+                    }
+                    val next = planStateValue.copy(
+                        approvalState = nextApprovalState,
+                        detail = nextDetail,
+                        errorCode = errCode,
+                    )
+                    planStateValue = next
+                    planCardVisible = true
+                    next
+                }
+                deliverHostPlanState(updated)
+            } catch (e: AbelTunnelException) {
+                applyPlanDecisionFailure(generation, e.errorCode, e.message)
+            } catch (_: Exception) {
+                applyPlanDecisionFailure(
+                    generation,
+                    AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                    "规划审批暂时无法提交，请稍后重试。",
+                )
+            }
+        }
+        if (!scheduled) {
+            val reverted = synchronized(planLock) {
+                if (closed || generation != planGeneration.get()) return false
+                planStateValue.copy(approvalState = HostPlanApprovalState.PENDING).also {
+                    planStateValue = it
+                }
+            }
+            deliverHostPlanState(reverted)
+        }
+        return scheduled
+    }
+
+    fun decideHostPlan(approve: Boolean): Boolean = decideHostPlan(if (approve) "approve" else "deny")
+
+    private fun runHostPlanStart(
+        generation: Long,
+        goal: String,
+        mode: String,
+        includeLocalOnly: Boolean,
+        sessionId: String?,
+    ) {
+        if (closed || generation != planGeneration.get()) return
+        val response = try {
+            val host = ensurePlanHostConnected()
+            if (host == null) {
+                applyPlanFailure(
+                    generation,
+                    AbelTunnelErrors.PEER_UNAUTHORIZED,
+                    "未找到已配对的电脑，请先在设置中完成配对。",
+                )
+                return
+            }
+            client.planStart(
+                HostPlanStartRequest(
+                    goal = goal,
+                    mode = mode,
+                    includeLocalOnly = includeLocalOnly,
+                    sessionId = sessionId,
+                ),
+            )
+        } catch (e: AbelTunnelException) {
+            applyPlanFailure(generation, e.errorCode, e.message)
+            return
+        } catch (_: Exception) {
+            applyPlanFailure(
+                generation,
+                AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                "规划暂时无法启动，请稍后重试。",
+            )
+            return
+        }
+        if (closed || generation != planGeneration.get()) return
+        val initialStage = PlanStage.fromWire(response.state.trim()) ?: PlanStage.SCOUTING
+        val started = synchronized(planLock) {
+            if (closed || generation != planGeneration.get()) return
+            val next = HostPlanProgressUiState(
+                planId = response.planId,
+                stage = initialStage,
+                workspaceRev = response.workspaceRev,
+                detail = "正在收集上下文并等待隐私闸门判定…",
+            )
+            planStateValue = next
+            planCardVisible = true
+            next
+        }
+        deliverHostPlanState(started)
+        if (initialStage == PlanStage.FROZEN ||
+            initialStage == PlanStage.BLOCKED ||
+            initialStage == PlanStage.FAILED
+        ) {
+            return
+        }
+        launchPlanStream(generation, response.planId)
+    }
+
+    private fun launchPlanStream(generation: Long, planId: String) {
+        val cancel = AtomicBoolean(false)
+        val previous = planCancelSignal.getAndSet(cancel)
+        previous?.set(true)
+        val thread = Thread({
+            var terminalObserved = false
+            try {
+                terminalObserved = client.planSubscribe(
+                    planId = planId,
+                    onEvent = { event -> applyPlanEvent(generation, event) },
+                    isCancelled = { cancel.get() || closed || generation != planGeneration.get() },
+                    pollTimeoutMs = PLAN_STREAM_POLL_TIMEOUT_MS,
+                )
+            } catch (e: AbelTunnelException) {
+                if (!cancel.get() && !closed && generation == planGeneration.get()) {
+                    applyPlanFailure(generation, e.errorCode, e.message)
+                }
+            } catch (_: Exception) {
+                if (!cancel.get() && !closed && generation == planGeneration.get()) {
+                    applyPlanFailure(
+                        generation,
+                        AbelTunnelErrors.STREAM_RESET,
+                        "规划事件流已中断，请重试。",
+                    )
+                }
+            } finally {
+                if (!terminalObserved && !cancel.get() && !closed && generation == planGeneration.get()) {
+                    applyPlanFailure(
+                        generation,
+                        AbelTunnelErrors.STREAM_RESET,
+                        "规划事件流已中断，请重试。",
+                    )
+                }
+                if (planStreamThread === Thread.currentThread()) planStreamThread = null
+                planCancelSignal.compareAndSet(cancel, null)
+            }
+        }, "abel-host-plan-stream").apply { isDaemon = true }
+        synchronized(planLock) {
+            if (closed || generation != planGeneration.get()) {
+                cancel.set(true)
+                return
+            }
+            planStreamThread = thread
+        }
+        thread.start()
+    }
+
+    private fun applyPlanEvent(generation: Long, event: HostPlanStreamEvent) {
+        val snapshot = synchronized(planLock) {
+            if (closed || generation != planGeneration.get()) return
+            val current = planStateValue
+            val reduced = reduceHostPlanProgress(current, event)
+            if (reduced == current) return
+            planStateValue = reduced
+            planCardVisible = true
+            reduced
+        }
+        deliverHostPlanState(snapshot)
+    }
+
+    private fun applyPlanFailure(generation: Long, rawCode: String?, rawMessage: String?) {
+        val snapshot = synchronized(planLock) {
+            if (closed || generation != planGeneration.get()) return
+            val current = planStateValue
+            if (current.stage == PlanStage.FROZEN ||
+                current.stage == PlanStage.BLOCKED ||
+                current.stage == PlanStage.FAILED
+            ) {
+                return
+            }
+            val code = safeErrorCode(rawCode, AbelTunnelErrors.INVALID_REQUEST)
+            val detail = AbelWorkTunnelCopy.sanitizeDisplayText(
+                rawMessage?.takeIf { it.isNotBlank() } ?: "规划未完成，请稍后重试。",
+                160,
+            )
+            val next = current.copy(stage = PlanStage.FAILED, errorCode = code, detail = detail)
+            planStateValue = next
+            planCardVisible = true
+            next
+        }
+        deliverHostPlanState(snapshot)
+    }
+
+    private fun applyPlanDecisionFailure(generation: Long, rawCode: String?, rawMessage: String?) {
+        val snapshot = synchronized(planLock) {
+            if (closed || generation != planGeneration.get()) return
+            val code = safeErrorCode(rawCode, AbelTunnelErrors.INVALID_REQUEST)
+            val detail = AbelWorkTunnelCopy.sanitizeDisplayText(
+                rawMessage?.takeIf { it.isNotBlank() } ?: "规划审批暂时无法提交，请稍后重试。",
+                160,
+            )
+            val nextApprovalState = if (code == AbelTunnelErrors.ERR_APPROVAL_REPLAY) {
+                HostPlanApprovalState.APPROVED_EXECUTING
+            } else {
+                HostPlanApprovalState.PENDING
+            }
+            val next = planStateValue.copy(
+                approvalState = nextApprovalState,
+                errorCode = code,
+                detail = detail,
+            )
+            planStateValue = next
+            planCardVisible = true
+            next
+        }
+        deliverHostPlanState(snapshot)
+    }
+
+    private fun clearHostPlanState() {
+        val snapshot = synchronized(planLock) {
+            val empty = HostPlanProgressUiState()
+            planStateValue = empty
+            planCardVisible = false
+            empty
+        }
+        deliverHostPlanState(snapshot)
+    }
+
+    private fun cancelPlanStreamOnly() {
+        val signal = planCancelSignal.getAndSet(null)
+        signal?.set(true)
+        planStreamThread = null
+    }
+
+    private fun schedulePlanWork(generation: Long, work: () -> Unit): Boolean =
+        try {
+            executor.execute {
+                if (!closed && generation == planGeneration.get()) work()
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            if (generation == planGeneration.get()) {
+                applyPlanFailure(
+                    generation,
+                    AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                    "规划暂时无法调度，请稍后重试。",
+                )
+            }
+            false
+        }
+
+    private fun ensurePlanHostConnected(): PairedHostRecord? {
+        val hosts = runCatching { pairedHostStore.listAuthorized().sortedBy { it.pairedAtEpochMs } }
+            .getOrDefault(emptyList())
+        if (hosts.isEmpty()) return null
+        val activeId = client.activeHostNodeId()
+        val record = hosts.firstOrNull { it.hostNodeId == activeId }
+            ?: stateValue.activeHost?.let { active -> hosts.firstOrNull { it.hostNodeId == active.hostNodeId } }
+            ?: latestPairedHost(hosts)
+            ?: return null
+        if (client.activeHostNodeId() != record.hostNodeId) {
+            client.connectPairedHost(record.hostNodeId)
+        }
+        return record
+    }
+
+    private fun resolveApprovalSignerPublicKey(): String? {
+        return try {
+            val ticket = resolvedApprovalSigner.sign(PAIR_APPROVAL_PUBKEY_PROBE)
+            val pubkey = ticket.pubkeySpkiBase64?.trim()?.takeIf { it.isNotEmpty() }
+            if (pubkey == null) {
+                emitDiagnostic("pair_pubkey", AbelTunnelErrors.ERR_SIGNATURE_INVALID)
+            }
+            pubkey
+        } catch (e: AbelTunnelException) {
+            emitDiagnostic(
+                "pair_pubkey",
+                safeErrorCode(e.errorCode, AbelTunnelErrors.ERR_SIGNATURE_INVALID),
+            )
+            null
+        } catch (_: Exception) {
+            emitDiagnostic("pair_pubkey", AbelTunnelErrors.ERR_SIGNATURE_INVALID)
+            null
+        }
+    }
+
+    private fun deliverHostPlanState(snapshot: HostPlanProgressUiState) {
+        val targets = planListeners.toList()
+        if (targets.isEmpty()) return
+        try {
+            dispatch {
+                targets.forEach { listener ->
+                    runCatching { listener(snapshot) }
+                }
+            }
+        } catch (_: Exception) {
+            // UI listener dispatch must not break planner streaming.
+        }
+    }
+
     override fun close() {
+        planGeneration.incrementAndGet()
+        cancelPlanStreamOnly()
+        planListeners.clear()
         synchronized(lock) {
             if (closed) return
             closed = true
@@ -794,6 +1266,9 @@ internal class AbelWorkTunnelController(
     )
 
     companion object {
+        private val PAIR_APPROVAL_PUBKEY_PROBE = "abel-pair-pubkey-probe-v1".toByteArray(Charsets.UTF_8)
+        private const val PLAN_STREAM_POLL_TIMEOUT_MS = 120L
+
         fun forApp(
             context: Context,
             developerMode: () -> Boolean,

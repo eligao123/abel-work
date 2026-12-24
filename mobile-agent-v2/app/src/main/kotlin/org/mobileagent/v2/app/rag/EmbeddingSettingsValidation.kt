@@ -24,6 +24,32 @@ object EmbeddingSettingsValidator {
     const val REQUIRED_PRIMARY_BASE_URL_ERROR = "复用主文本模型时，主文本模型 Base URL 未配置"
 
     fun validate(
+        providerMode: EmbeddingProviderMode,
+        baseUrl: String,
+        model: String,
+        apiKey: String,
+        reusePrimaryAuth: Boolean = false,
+        primaryBaseUrl: String = "",
+    ): EmbeddingSettingsValidation {
+        if (providerMode == EmbeddingProviderMode.REMOTE_BYOK) {
+            return validate(
+                enabled = true,
+                baseUrl = baseUrl,
+                model = model,
+                apiKey = apiKey,
+                reusePrimaryAuth = reusePrimaryAuth,
+                primaryBaseUrl = primaryBaseUrl,
+            )
+        }
+        // DISABLED / LOCAL_OFFLINE never block on blank or stale BYOK fields; only reject
+        // control characters so persisted values stay safe while BYOK forms are collapsed.
+        val baseUrlError = if (baseUrl.any(Char::isISOControl)) "Base URL 不能包含控制字符" else null
+        val modelError = if (model.any(Char::isISOControl)) "Model 不能包含控制字符" else null
+        val apiKeyError = if (apiKey.any(Char::isISOControl)) "API Key 不能包含控制字符" else null
+        return EmbeddingSettingsValidation(baseUrlError, modelError, apiKeyError)
+    }
+
+    fun validate(
         enabled: Boolean,
         baseUrl: String,
         model: String,

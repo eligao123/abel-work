@@ -34,6 +34,59 @@ class MarsMarkdownRendererTest {
         assertFalse(MarsMarkdownParser.containsTable(incomplete))
     }
 
+
+    @Test
+    fun inlineNumberedAndDashListsSplitIntoReadableBlocks() {
+        val raw = "今天这样安排：1. 10:45–12:00 散步；2. 12:00–13:30 午餐；- 13:30–14:00 休息"
+        assertTrue(MarsMarkdownParser.hasRichMarkdown(raw))
+        val blocks = MarsMarkdownParser.parse(raw)
+        assertEquals(2, blocks.size)
+        assertEquals("今天这样安排：", (blocks[0] as MarkdownBlock.Paragraph).text)
+        val list = blocks[1] as MarkdownBlock.BulletList
+        assertEquals(listOf("10:45–12:00 散步；", "12:00–13:30 午餐；", "13:30–14:00 休息"), list.items)
+
+        val singleBullet = "- 上午 10:45–12:00 散步 2. 下午 13:00 午餐"
+        val bulletList = MarsMarkdownParser.parse(singleBullet).single() as MarkdownBlock.BulletList
+        assertEquals(listOf("上午 10:45–12:00 散步", "下午 13:00 午餐"), bulletList.items)
+
+        // Shape captured from LIVE-E2E-3 semantic replies: single-line dash list with full stops.
+        val semanticDash = "- 9:00–9:15｜定优先级：确定上午最重要的产出，列出第一步。 - 9:15–10:45｜专注推进：先处理验收项。 - 10:45–12:00｜验证与收尾。"
+        val semanticList = MarsMarkdownParser.parse(semanticDash).single() as MarkdownBlock.BulletList
+        assertEquals(3, semanticList.items.size)
+        assertEquals("9:00–9:15｜定优先级：确定上午最重要的产出，列出第一步。", semanticList.items[0])
+    }
+
+    @Test
+    fun inlineChineseNumberedListsSplitWithoutBreakingDecimalsOrTimeRanges() {
+        val chinese = "安排如下：一、上午散步；二、下午午餐；三、晚上休息"
+        val blocks = MarsMarkdownParser.parse(chinese)
+        assertEquals(2, blocks.size)
+        assertEquals("安排如下：", (blocks[0] as MarkdownBlock.Paragraph).text)
+        assertEquals(listOf("上午散步；", "下午午餐；", "晚上休息"), (blocks[1] as MarkdownBlock.BulletList).items)
+
+        val prose = "圆周率约 3.14，开放时间 10:45–12:00 不变。"
+        val paragraph = MarsMarkdownParser.parse(prose).single() as MarkdownBlock.Paragraph
+        assertEquals(prose, paragraph.text)
+    }
+
+    @Test
+    fun inlineListNormalizationLeavesFencedAndInlineCodeUntouched() {
+        val raw = """
+            说明：
+            ```text
+            1. keep 2. keep
+            - keep
+            ```
+            行内示例 `1. keep - 2. keep` 保持原样。
+        """.trimIndent()
+        val blocks = MarsMarkdownParser.parse(raw)
+        assertEquals(3, blocks.size)
+        val code = blocks[1] as MarkdownBlock.CodeBlock
+        assertEquals("1. keep 2. keep\n- keep", code.code)
+        val paragraph = blocks[2] as MarkdownBlock.Paragraph
+        assertEquals("行内示例 `1. keep - 2. keep` 保持原样。", paragraph.text)
+    }
+
     @Test
     fun mixedParagraphListTableAndCodeBlockStayOrdered() {
         val raw = """

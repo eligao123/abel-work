@@ -330,6 +330,7 @@ pub struct PairContext {
     pub addr: Option<String>,
     pub relay_hint: Option<String>,
     pub pair_token: String,
+    pub strongbox_pubkey_spki_b64: Option<String>,
 }
 
 pub fn parse_pair_context(raw: &str) -> Result<PairContext, NativeError> {
@@ -387,11 +388,38 @@ pub fn parse_pair_context(raw: &str) -> Result<PairContext, NativeError> {
             ))
         }
     };
+    let strongbox_pubkey_spki_b64 = match obj.get("strongbox_pubkey_spki_b64") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 1024
+                || trimmed
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err(NativeError::new(
+                    ERR_INVALID_REQUEST,
+                    "invalid pairing strongbox_pubkey_spki_b64",
+                ));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(NativeError::new(
+                ERR_INVALID_REQUEST,
+                "invalid pairing strongbox_pubkey_spki_b64",
+            ))
+        }
+    };
     Ok(PairContext {
         host_node_id,
         addr,
         relay_hint,
         pair_token,
+        strongbox_pubkey_spki_b64,
     })
 }
 
@@ -476,6 +504,20 @@ pub fn validate_rpc_request(value: &Value) -> Result<ValidatedRpcRequest, Native
             ))
         }
     }
+const SIGNATURE_AUTHORIZED_GATED_TOOLS: &[&str] =
+    &["plan.start", "plan.approve", "approval.decide"];
+
+    let tool_id = obj
+        .get("tool_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if tool_id.is_empty() {
+        return Err(NativeError::new(
+            ERR_INVALID_REQUEST,
+            "tool_id is required",
+        ));
+    }
     if tier == "gated" {
         let preview = match obj.get("preview_token") {
             None | Some(Value::Null) => "",
@@ -487,23 +529,12 @@ pub fn validate_rpc_request(value: &Value) -> Result<ValidatedRpcRequest, Native
                 ))
             }
         };
-        if preview.is_empty() {
+        if preview.is_empty() && !SIGNATURE_AUTHORIZED_GATED_TOOLS.contains(&tool_id) {
             return Err(NativeError::new(
                 ERR_PREVIEW_TOKEN_REQUIRED,
                 "gated requests require a non-empty preview_token",
             ));
         }
-    }
-    let tool_id = obj
-        .get("tool_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if tool_id.is_empty() {
-        return Err(NativeError::new(
-            ERR_INVALID_REQUEST,
-            "tool_id is required",
-        ));
     }
     let deadline_raw = match obj.get("deadline_ms") {
         None | Some(Value::Null) => 0,
@@ -643,13 +674,26 @@ fn required_nonblank_string(obj: &Map<String, Value>, key: &str) -> Option<Strin
         .map(str::to_string)
 }
 
-pub fn pair_request_frame(pair_token: &str, device_label: &str) -> Value {
-    json!({
+pub fn pair_request_frame(
+    pair_token: &str,
+    device_label: &str,
+    strongbox_pubkey_spki_b64: Option<&str>,
+) -> Value {
+    let mut frame = json!({
         "type": "pair",
         "protocol_version": PROTOCOL_VERSION,
         "pair_token": pair_token,
         "device_label": device_label,
-    })
+    });
+    if let Some(pubkey) = strongbox_pubkey_spki_b64.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(map) = frame.as_object_mut() {
+            map.insert(
+                "strongbox_pubkey_spki_b64".to_string(),
+                Value::String(pubkey.to_string()),
+            );
+        }
+    }
+    frame
 }
 
 pub fn control_cancel_frame(request_id: &str) -> Value {
@@ -799,5 +843,92 @@ mod tests {
         let parsed_addr = parsed.addr.unwrap();
         let sockets: Vec<SocketAddr> = parsed_addr.ip_addrs().copied().collect();
         assert_eq!(sockets, vec!["127.0.0.1:4242".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn pair_context_and_frame_forward_optional_strongbox_pubkey() {
+        let pubkey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtestKeyMaterial1234567890";
+        let with_key = json!({
+            "schema": "abel-hostd.pairing.v1",
+            "pair_token": "tok_test",
+            "strongbox_pubkey_spki_b64": format!("  {pubkey}  "),
+        })
+        .to_string();
+        let parsed = parse_pair_context(&with_key).unwrap();
+        assert_eq!(parsed.strongbox_pubkey_spki_b64.as_deref(), Some(pubkey));
+        let frame = pair_request_frame("tok_test", "pixel", parsed.strongbox_pubkey_spki_b64.as_deref());
+        assert_eq!(
+            frame.get("strongbox_pubkey_spki_b64").and_then(Value::as_str),
+            Some(pubkey)
+        );
+
+        let without_key = json!({
+            "schema": "abel-hostd.pairing.v1",
+            "pair_token": "tok_test",
+        })
+        .to_string();
+        let parsed_empty = parse_pair_context(&without_key).unwrap();
+        assert_eq!(parsed_empty.strongbox_pubkey_spki_b64, None);
+        let frame_empty = pair_request_frame("tok_test", "pixel", None);
+        assert!(frame_empty.get("strongbox_pubkey_spki_b64").is_none());
+
+        let bad_type = json!({
+            "pair_token": "tok_test",
+            "strongbox_pubkey_spki_b64": 123,
+        })
+        .to_string();
+        match parse_pair_context(&bad_type) {
+            Err(err) => assert_eq!(err.code, ERR_INVALID_REQUEST),
+            Ok(_) => panic!("expected invalid strongbox_pubkey_spki_b64 error"),
+        }
+
+        let bad_ws = json!({
+            "pair_token": "tok_test",
+            "strongbox_pubkey_spki_b64": "MFkw bad",
+        })
+        .to_string();
+        match parse_pair_context(&bad_ws) {
+            Err(err) => assert_eq!(err.code, ERR_INVALID_REQUEST),
+            Ok(_) => panic!("expected whitespace strongbox_pubkey_spki_b64 error"),
+        }
+    }
+
+    #[test]
+    fn validate_rpc_request_exempts_signature_gated_tools_from_preview_token() {
+        for tool in ["plan.start", "plan.approve", "approval.decide"] {
+            let req = json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": "req-sig-1",
+                "effect_tier": "gated",
+                "tool_id": tool,
+            });
+            assert!(
+                validate_rpc_request(&req).is_ok(),
+                "{tool} should not require preview_token"
+            );
+        }
+
+        let job_req = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "req-job-1",
+            "effect_tier": "gated",
+            "tool_id": "job.start",
+        });
+        assert_eq!(
+            validate_rpc_request(&job_req).unwrap_err().code,
+            ERR_PREVIEW_TOKEN_REQUIRED
+        );
+
+        let bad_preview = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "req-sig-2",
+            "effect_tier": "gated",
+            "tool_id": "plan.approve",
+            "preview_token": 42,
+        });
+        assert_eq!(
+            validate_rpc_request(&bad_preview).unwrap_err().code,
+            ERR_INVALID_REQUEST
+        );
     }
 }

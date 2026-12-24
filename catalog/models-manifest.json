@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "catalogRevision": 1,
+  "publishedAtMs": 1766597220000,
+  "signatureB64": "MEQCIEaAl4MlhqS1fg8jIE2GJRXgSkWCsAIcPUG8p9EWI8i5AiA+g3Vg7JCvtsT4dTWnSC71S2WlTN+Ug9DkCmvevF/6tg==",
+  "trustSource": "OFFICIAL_SIGNED",
+  "models": [
+    {
+      "modelId": "qwen3-4b-instruct-q4_k_m",
+      "category": "OFFLINE_LLM",
+      "displayName": "Qwen3 4B Instruct（2507 · Q4_K_M · 中文推荐）",
+      "quantization": "Q4_K_M",
+      "sizeBytes": 2497281120,
+      "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+      "downloadUrls": [
+        "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "https://hf-mirror.com/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+      ],
+      "entryFiles": [
+        "qwen3-4b-instruct-q4_k_m.gguf"
+      ],
+      "version": "2507-q4_k_m",
+      "summary": "4B 级中文推荐离线大语言模型（Qwen3-4B-Instruct-2507 GGUF Q4_K_M），用于断网场景的离线百科归纳与本地对话。",
+      "embeddingDim": 512,
+      "fileArtifacts": [],
+      "marsOpsRelativePath": "llm/qwen3-4b-instruct-q4_k_m/qwen3-4b-instruct-q4_k_m.gguf",
+      "maxSequenceLength": 512,
+      "poolingMode": "cls",
+      "contextLength": 4096,
+      "minRamGb": 6,
+      "parameterBillions": 4.0,
+      "promptTemplate": "chatml",
+      "recommended": true,
+      "releasedAt": "2025-07",
+      "tags": [
+        "4B",
+        "中文推荐",
+        "百科",
+        "离线"
+      ]
+    },
+    {
+      "modelId": "gemma-3-4b-it-q4_k_m",
+      "category": "OFFLINE_LLM",
+      "displayName": "Gemma 3 4B IT（Q4_K_M · 多语备选）",
+      "quantization": "Q4_K_M",
+      "sizeBytes": 2489894016,
+      "sha256": "04a43a22e8d2003deda5acc262f68ec1005fa76c735a9962a8c77042a74a7d19",
+      "downloadUrls": [
+        "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf",
+        "https://hf-mirror.com/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+      ],
+      "entryFiles": [
+        "gemma-3-4b-it-q4_k_m.gguf"
+      ],
+      "version": "gemma3-q4_k_m",
+      "summary": "4B 级多语备选离线大语言模型（Gemma-3-4B-IT GGUF Q4_K_M），用于断网场景的多语种本地推理。",
+      "embeddingDim": 512,
+      "fileArtifacts": [],
+      "marsOpsRelativePath": "llm/gemma-3-4b-it-q4_k_m/gemma-3-4b-it-q4_k_m.gguf",
+      "maxSequenceLength": 512,
+      "poolingMode": "cls",
+      "contextLength": 4096,
+      "minRamGb": 6,
+      "parameterBillions": 4.0,
+      "promptTemplate": "gemma3",
+      "recommended": false,
+      "releasedAt": "2025-03",
+      "tags": [
+        "4B",
+        "多语备选",
+        "百科",
+        "离线"
+      ]
+    },
+    {
+      "modelId": "kb-zh-emergency-full",
+      "category": "KNOWLEDGE_BASE",
+      "displayName": "离线百科知识库（应急扩展包）",
+      "quantization": "SQLite FTS5 · 中文应急",
+      "sizeBytes": 0,
+      "sha256": "",
+      "downloadUrls": [],
+      "entryFiles": [
+        "kb_zh.db"
+      ],
+      "version": "v1",
+      "summary": "APK 已内置 24 篇离线急救种子库（开箱可用）；如需更大百科库，可通过本地 .db 文件导入扩展。",
+      "embeddingDim": 512,
+      "fileArtifacts": [],
+      "marsOpsRelativePath": "kb/kb-zh-emergency-full/kb_zh.db",
+      "maxSequenceLength": 512,
+      "poolingMode": "cls",
+      "contextLength": 4096,
+      "minRamGb": 0,
+      "parameterBillions": 0.0,
+      "promptTemplate": "",
+      "recommended": false,
+      "releasedAt": "",
+      "tags": [
+        "百科",
+        "离线",
+        "应急"
+      ]
+    }
+  ]
+}

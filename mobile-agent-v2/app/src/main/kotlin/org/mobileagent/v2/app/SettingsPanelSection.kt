@@ -44,8 +44,12 @@ import org.mobileagent.v2.app.execution.ui.WorkstationRemotePanelSection
 import org.mobileagent.v2.app.fastbrain.OemCheckupItem
 import org.mobileagent.v2.app.fastbrain.OemCheckupNavigator
 import org.mobileagent.v2.app.funnel.PathwayExecutionMode
+import org.mobileagent.v2.app.model.CatalogTrustState
+import org.mobileagent.v2.app.model.DefaultLocalModelManifest
 import org.mobileagent.v2.app.model.LocalModelCategory
+import org.mobileagent.v2.app.model.LocalModelInstallState
 import org.mobileagent.v2.app.model.LocalModelManifest
+import org.mobileagent.v2.app.model.LocalModelPackageItem
 import org.mobileagent.v2.app.model.LocalModelPackageManager
 import org.mobileagent.v2.app.model.LocalModelPackageSnapshot
 import org.mobileagent.v2.app.model.ModelCapability
@@ -73,8 +77,12 @@ import org.mobileagent.v2.app.remote.tunnel.AbelWorkTunnelDialog
 import org.mobileagent.v2.app.remote.tunnel.AbelWorkTunnelUiState
 import org.mobileagent.v2.app.ui.input.DynamicIslandConfig
 import org.mobileagent.v2.app.ui.input.KeyBindingAction
+import org.mobileagent.v2.app.ui.input.LocalChatFallbackMode
 import org.mobileagent.v2.app.ui.input.MarsControlPrefsStore
+import org.mobileagent.v2.app.ui.input.OfflineAsrConfig
 import org.mobileagent.v2.app.ui.settings.EmbeddingSettingsCard
+import org.mobileagent.v2.app.rag.EmbeddingLocalModelStatus
+import org.mobileagent.v2.app.rag.EmbeddingProviderResolver
 import org.mobileagent.v2.app.ui.input.MarsSettingsLayoutState
 import org.mobileagent.v2.app.ui.input.MarsSettingsOptions
 import org.mobileagent.v2.app.ui.input.MarsSettingsSection
@@ -176,6 +184,8 @@ internal class SettingsPanelSection(
     private val authorizeTrustedHostChange: (String, (Boolean) -> Unit) -> Unit = { _, onDecision -> onDecision(false) },
     private val onRequestFullExit: () -> Unit = {},
     private val abelWorkTunnelControllerProvider: (() -> AbelWorkTunnelController)? = null,
+    private val onOpenAbelWorkTunnelDialog: (() -> Unit)? = null,
+    private val onImportLocalGguf: (() -> Unit)? = null,
 ) {
     private var palette = theme.palette()
     private val root = column()
@@ -265,6 +275,25 @@ internal class SettingsPanelSection(
     private var syncingVoiceprintSpinner = false
     private var syncingAsrSpinner = false
     private var currentVoiceModelUi: VoiceModelPickerUiModel? = null
+    private var llmTrustBadge: TextView? = null
+    private var llmCatalogStatusText: TextView? = null
+    private var llmCatalogRevisionText: TextView? = null
+    private var llmCatalogUrlInput: EditText? = null
+    private var llmAllowUnsignedSwitch: Switch? = null
+    private var llmSpinner: Spinner? = null
+    private var llmRecommendedBadge: TextView? = null
+    private var llmMetaText: TextView? = null
+    private var llmProgressBar: ProgressBar? = null
+    private var llmDownloadButton: TextView? = null
+    private var llmCancelButton: TextView? = null
+    private var llmUninstallButton: TextView? = null
+    private var llmActivateButton: TextView? = null
+    private var llmImportButton: TextView? = null
+    private var llmFallbackSpinner: Spinner? = null
+    private var selectedOfflineLlmModelId: String? = null
+    private var lastOfflineLlmOptionKeys: List<Pair<String, String>> = emptyList()
+    private var syncingOfflineLlmSpinner = false
+    private var syncingFallbackModeSpinner = false
     private var localModelListener: ((LocalModelPackageSnapshot) -> Unit)? = null
     private var offlinePackListener: ((OfflineVoicePackSnapshot) -> Unit)? = null
     private val localModelPackageManager: LocalModelPackageManager by lazy {
@@ -274,6 +303,9 @@ internal class SettingsPanelSection(
             customMirrorPrefixProvider = { MarsControlPrefsStore.load(activity).offlineAsr.modelMirrorPrefix },
             onBeforeModelMutated = { category, modelId ->
                 runtime.offlineVoicePackManager.notifyModelPackageMutated(category, modelId)
+                if (category == LocalModelCategory.EMBEDDING) {
+                    runtime.memoryRuntime.invalidateLocalEmbeddingProvider()
+                }
             },
         )
     }
@@ -904,6 +936,11 @@ internal class SettingsPanelSection(
 
     private fun showAbelWorkTunnelDialog() {
         if (!canShowMarsOpsUi()) return
+        val openDialog = onOpenAbelWorkTunnelDialog
+        if (openDialog != null) {
+            openDialog.invoke()
+            return
+        }
         val controller = ensureAbelWorkTunnelController()
         AbelWorkTunnelDialog(activity, controller, palette, isDeveloperModeEnabled()).show()
     }
@@ -2193,6 +2230,38 @@ internal class SettingsPanelSection(
             saveConfig = { config ->
                 runtime.config.updateEmbeddingConfig(config).embeddingApiKey.isNotBlank()
             },
+            loadLocalModelStatus = {
+                val modelId = EmbeddingProviderResolver.LOCAL_EMBEDDING_MODEL_ID
+                val snapshot = localModelPackageManager.snapshot()
+                val descriptor = snapshot.manifest.find(LocalModelCategory.EMBEDDING, modelId)
+                val files = runCatching {
+                    localModelPackageManager.resolveInstalledEmbeddingModelFiles(modelId)
+                }.getOrNull()
+                val usableFiles = files?.takeIf { candidate ->
+                    candidate.modelFile.isFile &&
+                        candidate.modelFile.length() > 0L &&
+                        candidate.vocabFile.isFile &&
+                        candidate.vocabFile.length() > 0L &&
+                        candidate.dimension > 0
+                }
+                EmbeddingLocalModelStatus(
+                    modelId = modelId,
+                    installed = usableFiles != null,
+                    dimension = usableFiles?.dimension ?: descriptor?.embeddingDim ?: 512,
+                    totalBytes = usableFiles?.totalBytes ?: 0L,
+                    manifestHasValidChecksum = EmbeddingLocalModelStatus.isValidManifestSha256(
+                        descriptor?.sha256.orEmpty(),
+                    ),
+                    loading = false,
+                    errorMessage = null,
+                )
+            },
+            removeLocalModel = {
+                localModelPackageManager.uninstall(
+                    LocalModelCategory.EMBEDDING,
+                    EmbeddingProviderResolver.LOCAL_EMBEDDING_MODEL_ID,
+                )
+            },
         )
         addView(embeddingCard, cardLayout())
         cardsForBuildingSection() += embeddingCard
@@ -2251,6 +2320,7 @@ internal class SettingsPanelSection(
             modelActions += customBudgetRow
         }
         advancedParameters.addView(budgetCard, cardLayout())
+        addView(buildLocalLlmCatalogCard(), cardLayout())
         addSettingsAdvancedFold("高级模型与预算参数", advancedParameters)
     }
 
@@ -2507,6 +2577,425 @@ internal class SettingsPanelSection(
         bindLocalModelListeners()
     }
 
+    private fun buildLocalLlmCatalogCard(): LinearLayout = card("本机离线大模型").apply {
+        val prefs = MarsControlPrefsStore.load(activity).offlineAsr
+        addView(text("断网或纯本机模式时自动接管，全程不上传云端。", MarsType.CAPTION_SP, Role.SECONDARY_TEXT))
+
+        val statusRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        llmTrustBadge = text("内置默认目录", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
+            fontFeatureSettings = MarsType.TABULAR_NUMS
+            setPadding(activity.dp(10), activity.dp(4), activity.dp(10), activity.dp(4))
+            background = MarsLegacyPanelStyler.rounded(activity, palette.badgeContainer(MarsSemantic.NEUTRAL), palette.borderSubtle, 12)
+        }
+        statusRow.addView(llmTrustBadge, LinearLayout.LayoutParams(-2, -2))
+        llmCatalogStatusText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
+            fontFeatureSettings = MarsType.TABULAR_NUMS
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        statusRow.addView(
+            llmCatalogStatusText,
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) },
+        )
+        addView(statusRow, spaced(8))
+
+        addView(action("检查模型更新", Role.SECONDARY_ACTION) { refreshLocalLlmCatalog() }, spaced(4))
+
+        val spinner = Spinner(activity, Spinner.MODE_DROPDOWN).apply {
+            minimumHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    if (syncingOfflineLlmSpinner) return
+                    val items = localModelPackageManager.snapshot().manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
+                    val item = items.getOrNull(position) ?: return
+                    if (selectedOfflineLlmModelId == item.modelId) return
+                    selectedOfflineLlmModelId = item.modelId
+                    renderLocalLlmCatalog()
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+        }
+        llmSpinner = spinner
+        addView(spinner, spaced(8))
+
+        val badgeRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        llmRecommendedBadge = text("推荐", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
+            setPadding(activity.dp(8), activity.dp(3), activity.dp(8), activity.dp(3))
+            background = MarsLegacyPanelStyler.rounded(
+                activity,
+                palette.badgeContainer(MarsSemantic.SUCCESS),
+                palette.accent(MarsSemantic.SUCCESS),
+                10,
+            )
+            setTextColor(palette.ink(MarsSemantic.SUCCESS))
+        }
+        llmMetaText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
+            fontFeatureSettings = MarsType.TABULAR_NUMS
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        badgeRow.addView(llmRecommendedBadge, LinearLayout.LayoutParams(-2, -2))
+        badgeRow.addView(llmMetaText, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) })
+        addView(badgeRow, spaced(4))
+
+        llmProgressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        addView(llmProgressBar, LinearLayout.LayoutParams(-1, activity.dp(6)).apply { topMargin = activity.dp(4) })
+
+        llmDownloadButton = action("下载", Role.PRIMARY_ACTION) {
+            startOfflineLlmDownload()
+        }
+        addView(llmDownloadButton, spaced(4))
+        llmCancelButton = action("取消下载", Role.DANGER_ACTION) {
+            selectedOfflineLlmModelId?.let { localModelPackageManager.cancelDownload(it) }
+            renderLocalLlmCatalog()
+        }.apply { visibility = View.GONE }
+        addView(llmCancelButton, spaced(4))
+        llmUninstallButton = action("卸载", Role.SECONDARY_ACTION) {
+            val targetId = selectedOfflineLlmModelId ?: return@action
+            val removed = localModelPackageManager.uninstall(LocalModelCategory.OFFLINE_LLM, targetId)
+            Toast.makeText(activity, if (removed) "已卸载离线模型" else "未找到可卸载模型", Toast.LENGTH_SHORT).show()
+            renderLocalLlmCatalog()
+        }.apply { visibility = View.GONE }
+        addView(llmUninstallButton, spaced(4))
+        llmActivateButton = action("设为当前", Role.PRIMARY_ACTION) {
+            val targetId = selectedOfflineLlmModelId ?: return@action
+            val ok = localModelPackageManager.setActiveModel(LocalModelCategory.OFFLINE_LLM, targetId)
+            Toast.makeText(activity, if (ok) "已设为当前离线模型" else "请先下载或导入该模型", Toast.LENGTH_SHORT).show()
+            renderLocalLlmCatalog()
+        }.apply { visibility = View.GONE }
+        addView(llmActivateButton, spaced(4))
+        llmImportButton = action("导入本地 .gguf", Role.SECONDARY_ACTION) {
+            val callback = onImportLocalGguf
+            if (callback != null) {
+                callback()
+            } else {
+                Toast.makeText(activity, "当前入口不可导入本地 .gguf 文件", Toast.LENGTH_SHORT).show()
+            }
+        }
+        addView(llmImportButton, spaced(4))
+
+        addView(text("断网与隐私策略", MarsType.CAPTION_SP, Role.SECONDARY_TEXT), spaced(10))
+        val fallbackModes = LocalChatFallbackMode.entries
+        val fallbackSpinner = Spinner(activity, Spinner.MODE_DROPDOWN).apply {
+            minimumHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
+        }
+        syncingFallbackModeSpinner = true
+        fallbackSpinner.adapter = MarsThemedSpinnerAdapter(
+            activity,
+            fallbackModes.map { it.labelZh },
+            palette = palette,
+            selectedIndex = { fallbackSpinner.selectedItemPosition },
+        )
+        fallbackSpinner.setSelection(fallbackModes.indexOf(prefs.localChatFallbackMode).coerceAtLeast(0), false)
+        fallbackSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (syncingFallbackModeSpinner) return
+                val mode = fallbackModes.getOrNull(position) ?: return
+                updateOfflineAsrPrefs { it.copy(localChatFallbackMode = mode) }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        syncingFallbackModeSpinner = false
+        llmFallbackSpinner = fallbackSpinner
+        addView(fallbackSpinner, spaced(4))
+
+        val advancedCatalogFold = column().apply {
+            llmCatalogRevisionText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
+                fontFeatureSettings = MarsType.TABULAR_NUMS
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            addView(llmCatalogRevisionText)
+            addView(
+                text("模型目录地址（HTTPS；局域网 Mars Ops 允许 http://127.0.0.1 或 http://10.0.2.2）", MarsType.CAPTION_SP, Role.SECONDARY_TEXT),
+                spaced(10),
+            )
+            llmCatalogUrlInput = EditText(activity).apply {
+                setSingleLine(true)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                hint = DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL
+                setText(prefs.remoteCatalogUrl.ifBlank { DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL })
+                minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
+                setTextColor(palette.textPrimary)
+                setHintTextColor(palette.textHint)
+                fontFeatureSettings = MarsType.TABULAR_NUMS
+            }
+            addView(llmCatalogUrlInput, spaced(4))
+            llmAllowUnsignedSwitch = Switch(activity).apply {
+                text = "允许未签名自定义源（仅限你信任的镜像）"
+                textSize = 14f
+                minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
+                setTextColor(palette.textPrimary)
+                isChecked = prefs.allowUnsignedCustomCatalog
+                setOnCheckedChangeListener { _, checked ->
+                    updateOfflineAsrPrefs { it.copy(allowUnsignedCustomCatalog = checked) }
+                }
+            }
+            addView(llmAllowUnsignedSwitch, spaced(4))
+        }
+        addSettingsAdvancedFold("高级：自定义模型源与版本", advancedCatalogFold)
+
+        renderLocalLlmCatalog()
+    }
+
+    private fun updateOfflineAsrPrefs(transform: (OfflineAsrConfig) -> OfflineAsrConfig) {
+        val current = MarsControlPrefsStore.load(activity)
+        MarsControlPrefsStore.save(
+            activity,
+            current.copy(offlineAsr = transform(current.offlineAsr).normalized()),
+        )
+    }
+
+    private fun refreshLocalLlmCatalog() {
+        val url = llmCatalogUrlInput?.text?.toString()?.trim().orEmpty()
+            .ifEmpty { DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL }
+        val allowUnsigned = llmAllowUnsignedSwitch?.isChecked == true
+        updateOfflineAsrPrefs {
+            it.copy(
+                remoteCatalogUrl = url.takeUnless { value -> value == DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL }.orEmpty(),
+                allowUnsignedCustomCatalog = allowUnsigned,
+            )
+        }
+        llmCatalogStatusText?.text = "正在刷新模型目录…"
+        localModelPackageManager.refreshManifestFromRemoteAsync(
+            catalogUrl = url,
+            allowUnsignedCustom = allowUnsigned,
+        ) { result ->
+            mainHandler.post {
+                if (activity.isDestroyed || activity.isFinishing) return@post
+                result.onSuccess { manifest ->
+                    Toast.makeText(
+                        activity,
+                        "模型目录已更新：revision ${manifest.catalogRevision}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    renderLocalLlmCatalog()
+                }.onFailure { err ->
+                    llmCatalogStatusText?.text = "刷新失败（已保留本地缓存）：${err.message ?: "请检查目录地址或签名"}"
+                    Toast.makeText(
+                        activity,
+                        "模型目录刷新失败：${err.message ?: "请检查目录地址或签名"}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun selectedOfflineLlmItem(snapshot: LocalModelPackageSnapshot = localModelPackageManager.snapshot()): LocalModelPackageItem? {
+        val items = snapshot.manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
+        return items.firstOrNull { it.modelId == selectedOfflineLlmModelId }
+            ?: items.firstOrNull { it.recommended }
+            ?: items.firstOrNull()
+    }
+
+    private fun startOfflineLlmDownload() {
+        val item = selectedOfflineLlmItem() ?: run {
+            Toast.makeText(activity, "模型目录中没有可下载的离线 4B 模型", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedOfflineLlmModelId = item.modelId
+        localModelPackageManager.startDownload(LocalModelCategory.OFFLINE_LLM, item.modelId, autoActivate = true) { result ->
+            mainHandler.post {
+                if (activity.isDestroyed || activity.isFinishing) return@post
+                result.onSuccess { installed ->
+                    Toast.makeText(activity, "「${installed.item.displayName}」已校验并设为当前离线模型", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    Toast.makeText(activity, err.message ?: "下载或校验失败，可稍后继续下载", Toast.LENGTH_LONG).show()
+                }
+                renderLocalLlmCatalog()
+            }
+        }
+    }
+
+    internal fun importLocalGgufFile(uri: Uri) {
+        val snapshot = localModelPackageManager.snapshot()
+        val item = selectedOfflineLlmItem(snapshot) ?: run {
+            Toast.makeText(activity, "模型目录中没有可导入的离线 4B 模型", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedOfflineLlmModelId = item.modelId
+        Toast.makeText(activity, "正在校验并导入本地 GGUF 模型…", Toast.LENGTH_SHORT).show()
+        localModelPackageManager.importSingleFileAsync(
+            category = LocalModelCategory.OFFLINE_LLM,
+            modelId = item.modelId,
+            openFileStream = { activity.contentResolver.openInputStream(uri) },
+            autoActivate = true,
+        ) { result ->
+            mainHandler.post {
+                if (activity.isDestroyed || activity.isFinishing) return@post
+                result.onSuccess { installed ->
+                    Toast.makeText(activity, "已导入并激活：${installed.item.displayName}", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    Toast.makeText(activity, "导入失败：${err.message ?: "请检查 GGUF 文件"}", Toast.LENGTH_LONG).show()
+                }
+                renderLocalLlmCatalog()
+            }
+        }
+    }
+
+    private fun renderLocalLlmCatalog(snapshot: LocalModelPackageSnapshot = localModelPackageManager.snapshot()) {
+        val spinner = llmSpinner ?: return
+        val meta = llmMetaText ?: return
+        val items = snapshot.manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
+        val activeId = snapshot.activeOfflineLlmModelId
+        if (selectedOfflineLlmModelId == null || items.none { it.modelId == selectedOfflineLlmModelId }) {
+            selectedOfflineLlmModelId = items.firstOrNull { it.recommended }?.modelId
+                ?: items.firstOrNull { it.modelId == activeId }?.modelId
+                ?: items.firstOrNull()?.modelId
+        }
+        val selectedItem = items.firstOrNull { it.modelId == selectedOfflineLlmModelId } ?: items.firstOrNull()
+        val nextKeys = items.map { it.modelId to it.displayName }
+        syncingOfflineLlmSpinner = true
+        try {
+            if (nextKeys != lastOfflineLlmOptionKeys) {
+                lastOfflineLlmOptionKeys = nextKeys
+                val labels = items.map { item ->
+                    if (item.recommended) "${item.displayName}（推荐）" else item.displayName
+                }
+                spinner.adapter = MarsThemedSpinnerAdapter(
+                    activity,
+                    labels,
+                    palette = palette,
+                    selectedIndex = { spinner.selectedItemPosition },
+                )
+            }
+            val selectedIndex = items.indexOfFirst { it.modelId == selectedOfflineLlmModelId }
+            if (selectedIndex in items.indices && spinner.selectedItemPosition != selectedIndex) {
+                spinner.setSelection(selectedIndex, false)
+            }
+        } finally {
+            syncingOfflineLlmSpinner = false
+        }
+
+        val trust = runCatching {
+            CatalogTrustState.valueOf(snapshot.manifest.trustSource.trim().uppercase(Locale.US))
+        }.getOrDefault(CatalogTrustState.BUILTIN)
+        llmTrustBadge?.apply {
+            text = trust.labelZh
+            val semantic = when (trust) {
+                CatalogTrustState.OFFICIAL_SIGNED -> MarsSemantic.SUCCESS
+                CatalogTrustState.MARS_OPS_LAN -> MarsSemantic.SUCCESS
+                CatalogTrustState.CUSTOM_UNSIGNED_MIRROR -> MarsSemantic.WARNING
+                CatalogTrustState.BUILTIN -> MarsSemantic.NEUTRAL
+            }
+            setTextColor(if (semantic == MarsSemantic.NEUTRAL) palette.textSecondary else palette.ink(semantic))
+            background = MarsLegacyPanelStyler.rounded(
+                activity,
+                palette.badgeContainer(semantic),
+                if (semantic == MarsSemantic.NEUTRAL) palette.borderSubtle else palette.accent(semantic),
+                12,
+            )
+        }
+        llmCatalogStatusText?.text = "已收录 ${items.size} 个离线模型"
+        llmCatalogRevisionText?.text =
+            "目录版本 revision ${snapshot.manifest.catalogRevision} · 目录总模型 ${snapshot.manifest.models.size} 个 · 离线 LLM ${items.size} 个"
+
+        if (selectedItem == null) {
+            llmRecommendedBadge?.visibility = View.GONE
+            meta.text = "当前模型目录暂无离线 4B 模型。"
+            llmDownloadButton?.isEnabled = false
+            llmCancelButton?.visibility = View.GONE
+            llmUninstallButton?.visibility = View.GONE
+            llmActivateButton?.visibility = View.GONE
+            llmProgressBar?.visibility = View.GONE
+            return
+        }
+
+        val modelId = selectedItem.modelId
+        val state = snapshot.stateOf(modelId)
+        val installed = state is LocalModelInstallState.Installed ||
+            localModelPackageManager.installedModel(LocalModelCategory.OFFLINE_LLM, modelId) != null
+        llmRecommendedBadge?.visibility = if (selectedItem.recommended) View.VISIBLE else View.GONE
+        val params = if (selectedItem.parameterBillions > 0.0) {
+            String.format(Locale.US, "%.1fB", selectedItem.parameterBillions)
+        } else {
+            "4B"
+        }
+        val ram = if (selectedItem.minRamGb > 0) "建议 ${selectedItem.minRamGb} GB+ 内存机型" else "建议 6 GB+ 内存机型"
+        val size = if (selectedItem.sizeBytes > 0L) "约 ${selectedItem.approxSizeMb()} MB" else "体积待更新"
+        val summaryLine = selectedItem.summary.trim().lineSequence().firstOrNull().orEmpty().take(60)
+        meta.text = "$params · $size · $ram" + if (summaryLine.isNotEmpty()) "\n$summaryLine" else ""
+
+        val progress = llmProgressBar
+        when (state) {
+            is LocalModelInstallState.Downloading -> {
+                progress?.visibility = View.VISIBLE
+                progress?.isIndeterminate = false
+                progress?.progress = state.percent.coerceIn(0, 100)
+            }
+            LocalModelInstallState.Verifying -> {
+                progress?.visibility = View.VISIBLE
+                progress?.isIndeterminate = true
+            }
+            else -> {
+                progress?.visibility = View.GONE
+                progress?.isIndeterminate = false
+            }
+        }
+        progress?.progressTintList = android.content.res.ColorStateList.valueOf(palette.accentPrimary)
+        progress?.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(palette.bgSurfaceAlt)
+
+        val download = llmDownloadButton
+        val cancel = llmCancelButton
+        val uninstall = llmUninstallButton
+        val activate = llmActivateButton
+        when (state) {
+            is LocalModelInstallState.Downloading -> {
+                download?.text = "下载中… ${state.percent}%（支持续传）"
+                download?.isEnabled = false
+                download?.visibility = View.VISIBLE
+                cancel?.visibility = View.VISIBLE
+            }
+            LocalModelInstallState.Verifying -> {
+                download?.text = "正在校验 SHA-256…"
+                download?.isEnabled = false
+                download?.visibility = View.VISIBLE
+                cancel?.visibility = View.GONE
+            }
+            is LocalModelInstallState.Error -> {
+                download?.text = "继续下载（断点续传）"
+                download?.isEnabled = true
+                download?.visibility = View.VISIBLE
+                cancel?.visibility = View.GONE
+            }
+            is LocalModelInstallState.Installed -> {
+                download?.text = "重新下载"
+                download?.isEnabled = true
+                download?.visibility = View.VISIBLE
+                cancel?.visibility = View.GONE
+            }
+            LocalModelInstallState.NotInstalled -> {
+                download?.text = "下载 / 续传"
+                download?.isEnabled = true
+                download?.visibility = View.VISIBLE
+                cancel?.visibility = View.GONE
+            }
+        }
+        download?.let {
+            MarsLegacyPanelStyler.mark(it, Role.PRIMARY_ACTION)
+            MarsLegacyPanelStyler.apply(it, palette)
+        }
+        uninstall?.visibility = if (installed && state !is LocalModelInstallState.Downloading) View.VISIBLE else View.GONE
+        uninstall?.let { MarsLegacyPanelStyler.apply(it, palette) }
+        activate?.visibility = if (installed && activeId != modelId && state !is LocalModelInstallState.Downloading) View.VISIBLE else View.GONE
+        activate?.let { MarsLegacyPanelStyler.apply(it, palette) }
+        cancel?.let { MarsLegacyPanelStyler.apply(it, palette) }
+        llmImportButton?.let { MarsLegacyPanelStyler.apply(it, palette) }
+        llmImportButton?.visibility = View.VISIBLE
+    }
+
     private fun bindLocalModelListeners() {
         val lifecycle = (activity as? LifecycleOwner)?.lifecycle
         if (localModelListener == null) {
@@ -2514,6 +3003,7 @@ internal class SettingsPanelSection(
                 mainHandler.post {
                     if (!activity.isDestroyed && !activity.isFinishing) {
                         renderLocalModelPicker(snap)
+                        renderLocalLlmCatalog(snap)
                         renderOfflineAsrRow()
                     }
                 }
@@ -3080,6 +3570,7 @@ internal class SettingsPanelSection(
 
         voiceprintEnrollButton.text = enrollment.enrollButtonLabel
         voiceprintEnrollButton.alpha = if (enrollment.canEnroll) 1.0f else 0.72f
+        renderLocalLlmCatalog(snapshot)
     }
 
     private fun renderModelBlock(

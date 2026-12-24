@@ -3,10 +3,15 @@ package org.mobileagent.v2.app.offline
 import android.content.Context
 import org.mobileagent.v2.marsnative.*
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 
 /** Small injectable facade keeps feature logic testable without loading libmars_native.so on the JVM. */
 interface OfflineKbFacade : AutoCloseable {
     val loadedDbCount: Int
+    val engineName: String get() = "原生"
     fun search(query: String, limit: Int): List<KbHitDto>
 }
 
@@ -56,6 +61,8 @@ object OfflineKnowledgeTokenizer {
 }
 
 object OfflineDbPaths {
+    const val MAX_KNOWLEDGE_DB_BYTES = 256L * 1024 * 1024
+
     fun knowledgeBases(filesDir: File): List<String> = listOf(
         File(filesDir, "offline/updates/kb_zh.db"),
         File(filesDir, "offline/kb_zh.db"),
@@ -63,10 +70,81 @@ object OfflineDbPaths {
 
     fun rescuePoi(filesDir: File): String? = File(filesDir, "offline/rescue_poi.db").takeIf(File::isFile)?.canonicalPath
 
-    fun openKnowledge(context: Context): OfflineKbFacade? = try {
-        val paths = knowledgeBases(context.applicationContext.filesDir)
-        if (paths.isEmpty()) null else NativeOfflineKbFacade(OfflineKbStore.open(paths))
-    } catch (_: UnsatisfiedLinkError) { null } catch (_: OfflineNativeException) { null }
+    fun openKnowledge(context: Context): OfflineKbFacade? {
+        val appContext = context.applicationContext
+        OfflineSeedKbBootstrap.ensureSeedInstalled(appContext.filesDir) {
+            runCatching { appContext.assets.open(OfflineSeedKbBootstrap.SEED_ASSET_PATH) }.getOrNull()
+        }
+        val paths = knowledgeBases(appContext.filesDir)
+        if (paths.isEmpty()) return null
+        return try {
+            NativeOfflineKbFacade(OfflineKbStore.open(paths))
+        } catch (_: UnsatisfiedLinkError) {
+            AndroidSqliteOfflineKbFacade.open(paths)
+        } catch (_: OfflineNativeException) {
+            AndroidSqliteOfflineKbFacade.open(paths)
+        } catch (_: Throwable) {
+            AndroidSqliteOfflineKbFacade.open(paths)
+        }
+    }
+
+    fun installUpdatedKnowledgeDb(context: Context, source: InputStream): File {
+        val filesDir = context.applicationContext.filesDir
+        val offlineDir = File(filesDir, "offline")
+        val updatesDir = File(offlineDir, "updates")
+        val tempDir = File(offlineDir, ".tmp")
+        if (!tempDir.exists() && !tempDir.mkdirs() && !tempDir.isDirectory) {
+            throw IOException("无法创建百科库临时目录")
+        }
+        val temp = File.createTempFile("kb_zh_", ".tmp", tempDir)
+        try {
+            var total = 0L
+            FileOutputStream(temp).use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val count = source.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    total = try {
+                        Math.addExact(total, count.toLong())
+                    } catch (_: ArithmeticException) {
+                        throw IOException("百科库文件过大")
+                    }
+                    if (total > MAX_KNOWLEDGE_DB_BYTES) throw IOException("百科库文件超过 256 MB 上限")
+                    output.write(buffer, 0, count)
+                }
+                output.fd.sync()
+            }
+            if (total <= 0L) throw IOException("百科库文件为空")
+            val header = ByteArray(16)
+            var headerRead = 0
+            FileInputStream(temp).use { stream ->
+                while (headerRead < header.size) {
+                    val count = stream.read(header, headerRead, header.size - headerRead)
+                    if (count < 0) break
+                    headerRead += count
+                }
+            }
+            if (headerRead < header.size || !OfflineKbTokenizer.isValidSqliteHeader(header)) {
+                throw IOException("不是有效的 SQLite 百科库文件")
+            }
+            if (!AndroidSqliteOfflineKbFacade.validateKnowledgeDbFile(temp)) {
+                throw IOException("百科库结构校验失败")
+            }
+            val (size, sha256) = FileInputStream(temp).use { StreamingSha256.digest(it) }
+            if (size != total) throw IOException("百科库大小校验失败")
+            val manifest = OfflinePackageManifest("kb_zh.db", size, sha256)
+            return FileInputStream(temp).use { sourceStream ->
+                OfflinePackageInstaller(updatesDir).install(manifest, sourceStream)
+            }
+        } catch (error: IOException) {
+            throw error
+        } catch (error: Throwable) {
+            throw IOException("百科库导入失败", error)
+        } finally {
+            runCatching { temp.delete() }
+        }
+    }
 
     fun openRescue(context: Context): RescueNavFacade? = try {
         NativeRescueNavFacade(RescueNavEngine.open(rescuePoi(context.applicationContext.filesDir)))

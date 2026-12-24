@@ -8,7 +8,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::uninstall::{Layout, Platform};
 
@@ -834,6 +834,160 @@ pub(crate) fn resolved_paths_for_config_dir(config_dir: &Path) -> ResolvedPaths 
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SandboxDoctorStatus {
+    pub bwrap_available: bool,
+    pub bwrap_path: Option<String>,
+    pub userns_ok: bool,
+    pub remediation: Option<String>,
+}
+
+pub(crate) const BWRAP_REMEDIATION: &str = "bubblewrap sandbox is unavailable or unprivileged user/network/pid namespaces are restricted; abel-hostd will refuse to run agent commands unsandboxed. Install bubblewrap and on Ubuntu 24.04+ run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (persist in /etc/sysctl.d/99-abel-userns.conf) or install an AppArmor profile allowing userns for abel-hostd.";
+
+impl SandboxDoctorStatus {
+    pub(crate) fn diagnose() -> Self {
+        let path = find_bwrap_binary();
+        let Some(path) = path else {
+            return Self {
+                bwrap_available: false,
+                bwrap_path: None,
+                userns_ok: false,
+                remediation: Some(BWRAP_REMEDIATION.to_string()),
+            };
+        };
+        let userns_ok = probe_bwrap_namespaces(&path);
+        Self {
+            bwrap_available: true,
+            bwrap_path: Some(path.to_string_lossy().into_owned()),
+            userns_ok,
+            remediation: if userns_ok {
+                None
+            } else {
+                Some(BWRAP_REMEDIATION.to_string())
+            },
+        }
+    }
+
+    fn to_json_object(&self) -> String {
+        let path_json = match &self.bwrap_path {
+            Some(path) => format!("\"{}\"", json_escape(path)),
+            None => "null".to_string(),
+        };
+        let remediation_json = match &self.remediation {
+            Some(text) => format!("\"{}\"", json_escape(text)),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"bwrap_available\":{},\"bwrap_path\":{},\"userns_ok\":{},\"remediation\":{}}}",
+            self.bwrap_available, path_json, self.userns_ok, remediation_json
+        )
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_bwrap_binary() -> Option<PathBuf> {
+    let fixed = PathBuf::from("/usr/bin/bwrap");
+    if is_executable_file(&fixed) {
+        return Some(fixed);
+    }
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join("bwrap");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_bwrap_namespaces(bwrap_path: &Path) -> bool {
+    let mut command = Command::new(bwrap_path);
+    command
+        .args([
+            "--unshare-user",
+            "--unshare-net",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let started = Instant::now();
+    let timeout = Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderVaultDoctorStatus {
+    pub configured: bool,
+    pub path_source: String,
+    pub mode_ok: bool,
+    pub seat_count: usize,
+    pub local_only_seat_count: usize,
+    pub error: Option<String>,
+}
+
+impl ProviderVaultDoctorStatus {
+    fn to_json_object(&self) -> String {
+        let source_json = format!("\"{}\"", json_escape(&self.path_source));
+        let error_json = match &self.error {
+            Some(error) => format!("\"{}\"", json_escape(error)),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"configured\":{},\"path_source\":{},\"mode_ok\":{},\"seat_count\":{},\"local_only_seat_count\":{},\"error\":{}}}",
+            self.configured,
+            source_json,
+            self.mode_ok,
+            self.seat_count,
+            self.local_only_seat_count,
+            error_json
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DoctorReport {
     pub schema: &'static str,
     pub product: &'static str,
@@ -853,6 +1007,8 @@ pub(crate) struct DoctorReport {
     pub soft_params: SoftParams,
     pub environment: EnvSnapshot,
     pub iroh_transport: bool,
+    pub sandbox: SandboxDoctorStatus,
+    pub provider_vault: ProviderVaultDoctorStatus,
     pub identity_present: bool,
     pub node_id_prefix: Option<String>,
     pub authorized_peer_count: usize,
@@ -887,6 +1043,8 @@ impl DoctorReport {
         };
         let resolved_paths_json = self.resolved_paths.to_json_object();
         let soft_params_json = self.soft_params.to_json_object();
+        let sandbox_json = self.sandbox.to_json_object();
+        let provider_vault_json = self.provider_vault.to_json_object();
         let checks = self
             .checks
             .iter()
@@ -932,6 +1090,8 @@ impl DoctorReport {
                 "\"sensitive_env_count\":{}",
                 "}},",
                 "\"features\":{{\"iroh_transport\":{}}},",
+                "\"sandbox\":{},",
+                "\"provider_vault\":{},",
                 "\"identity_present\":{},",
                 "\"node_id_prefix\":{},",
                 "\"authorized_peer_count\":{},",
@@ -963,6 +1123,8 @@ impl DoctorReport {
             self.environment.config_env_present,
             self.environment.sensitive_env_count,
             self.iroh_transport,
+            sandbox_json,
+            provider_vault_json,
             self.identity_present,
             node_id_prefix_json,
             self.authorized_peer_count,
@@ -1033,6 +1195,24 @@ impl DoctorReport {
         out.push_str(&format!(
             "iroh_transport: {}\n",
             self.iroh_transport
+        ));
+        out.push_str(&format!(
+            "sandbox: bwrap_available={} userns_ok={} bwrap_path={}\n",
+            self.sandbox.bwrap_available,
+            self.sandbox.userns_ok,
+            self.sandbox.bwrap_path.as_deref().unwrap_or("none")
+        ));
+        if let Some(remediation) = &self.sandbox.remediation {
+            out.push_str(&format!("sandbox_remediation: {}\n", remediation));
+        }
+        out.push_str(&format!(
+            "provider_vault: configured={} path_source={} mode_ok={} seat_count={} local_only_seat_count={} error={}\n",
+            self.provider_vault.configured,
+            self.provider_vault.path_source,
+            self.provider_vault.mode_ok,
+            self.provider_vault.seat_count,
+            self.provider_vault.local_only_seat_count,
+            self.provider_vault.error.as_deref().unwrap_or("none")
         ));
         out.push_str(&format!("identity_present: {}\n", self.identity_present));
         out.push_str(&format!(
@@ -1175,6 +1355,240 @@ pub(crate) fn collect() -> DoctorReport {
     collect_from(platform, layout, binary, elevated, environment)
 }
 
+#[cfg(feature = "agent-sandbox")]
+fn collect_provider_vault_status(resolved_paths: &ResolvedPaths) -> ProviderVaultDoctorStatus {
+    let workspace = if resolved_paths.workspace_dir.starts_with('<') {
+        None
+    } else {
+        Some(Path::new(&resolved_paths.workspace_dir))
+    };
+    let allowed: Vec<PathBuf> = resolved_paths
+        .allowed_roots
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let status = crate::provider_vault::diagnose_provider_vault(workspace, &allowed);
+    ProviderVaultDoctorStatus {
+        configured: status.configured,
+        path_source: status.path_source.to_string(),
+        mode_ok: status.mode_ok,
+        seat_count: status.seat_count,
+        local_only_seat_count: status.local_only_seat_count,
+        error: status.error,
+    }
+}
+
+#[cfg(not(feature = "agent-sandbox"))]
+fn collect_provider_vault_status(resolved_paths: &ResolvedPaths) -> ProviderVaultDoctorStatus {
+    let env_value = |name: &str| -> Option<String> {
+        env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let resolved = if let Some(path) = env_value("ABEL_PROVIDERS_CONFIG") {
+        Some((PathBuf::from(path), "env"))
+    } else if let Some(xdg) = env_value("XDG_CONFIG_HOME") {
+        Some((
+            PathBuf::from(xdg)
+                .join("abel-hostd")
+                .join("providers.json"),
+            "default",
+        ))
+    } else if let Some(home) = env_value("HOME") {
+        Some((
+            PathBuf::from(home)
+                .join(".config")
+                .join("abel-hostd")
+                .join("providers.json"),
+            "default",
+        ))
+    } else {
+        None
+    };
+    let Some((path, source)) = resolved else {
+        return ProviderVaultDoctorStatus {
+            configured: false,
+            path_source: "none".to_string(),
+            mode_ok: false,
+            seat_count: 0,
+            local_only_seat_count: 0,
+            error: None,
+        };
+    };
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ProviderVaultDoctorStatus {
+                configured: false,
+                path_source: source.to_string(),
+                mode_ok: false,
+                seat_count: 0,
+                local_only_seat_count: 0,
+                error: None,
+            };
+        }
+        Err(_) => {
+            return ProviderVaultDoctorStatus {
+                configured: false,
+                path_source: source.to_string(),
+                mode_ok: false,
+                seat_count: 0,
+                local_only_seat_count: 0,
+                error: Some("failed to inspect providers.json metadata".to_string()),
+            };
+        }
+    };
+    let reject = |mode_ok: bool, message: String| ProviderVaultDoctorStatus {
+        configured: false,
+        path_source: source.to_string(),
+        mode_ok,
+        seat_count: 0,
+        local_only_seat_count: 0,
+        error: Some(message),
+    };
+    if metadata.file_type().is_symlink() {
+        return reject(false, "providers.json must not be a symbolic link".to_string());
+    }
+    if !metadata.file_type().is_file() {
+        return reject(false, "providers.json must be a regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return reject(
+                false,
+                "providers.json permissions are too permissive (group/other access is forbidden; use 0600 or 0400)".to_string(),
+            );
+        }
+    }
+    if metadata.len() > 256 * 1024 {
+        return reject(
+            true,
+            "providers.json exceeds the 262144 byte limit".to_string(),
+        );
+    }
+    let canonical = match fs::canonicalize(&path) {
+        Ok(path) => path,
+        Err(_) => return reject(false, "failed to resolve providers.json path".to_string()),
+    };
+    let mut cursor = canonical.parent();
+    while let Some(dir) = cursor {
+        if fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return reject(
+                true,
+                "providers.json must be stored outside repositories and workspace directories"
+                    .to_string(),
+            );
+        }
+        match dir.parent() {
+            Some(parent) if parent != dir => cursor = Some(parent),
+            _ => break,
+        }
+    }
+    let mut roots: Vec<&str> = resolved_paths.allowed_roots.iter().map(String::as_str).collect();
+    if !resolved_paths.workspace_dir.starts_with('<') {
+        roots.push(resolved_paths.workspace_dir.as_str());
+    }
+    for root in roots {
+        let root_path = Path::new(root);
+        let resolved_root = fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+        if canonical.starts_with(&resolved_root) {
+            return reject(
+                true,
+                "providers.json must be stored outside repositories and workspace directories"
+                    .to_string(),
+            );
+        }
+    }
+    let raw = match fs::read_to_string(&canonical) {
+        Ok(raw) => raw,
+        Err(_) => return reject(false, "failed to read providers.json".to_string()),
+    };
+    match stdlib_vault_counts(&raw) {
+        Ok((seat_count, local_only_seat_count)) => ProviderVaultDoctorStatus {
+            configured: true,
+            path_source: source.to_string(),
+            mode_ok: true,
+            seat_count,
+            local_only_seat_count,
+            error: None,
+        },
+        Err(message) => reject(true, message),
+    }
+}
+
+#[cfg(not(feature = "agent-sandbox"))]
+fn stdlib_vault_counts(raw: &str) -> Result<(usize, usize), String> {
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    skip_json_ws(bytes, &mut index);
+    if bytes.get(index) != Some(&b'{') {
+        return Err("providers.json is not valid JSON".to_string());
+    }
+    index += 1;
+    let mut seat_count = 0usize;
+    let mut local_only_seat_count = 0usize;
+    let mut saw_seats = false;
+    loop {
+        skip_json_ws(bytes, &mut index);
+        match bytes.get(index) {
+            Some(b'}') => break,
+            Some(b',') => {
+                index += 1;
+                continue;
+            }
+            Some(b'"') => {}
+            _ => return Err("providers.json is not valid JSON".to_string()),
+        }
+        let key = parse_json_string(raw, &mut index)?;
+        skip_json_ws(bytes, &mut index);
+        if bytes.get(index) != Some(&b':') {
+            return Err("providers.json is not valid JSON".to_string());
+        }
+        index += 1;
+        skip_json_ws(bytes, &mut index);
+        if key == "seats" {
+            if bytes.get(index) != Some(&b'[') {
+                return Err("providers.json seats must be an array".to_string());
+            }
+            saw_seats = true;
+            index += 1;
+            loop {
+                skip_json_ws(bytes, &mut index);
+                match bytes.get(index) {
+                    Some(b']') => {
+                        index += 1;
+                        break;
+                    }
+                    Some(b',') => {
+                        index += 1;
+                        continue;
+                    }
+                    Some(b'{') => {}
+                    _ => return Err("providers.json is not valid JSON".to_string()),
+                }
+                let start = index;
+                skip_json_value(bytes, raw, &mut index)?;
+                let seat_slice = raw
+                    .get(start..index)
+                    .ok_or_else(|| "providers.json is not valid JSON".to_string())?;
+                seat_count += 1;
+                if json_string_field(seat_slice, "target_scope").as_deref() == Some("local_only") {
+                    local_only_seat_count += 1;
+                }
+            }
+        } else {
+            skip_json_value(bytes, raw, &mut index)?;
+        }
+    }
+    if !saw_seats {
+        return Err("providers.json seats must be an array".to_string());
+    }
+    Ok((seat_count, local_only_seat_count))
+}
+
 pub(crate) fn collect_from(
     platform: Platform,
     layout: Option<Layout>,
@@ -1226,6 +1640,9 @@ pub(crate) fn collect_from(
         };
 
     let iroh_transport = cfg!(feature = "iroh-transport");
+    let sandbox = SandboxDoctorStatus::diagnose();
+    let provider_vault = collect_provider_vault_status(&resolved_paths);
+    let sandbox_ready = sandbox.bwrap_available && sandbox.userns_ok;
     let checks = vec![
         CheckResult {
             id: "os_supported",
@@ -1272,6 +1689,16 @@ pub(crate) fn collect_from(
             severity: "info",
             message: "iroh-transport feature compile state",
         },
+        CheckResult {
+            id: "sandbox_bwrap",
+            ok: sandbox_ready,
+            severity: "warn",
+            message: if sandbox_ready {
+                "bubblewrap sandbox supports user/network/pid namespaces"
+            } else {
+                "bubblewrap sandbox unavailable or namespaces restricted; unsandboxed fallback is forbidden"
+            },
+        },
     ];
     let ok = !checks.iter().any(CheckResult::is_blocking_failure);
 
@@ -1294,6 +1721,8 @@ pub(crate) fn collect_from(
         soft_params,
         environment,
         iroh_transport,
+        sandbox,
+        provider_vault,
         identity_present: host_state.identity_present,
         node_id_prefix: host_state.node_id_prefix,
         authorized_peer_count: host_state.authorized_peer_count,
@@ -1840,6 +2269,70 @@ mod tests {
             Some(value) => env::set_var("ABEL_BIND_UDP_ADDR", value),
             None => env::remove_var("ABEL_BIND_UDP_ADDR"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_provider_vault_mode_ok_is_false_for_missing_permissive_and_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::uninstall::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = env::var_os("ABEL_PROVIDERS_CONFIG");
+        let root = env::temp_dir().join(format!(
+            "abel-doctor-vault-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let resolved = ResolvedPaths {
+            state_dir: root.join("state").display().to_string(),
+            data_dir: root.join("data").display().to_string(),
+            config_dir: root.join("config").display().to_string(),
+            workspace_dir: root.join("workspace").display().to_string(),
+            doctor_cache_dir: root.join("cache").display().to_string(),
+            allowed_roots: Vec::new(),
+            bind_addr: "127.0.0.1:0".to_string(),
+        };
+
+        // Missing file -> configured=false, mode_ok=false
+        let missing = vault_dir.join("missing.json");
+        env::set_var("ABEL_PROVIDERS_CONFIG", &missing);
+        let status_missing = collect_provider_vault_status(&resolved);
+        assert!(!status_missing.configured);
+        assert!(!status_missing.mode_ok);
+
+        // Permissive 0644 -> configured=false, mode_ok=false
+        let permissive = vault_dir.join("permissive.json");
+        fs::write(&permissive, "{}").unwrap();
+        fs::set_permissions(&permissive, fs::Permissions::from_mode(0o644)).unwrap();
+        env::set_var("ABEL_PROVIDERS_CONFIG", &permissive);
+        let status_0644 = collect_provider_vault_status(&resolved);
+        assert!(!status_0644.configured);
+        assert!(!status_0644.mode_ok);
+
+        // Unreadable 0000 (when not running as root) -> configured=false, mode_ok=false
+        if !is_elevated() {
+            let unreadable = vault_dir.join("unreadable.json");
+            fs::write(&unreadable, "{}").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            env::set_var("ABEL_PROVIDERS_CONFIG", &unreadable);
+            let status_unreadable = collect_provider_vault_status(&resolved);
+            assert!(!status_unreadable.configured);
+            assert!(!status_unreadable.mode_ok);
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        match previous {
+            Some(value) => env::set_var("ABEL_PROVIDERS_CONFIG", value),
+            None => env::remove_var("ABEL_PROVIDERS_CONFIG"),
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
 }

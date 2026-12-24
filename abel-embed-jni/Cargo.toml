@@ -1,0 +1,25 @@
+[package]
+name = "abel-embed-jni"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "Thin JNI bridge over dynamically bound ONNX Runtime for on-device embeddings"
+license = "MIT"
+publish = false
+
+[lib]
+name = "abel_embed_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = { version = "=0.21.1", default-features = false }
+
+[build-dependencies]
+cc = "=1.15.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -129,6 +129,50 @@ class MarsVariantUiPolicyTest {
     }
 
     @Test
+    fun sheetFormatterMapsAllKnownToolsToReadableLabelsWithoutFallback() {
+        val expectedLabels = mapOf(
+            VariantToolPolicy.TOOL_SEARCH_KNOWLEDGE_BASE to "知识库检索",
+            VariantToolPolicy.TOOL_READ_WORKSPACE_DOCUMENT to "工作区只读",
+            VariantToolPolicy.TOOL_LIST_GUI_PLAYBOOKS to "示教列表",
+            VariantToolPolicy.TOOL_COMPARE_PRODUCT_PRICES to "比价",
+            VariantToolPolicy.TOOL_INSPECT_CURRENT_SCREEN to "读屏",
+            VariantToolPolicy.TOOL_RECORD_LANGUAGE_NOTE to "记录语言笔记",
+            VariantToolPolicy.TOOL_RUN_AUDITED_NODE_COMMAND to "受审电脑命令",
+            VariantToolPolicy.TOOL_MEMORY_SEARCH to "记忆搜索",
+            VariantToolPolicy.TOOL_HOST_RAG_SEARCH to "宿主机知识检索",
+            VariantToolPolicy.TOOL_ACTIVATE_SPECIALIST to "专精调度",
+            VariantToolPolicy.TOOL_DISCOVER_TOOLS to "工具发现",
+            VariantToolPolicy.TOOL_RECALL_MEMORY to "记忆召回",
+            VariantToolPolicy.TOOL_UPSERT_WORKSTREAM to "任务流更新",
+            VariantToolPolicy.TOOL_RECORD_TACTICAL_LESSON to "经验记录",
+        )
+        assertEquals(14, expectedLabels.size)
+        for ((toolId, expectedLabel) in expectedLabels) {
+            val actual = VariantSheetFormatter.formatTools(setOf(toolId), emptySet())
+            assertEquals(expectedLabel, actual, "unexpected label for $toolId")
+            assertFalse(actual.contains("其他受限工具"), "$toolId must not fall back")
+        }
+    }
+
+    @Test
+    fun sheetFormatterDeduplicatesUnknownToolFallbackLabels() {
+        val unknownActive = setOf("unknown_tool_a", "unknown_tool_b")
+        val unknownPruned = setOf("unknown_tool_c", "unknown_tool_d")
+        val formatted = VariantSheetFormatter.formatTools(unknownActive, unknownPruned)
+        assertEquals("其他受限工具（已裁剪：其他受限工具）", formatted)
+        assertFalse(formatted.contains("其他受限工具、其他受限工具"))
+        assertFalse(formatted.contains("其他受限工具（已裁剪：其他受限工具、"))
+        assertEquals(
+            "其他受限工具",
+            VariantSheetFormatter.formatTools(unknownActive, emptySet()),
+        )
+        assertEquals(
+            "无（纯对话只读）（已裁剪：其他受限工具）",
+            VariantSheetFormatter.formatTools(emptySet(), unknownPruned),
+        )
+    }
+
+    @Test
     fun variantUiSourcesRespectMattePolicyTabularNumsAndNoForbiddenTokens() {
         val root = sequenceOf(File("src/main/kotlin"), File("app/src/main/kotlin")).first(File::isDirectory)
         val files = listOf(

@@ -259,9 +259,12 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         })
         quickSeedRow.apply {
             orientation = if (elderCare) VERTICAL else HORIZONTAL
+            setPaddingRelative(0, 0, dp(8), 0)
         }
         val seedContainer = if (elderCare) quickSeedRow else android.widget.HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
             addView(quickSeedRow)
         }
         addView(seedContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -388,8 +391,9 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         detailRowsView.setTextColor(palette.textPrimary)
 
         val interactive = !snapshot.isLoading
+        val canReset = interactive && (!active.isGeneral || snapshot.locked)
         lockToggleButton.isEnabled = interactive
-        resetGeneralButton.isEnabled = interactive && (!active.isGeneral || snapshot.locked)
+        resetGeneralButton.isEnabled = canReset
 
         lockToggleButton.text = if (snapshot.locked) "解锁自动切换" else "锁定当前专精"
         lockToggleButton.setTextColor(if (snapshot.locked) palette.inkPrimary else palette.textPrimary)
@@ -400,8 +404,9 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             radiusDp = MarsShape.CHIP_RADIUS_DP,
         )
 
+        resetGeneralButton.alpha = if (canReset) 1f else 0.45f
         resetGeneralButton.setTextColor(
-            if (resetGeneralButton.isEnabled) palette.textPrimary else palette.textHint,
+            if (canReset) palette.textPrimary else palette.textHint,
         )
         resetGeneralButton.background = MarsDrawables.roundedRect(
             context,

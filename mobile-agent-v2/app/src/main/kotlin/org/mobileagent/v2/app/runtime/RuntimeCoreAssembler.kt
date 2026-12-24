@@ -55,6 +55,7 @@ import org.mobileagent.v2.app.feedback.FeedbackRuntime
 import org.mobileagent.v2.app.location.AndroidUserLocationProvider
 import org.mobileagent.v2.app.location.UserLocationProvider
 import org.mobileagent.v2.app.memory.AgentLessonStore
+import org.mobileagent.v2.app.model.LocalModelPackageManager
 import org.mobileagent.v2.app.memory.MemoryRuntimeModule
 import org.mobileagent.v2.app.rag.MemorySearchToolHandler
 import org.mobileagent.v2.app.rag.HostRagE1Invoker
@@ -238,6 +239,12 @@ internal class RuntimeCoreAssembler(
             },
             embeddingConfigProvider = { serviceRegistry.config.loadEmbeddingConfig() },
             embeddingSettingsProvider = { serviceRegistry.config.load() },
+            localEmbeddingModelFilesProvider = { modelId ->
+                LocalModelPackageManager.resolveInstalledEmbeddingModelFiles(
+                    rootDir = File(appContext.filesDir, LocalModelPackageManager.ROOT_DIR_NAME),
+                    modelId = modelId,
+                )
+            },
         ).also(org.mobileagent.v2.app.memory.MemoryRuntimeLocator::register)
     }
     val knowledgeBase get() = memoryRuntime.knowledgeBase

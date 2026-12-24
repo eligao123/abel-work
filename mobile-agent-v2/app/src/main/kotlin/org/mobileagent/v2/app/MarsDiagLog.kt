@@ -98,6 +98,15 @@ internal object MarsDiagLog {
     @Volatile
     internal var localFileHook: ((DiagEntry) -> Unit)? = null
 
+    fun agentHook(event: String, summary: String) {
+        val safeEvent = safeDiagValue(event)
+        val safeSummary = ToolOutputSanitizer.redact(summary)
+            .filter { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in "_,=.:-" }
+            .take(240)
+            .ifBlank { "UNKNOWN" }
+        emit("AgentHooks", "event=AGENT_HOOK hookEvent=$safeEvent summary=$safeSummary")
+    }
+
     fun screenRisk(
         tier: String,
         finding: ScreenRiskInspector.Finding,

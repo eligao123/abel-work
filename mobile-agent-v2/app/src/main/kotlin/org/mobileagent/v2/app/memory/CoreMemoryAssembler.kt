@@ -73,6 +73,68 @@ class CoreMemoryAssembler {
         return text.take(charBudget.coerceAtLeast(0))
     }
 
+    /**
+     * Convenience entry for unified fixed-state + dynamic-recall prompt assembly.
+     * Existing [buildColdStartBlock] and [buildWorkstreamResumeContext] remain unchanged.
+     */
+    fun assembleUnifiedPrompt(
+        soulDocument: String? = null,
+        workstreamState: String? = null,
+        coreInvariants: String? = null,
+        lessons: String? = null,
+        hybridRecall: String? = null,
+        projectMemory: String? = null,
+        policy: PromptAssemblyBudgetPolicy = PromptAssemblyBudgetPolicy(),
+        nonceGenerator: (() -> String)? = null,
+        includeSlotLabels: Boolean = true,
+    ): AssembledPromptResult {
+        fun labelOf(id: PromptSlotId): String = if (includeSlotLabels) id.name else ""
+        val slots = listOf(
+            PromptSlotInput(
+                id = PromptSlotId.SOUL_DOCUMENT,
+                kind = PromptSlotKind.FIXED_STATE,
+                label = labelOf(PromptSlotId.SOUL_DOCUMENT),
+                content = soulDocument.orEmpty(),
+            ),
+            PromptSlotInput(
+                id = PromptSlotId.WORKSTREAM_STATE,
+                kind = PromptSlotKind.FIXED_STATE,
+                label = labelOf(PromptSlotId.WORKSTREAM_STATE),
+                content = workstreamState.orEmpty(),
+            ),
+            PromptSlotInput(
+                id = PromptSlotId.CORE_INVARIANTS,
+                kind = PromptSlotKind.FIXED_STATE,
+                label = labelOf(PromptSlotId.CORE_INVARIANTS),
+                content = coreInvariants.orEmpty(),
+            ),
+            PromptSlotInput(
+                id = PromptSlotId.AGENT_LESSONS,
+                kind = PromptSlotKind.DYNAMIC_RECALL,
+                label = labelOf(PromptSlotId.AGENT_LESSONS),
+                content = lessons.orEmpty(),
+            ),
+            PromptSlotInput(
+                id = PromptSlotId.HYBRID_RECALL,
+                kind = PromptSlotKind.DYNAMIC_RECALL,
+                label = labelOf(PromptSlotId.HYBRID_RECALL),
+                content = hybridRecall.orEmpty(),
+            ),
+            PromptSlotInput(
+                id = PromptSlotId.PROJECT_MEMORY,
+                kind = PromptSlotKind.DYNAMIC_RECALL,
+                label = labelOf(PromptSlotId.PROJECT_MEMORY),
+                content = projectMemory.orEmpty(),
+            ),
+        )
+        val pipeline = if (nonceGenerator == null) {
+            PromptAssemblyPipeline(policy)
+        } else {
+            PromptAssemblyPipeline(policy, nonceGenerator)
+        }
+        return pipeline.assemble(slots)
+    }
+
     private fun sanitizeText(raw: String): String {
         if (raw.isBlank()) return ""
         return raw.replace("\r\n", "\n").replace('\r', '\n')
