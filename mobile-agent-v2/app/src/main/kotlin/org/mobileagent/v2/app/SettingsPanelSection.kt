@@ -102,6 +102,7 @@ import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler.Role
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
 import org.mobileagent.v2.app.ui.theme.MarsThemedSpinnerAdapter
+import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsThemeController
 import org.mobileagent.v2.app.ui.theme.MarsType
 import org.mobileagent.v2.app.ui.widget.MarsDrawables
@@ -234,6 +235,7 @@ internal class SettingsPanelSection(
     private lateinit var abelWorkTunnelRow: MenuCategoryRow
     private lateinit var webSearchConfigRow: MenuCategoryRow
     private val updateCategoryRows = mutableListOf<MenuCategoryRow>()
+    private val developerOnlyHomeItems = mutableListOf<Pair<View, View?>>()
     private lateinit var providerRow: SettingRow
     private lateinit var primaryModelRow: SettingRow
     private lateinit var credentialsRow: SettingRow
@@ -852,15 +854,26 @@ internal class SettingsPanelSection(
 
         val updateCard = card("应用更新", showTitle = false).apply {
             updateRow = updateCategoryRow("应用更新", "", ::checkOtaUpdate)
+            webSearchConfigRow = updateCategoryRow("联网搜索引擎", "", ::showWebSearchConfigDialog)
+            abelWorkTunnelRow = updateCategoryRow(AbelWorkTunnelCopy.ENTRY_TITLE, AbelWorkTunnelCopy.UNPAIRED_SUMMARY, ::showAbelWorkTunnelDialog)
             otaSourceRow = updateCategoryRow("应用更新源", "", ::showOtaSourceDialog)
             uploadDiagnosticsRow = updateCategoryRow("上传诊断日志", "", ::confirmDiagnosticsUpload)
             marsOpsConfigRow = updateCategoryRow("Mars Ops 后台配置", "", ::showMarsOpsConfig)
-            webSearchConfigRow = updateCategoryRow("联网搜索引擎", "", ::showWebSearchConfigDialog)
             auditedNodeConfigRow = updateCategoryRow("远程受审工作站", "", ::showAuditedNodeConfig)
-            abelWorkTunnelRow = updateCategoryRow(AbelWorkTunnelCopy.ENTRY_TITLE, AbelWorkTunnelCopy.UNPAIRED_SUMMARY, ::showAbelWorkTunnelDialog)
-            listOf(updateRow, otaSourceRow, uploadDiagnosticsRow, marsOpsConfigRow, webSearchConfigRow, auditedNodeConfigRow, abelWorkTunnelRow).forEachIndexed { index, settingRow ->
-                if (index > 0) addView(dividerView(), LinearLayout.LayoutParams(-1, activity.dp(1)))
+            developerOnlyHomeItems.clear()
+            val developerRows = setOf(otaSourceRow, uploadDiagnosticsRow, marsOpsConfigRow, auditedNodeConfigRow)
+            listOf(
+                updateRow,
+                webSearchConfigRow,
+                abelWorkTunnelRow,
+                otaSourceRow,
+                uploadDiagnosticsRow,
+                marsOpsConfigRow,
+                auditedNodeConfigRow,
+            ).forEachIndexed { index, settingRow ->
+                val divider = if (index > 0) dividerView().also { addView(it, LinearLayout.LayoutParams(-1, activity.dp(1))) } else null
                 addView(settingRow)
+                if (settingRow in developerRows) developerOnlyHomeItems.add(settingRow to divider)
             }
             updateMarsOpsRows()
         }
@@ -880,13 +893,19 @@ internal class SettingsPanelSection(
     }
 
     private fun updateMarsOpsRows() {
+        val developerMode = isDeveloperModeEnabled()
+        val devVis = if (developerMode) View.VISIBLE else View.GONE
+        developerOnlyHomeItems.forEach { (settingRow, divider) ->
+            settingRow.visibility = devVis
+            divider?.visibility = devVis
+        }
         if (::updateRow.isInitialized) updateRow.setRowEnabled(ready && !otaInProgress)
         if (::otaSourceRow.isInitialized) {
             otaSourceRow.setRowEnabled(ready && !otaInProgress)
             val sourceSummary = when {
                 !ready -> "读取配置中…"
                 cloud.otaSource == EncryptedConfigStore.OtaUpdateSource.GITHUB -> {
-                    val tokenTag = if (!cloud.githubOtaToken.isNullOrBlank()) "PAT 已配置" else "未配置令牌"
+                    val tokenTag = if (!cloud.githubOtaToken.isNullOrBlank()) "PAT 已配置" else "公开源 · 免令牌"
                     "GitHub · ${cloud.githubOtaRepo} ($tokenTag)"
                 }
                 else -> "本地 Mars Ops"
@@ -895,7 +914,14 @@ internal class SettingsPanelSection(
         }
         if (::updateRow.isInitialized) {
             updateRow.setSummary(
-                "当前通道 ${OtaUiPolicy.buildLabel(BuildConfig.FLAVOR, BuildConfig.BUILD_TYPE, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)} · 点击检查更新",
+                OtaUiPolicy.homeSummary(
+                    flavor = BuildConfig.FLAVOR,
+                    channel = BuildConfig.BUILD_TYPE,
+                    versionName = BuildConfig.VERSION_NAME,
+                    versionCode = BuildConfig.VERSION_CODE,
+                    developerMode = developerMode,
+                    inProgress = otaInProgress,
+                ),
             )
         }
         if (::uploadDiagnosticsRow.isInitialized) {
@@ -1359,13 +1385,19 @@ internal class SettingsPanelSection(
     }
 
     private fun showOtaCheckResult(result: MarsOpsOtaClient.CheckResult?) {
+        val developerMode = isDeveloperModeEnabled()
         val builder = when (result) {
             is MarsOpsOtaClient.CheckResult.UpdateAvailable -> {
                 val release = result.release
                 val message = buildString {
-                    append("当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n")
-                    append("当前版本：${BuildConfig.VERSION_NAME}（version_code ${BuildConfig.VERSION_CODE}）\n")
-                    append("可用版本：${release.versionName}（version_code ${release.versionCode}）\n")
+                    if (developerMode) {
+                        append("当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n")
+                        append("当前版本：${BuildConfig.VERSION_NAME}（version_code ${BuildConfig.VERSION_CODE}）\n")
+                        append("可用版本：${release.versionName}（version_code ${release.versionCode}）\n")
+                    } else {
+                        append("当前版本：v${BuildConfig.VERSION_NAME}\n")
+                        append("最新版本：v${release.versionName}\n")
+                    }
                     append("APK 大小 ${formatApkSize(release.sizeBytes)} MB\n\n")
                     append(release.changelog.ifBlank { "本版本暂无更新日志。" })
                     if (result.isVersionCodeDowngrade) append("\n\n此版本号低于当前版本，Android 可能拒绝覆盖安装。")
@@ -1375,31 +1407,53 @@ internal class SettingsPanelSection(
                     .setNegativeButton("稍后", null)
             }
             is MarsOpsOtaClient.CheckResult.UpToDate -> marsOpsDialog("当前已是最新版本")
-                .setMessage("当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n" +
-                    "版本 ${BuildConfig.VERSION_NAME}（version_code ${BuildConfig.VERSION_CODE}）\n" +
-                    "本机 APK SHA-256 ${result.localSha256.take(12)}")
-                .setPositiveButton("知道了", null)
-            MarsOpsOtaClient.CheckResult.NoRelease -> marsOpsDialog("暂无已发布版本")
                 .setMessage(
-                    "当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n" +
-                        OtaUiPolicy.noReleaseMessage(
-                            BuildConfig.FLAVOR,
-                            BuildConfig.BUILD_TYPE,
-                            cloud.otaSource,
-                            cloud.githubOtaRepo,
-                            GithubOtaClient.releaseTagFor(BuildConfig.OTA_FLAVOR_TAG, BuildConfig.BUILD_TYPE),
-                        ),
+                    if (developerMode) {
+                        "当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n" +
+                            "版本 ${BuildConfig.VERSION_NAME}（version_code ${BuildConfig.VERSION_CODE}）\n" +
+                            "本机 APK SHA-256 ${result.localSha256.take(12)}"
+                    } else {
+                        "当前已是最新版本（v${BuildConfig.VERSION_NAME}）。"
+                    },
                 )
-                .setPositiveButton("配置更新源") { _, _ -> showOtaSourceDialog() }
-                .setNegativeButton("关闭", null)
-            is MarsOpsOtaClient.CheckResult.Failure, null -> marsOpsDialog("检查更新失败")
-                .setMessage(if (result is MarsOpsOtaClient.CheckResult.Failure) {
+                .setPositiveButton("知道了", null)
+            MarsOpsOtaClient.CheckResult.NoRelease -> {
+                val noReleaseBody = OtaUiPolicy.noReleaseMessage(
+                    flavor = BuildConfig.FLAVOR,
+                    channel = BuildConfig.BUILD_TYPE,
+                    source = cloud.otaSource,
+                    repo = cloud.githubOtaRepo,
+                    tag = GithubOtaClient.releaseTagFor(BuildConfig.OTA_FLAVOR_TAG, BuildConfig.BUILD_TYPE),
+                    developerMode = developerMode,
+                )
+                val msg = if (developerMode) {
+                    "当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n$noReleaseBody"
+                } else {
+                    noReleaseBody
+                }
+                val dialogBuilder = marsOpsDialog("暂无可用更新").setMessage(msg)
+                if (developerMode) {
+                    dialogBuilder.setPositiveButton("配置更新源") { _, _ -> showOtaSourceDialog() }
+                        .setNegativeButton("关闭", null)
+                } else {
+                    dialogBuilder.setPositiveButton("关闭", null)
+                }
+            }
+            is MarsOpsOtaClient.CheckResult.Failure, null -> {
+                val msg = if (result is MarsOpsOtaClient.CheckResult.Failure) {
                     otaFailureMessage(result.kind, result.httpStatus)
                 } else {
-                    "无法读取更新配置或计算本机 APK 的 SHA-256。"
-                })
-                .setPositiveButton("重试") { _, _ -> checkOtaUpdate() }
-                .setNegativeButton("配置更新源") { _, _ -> showOtaSourceDialog() }
+                    "检查更新暂时失败，请稍后重试。"
+                }
+                val dialogBuilder = marsOpsDialog("检查更新失败")
+                    .setMessage(msg)
+                    .setPositiveButton("重试") { _, _ -> checkOtaUpdate() }
+                if (developerMode) {
+                    dialogBuilder.setNegativeButton("配置更新源") { _, _ -> showOtaSourceDialog() }
+                } else {
+                    dialogBuilder.setNegativeButton("关闭", null)
+                }
+            }
         }
         showMarsOpsDialog(builder.withOtaBrowser())
     }
@@ -1520,20 +1574,22 @@ internal class SettingsPanelSection(
             kind = kind,
             status = status,
             githubTokenConfigured = !cloud.githubOtaToken.isNullOrBlank(),
+            developerMode = isDeveloperModeEnabled(),
         )
 
     private fun formatApkSize(bytes: Long): String = String.format(Locale.ROOT, "%.1f", bytes / (1024.0 * 1024))
 
     private fun AlertDialog.Builder.withOtaBrowser(): AlertDialog.Builder =
-        setNeutralButton("浏览器打开 OTA 页") { _, _ -> openUpdatePage() }
+        setNeutralButton(if (isDeveloperModeEnabled()) "浏览器打开 OTA 页" else "浏览器打开下载页") { _, _ ->
+            openUpdatePage()
+        }
 
     private fun openUpdatePage() {
         if (!canShowMarsOpsUi()) return
         if (cloud.otaSource == EncryptedConfigStore.OtaUpdateSource.GITHUB) {
             val slug = GithubOtaClient.normalizeRepoSlug(cloud.githubOtaRepo)
                 ?: EncryptedConfigStore.DEFAULT_GITHUB_OTA_REPO
-            val tag = GithubOtaClient.releaseTagFor(BuildConfig.OTA_FLAVOR_TAG, BuildConfig.BUILD_TYPE)
-            val uri = Uri.parse("https://github.com/$slug/releases/tag/$tag")
+            val uri = Uri.parse(OtaUiPolicy.browserReleasesUrl(slug))
             val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
             openMarsOpsIntent(intent, "找不到可打开 GitHub Releases 的浏览器")
             return
@@ -3348,7 +3404,7 @@ internal class SettingsPanelSection(
         addView(islandCard, cardLayout())
     }
 
-    /** Level 3 dialog: Live-preview Dynamic Island position & size tuner. */
+    /** Level 3 dialog: Live-preview Dynamic Island position & dual-mode size tuner. */
     private fun showDynamicIslandTunerDialog() {
         val content = column().apply {
             setPadding(activity.dp(18), activity.dp(8), activity.dp(18), activity.dp(8))
@@ -3356,36 +3412,60 @@ internal class SettingsPanelSection(
         val topRange = DynamicIslandConfig.MAX_TOP_OFFSET_DP - DynamicIslandConfig.MIN_TOP_OFFSET_DP
         val widthRange = DynamicIslandConfig.MAX_WIDTH_DP - DynamicIslandConfig.MIN_WIDTH_DP
         val heightRange = DynamicIslandConfig.MAX_HEIGHT_DP - DynamicIslandConfig.MIN_HEIGHT_DP
+        val expandedWidthRange = DynamicIslandConfig.MAX_EXPANDED_WIDTH_DP - DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP
+        val expandedHeightRange = DynamicIslandConfig.MAX_EXPANDED_MAX_HEIGHT_DP - DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP
 
         var syncing = false
+        var previewExpanded = false
         val previewSwitch = switchRow("实时预览灵动岛（拖动滑块即时生效）", false) { enabled ->
             val service = Mode1AccessibilityService.current
             if (enabled && service == null) {
                 Toast.makeText(activity, "请先在系统无障碍中开启 Abel 服务。", Toast.LENGTH_SHORT).show()
             } else {
-                service?.setIslandPreview(enabled)
+                service?.setIslandPreview(enabled, expanded = previewExpanded)
             }
         }
-        val topLabel = text("", 12f, Role.SECONDARY_TEXT)
-        val widthLabel = text("", 12f, Role.SECONDARY_TEXT)
-        val heightLabel = text("", 12f, Role.SECONDARY_TEXT)
+        val previewModeControl = MarsSegmentedControlView(activity).apply {
+            setOptions(listOf("来消息胶囊", "展开消息卡"), 0) { index ->
+                previewExpanded = index == 1
+                val service = Mode1AccessibilityService.current
+                if (service == null) {
+                    Toast.makeText(activity, "请先在系统无障碍中开启 Abel 服务。", Toast.LENGTH_SHORT).show()
+                } else {
+                    if (!previewSwitch.isChecked) previewSwitch.isChecked = true
+                    service.setIslandPreview(true, expanded = previewExpanded)
+                }
+            }
+        }
+        val topLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
+        val widthLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
+        val heightLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
+        val expandedWidthLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
+        val expandedHeightLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
 
         fun updateLabels(cfg: DynamicIslandConfig) {
             val topSign = if (cfg.topOffsetDp >= 0) "+${cfg.topOffsetDp}" else "${cfg.topOffsetDp}"
             topLabel.text = "上下位置：$topSign dp（微调对齐挖孔）"
             widthLabel.text = "胶囊宽度：${cfg.widthDp} dp"
             heightLabel.text = "胶囊厚度：${cfg.heightDp} dp"
+            expandedWidthLabel.text = "展开宽度：${cfg.expandedWidthDp} dp"
+            expandedHeightLabel.text = "展开高度上限：${cfg.expandedMaxHeightDp} dp"
         }
 
-        fun makeSlider(max: Int, onChange: (Int) -> Unit) = SeekBar(activity).apply {
+        fun makeSlider(max: Int, targetExpanded: Boolean, onChange: (Int) -> Unit) = SeekBar(activity).apply {
             this.max = max
+            minHeight = activity.dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser && !syncing) {
-                        if (Mode1AccessibilityService.current != null && !previewSwitch.isChecked) {
-                            previewSwitch.isChecked = true
-                        }
+                        previewExpanded = targetExpanded
+                        previewModeControl.select(if (targetExpanded) 1 else 0)
                         onChange(progress)
+                        val service = Mode1AccessibilityService.current
+                        if (service != null) {
+                            if (!previewSwitch.isChecked) previewSwitch.isChecked = true
+                            service.setIslandPreview(true, expanded = targetExpanded)
+                        }
                         updateLabels(MarsControlPrefsStore.load(activity).dynamicIsland)
                         renderDynamicIslandPreferences()
                     }
@@ -3395,9 +3475,21 @@ internal class SettingsPanelSection(
             })
         }
 
-        val topSeek = makeSlider(topRange) { p -> updateDynamicIsland { it.copy(topOffsetDp = DynamicIslandConfig.MIN_TOP_OFFSET_DP + p) } }
-        val widthSeek = makeSlider(widthRange) { p -> updateDynamicIsland { it.copy(widthDp = DynamicIslandConfig.MIN_WIDTH_DP + p) } }
-        val heightSeek = makeSlider(heightRange) { p -> updateDynamicIsland { it.copy(heightDp = DynamicIslandConfig.MIN_HEIGHT_DP + p) } }
+        val topSeek = makeSlider(topRange, targetExpanded = false) { p ->
+            updateDynamicIsland { it.copy(topOffsetDp = DynamicIslandConfig.MIN_TOP_OFFSET_DP + p) }
+        }
+        val widthSeek = makeSlider(widthRange, targetExpanded = false) { p ->
+            updateDynamicIsland { it.copy(widthDp = DynamicIslandConfig.MIN_WIDTH_DP + p) }
+        }
+        val heightSeek = makeSlider(heightRange, targetExpanded = false) { p ->
+            updateDynamicIsland { it.copy(heightDp = DynamicIslandConfig.MIN_HEIGHT_DP + p) }
+        }
+        val expandedWidthSeek = makeSlider(expandedWidthRange, targetExpanded = true) { p ->
+            updateDynamicIsland { it.copy(expandedWidthDp = DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP + p) }
+        }
+        val expandedHeightSeek = makeSlider(expandedHeightRange, targetExpanded = true) { p ->
+            updateDynamicIsland { it.copy(expandedMaxHeightDp = DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP + p) }
+        }
 
         fun syncFromStore() {
             val cfg = MarsControlPrefsStore.load(activity).dynamicIsland
@@ -3405,22 +3497,42 @@ internal class SettingsPanelSection(
             topSeek.progress = (cfg.topOffsetDp - DynamicIslandConfig.MIN_TOP_OFFSET_DP).coerceAtLeast(0)
             widthSeek.progress = (cfg.widthDp - DynamicIslandConfig.MIN_WIDTH_DP).coerceAtLeast(0)
             heightSeek.progress = (cfg.heightDp - DynamicIslandConfig.MIN_HEIGHT_DP).coerceAtLeast(0)
+            expandedWidthSeek.progress = (cfg.expandedWidthDp - DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP).coerceAtLeast(0)
+            expandedHeightSeek.progress = (cfg.expandedMaxHeightDp - DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP).coerceAtLeast(0)
             syncing = false
             updateLabels(cfg)
         }
 
         syncFromStore()
         content.addView(previewSwitch)
-        content.addView(topLabel, spaced(8))
+        content.addView(previewModeControl, spaced(8))
+        content.addView(text("来消息胶囊（紧凑态）", 13f, Role.PRIMARY_TEXT).apply {
+            typeface = Typeface.DEFAULT_BOLD
+        }, spaced(12))
+        content.addView(topLabel, spaced(6))
         content.addView(topSeek)
-        content.addView(widthLabel, spaced(8))
+        content.addView(widthLabel, spaced(6))
         content.addView(widthSeek)
-        content.addView(heightLabel, spaced(8))
+        content.addView(heightLabel, spaced(6))
         content.addView(heightSeek)
+        content.addView(text("展开消息卡片（点开态）", 13f, Role.PRIMARY_TEXT).apply {
+            typeface = Typeface.DEFAULT_BOLD
+        }, spaced(12))
+        content.addView(expandedWidthLabel, spaced(6))
+        content.addView(expandedWidthSeek)
+        content.addView(expandedHeightLabel, spaced(6))
+        content.addView(expandedHeightSeek)
+
+        val scroll = ScrollView(activity).apply {
+            addView(content, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+        }
 
         val builder = MarsLegacyPanelStyler.dialogBuilder(activity, palette)
             .setTitle("灵动岛位置与尺寸微调")
-            .setView(content)
+            .setView(scroll)
             .setNeutralButton("恢复默认", null)
             .setPositiveButton("完成", null)
         val dialog = MarsLegacyPanelStyler.showDialog(builder, palette)
@@ -3436,6 +3548,8 @@ internal class SettingsPanelSection(
                     topOffsetDp = DynamicIslandConfig.DEFAULT_TOP_OFFSET_DP,
                     widthDp = DynamicIslandConfig.DEFAULT_WIDTH_DP,
                     heightDp = DynamicIslandConfig.DEFAULT_HEIGHT_DP,
+                    expandedWidthDp = DynamicIslandConfig.DEFAULT_EXPANDED_WIDTH_DP,
+                    expandedMaxHeightDp = DynamicIslandConfig.DEFAULT_EXPANDED_MAX_HEIGHT_DP,
                 )
             }
             syncFromStore()
@@ -3466,8 +3580,9 @@ internal class SettingsPanelSection(
             !::islandAccessibilityAction.isInitialized
         ) return
         val island = MarsControlPrefsStore.load(activity).dynamicIsland
-        val topSign = if (island.topOffsetDp >= 0) "+${island.topOffsetDp}" else "${island.topOffsetDp}"
-        islandTuneRow.setValue("宽 ${island.widthDp} · 高 ${island.heightDp} · $topSign dp")
+        islandTuneRow.setValue(
+            "胶囊 ${island.widthDp}×${island.heightDp} · 展开 ${island.expandedWidthDp}×${island.expandedMaxHeightDp} dp",
+        )
         islandNotifSwitch.isChecked = island.notificationsEnabled
         islandMarsAlertsSwitch.isChecked = island.preferIslandForMarsAlerts
         islandSensitiveSwitch.isChecked = island.hideSensitiveBody
@@ -4769,6 +4884,7 @@ internal class SettingsPanelSection(
     private fun renderControlPreferences() {
         val control = MarsControlPrefsStore.load(activity)
         applyModelOrchestrationCopy(control.developerToolsEnabled)
+        updateMarsOpsRows()
         if (::shortcutRow.isInitialized) shortcutRow.setValue(EMERGENCY_SHORTCUTS[emergencyShortcutIndex()])
         if (::autonomyLevelRow.isInitialized) {
             val nowMs = System.currentTimeMillis()

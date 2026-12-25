@@ -180,7 +180,10 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
         val clamped = next.clamped()
         if (islandConfig == clamped) return
         islandConfig = clamped
-        root?.let { updatePlacement(it) }
+        root?.let { view ->
+            if (view.isPreviewMode) view.showPreview(clamped, view.isPreviewExpanded)
+            updatePlacement(view)
+        }
     }
 
     fun applyAppearance(palette: MarsPalette, nextControls: Mode1OverlayControls) {
@@ -233,11 +236,11 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
         else clearNotification()
     }
 
-    fun renderPreview() {
+    fun renderPreview(expanded: Boolean = false) {
         cancelAutoDismiss()
         clearNotification()
         val view = root ?: attach() ?: return
-        view.showPreview(islandConfig)
+        view.showPreview(islandConfig, expanded)
         updatePlacement(view)
     }
 
@@ -363,7 +366,12 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
     private fun updatePlacement(view: BannerView): Boolean {
         val geom = currentIslandGeometry()
         val safeWidth = safeDisplayWidth()
-        val expandedWidth = Mode1BannerLayout.width(safeWidth, service.resources.displayMetrics.density)
+        val density = service.resources.displayMetrics.density
+        val expandedWidth = if (view.isNotificationSizedExpanded) {
+            Mode1BannerLayout.notificationExpandedWidth(safeWidth, density, islandConfig)
+        } else {
+            Mode1BannerLayout.width(safeWidth, density)
+        }
         val width = if (view.isIslandCompact) view.layoutIsland(geom, safeWidth) else expandedWidth
         view.applyGeometry(geom)
         if (!view.isIslandCompact) {
@@ -379,7 +387,12 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
                     imeBottomPx = imeBottom,
                     minHeightPx = touchSize,
                 )
-                view.limitExpandedHeight(availableHeight)
+                val targetMaxHeight = if (view.isNotificationSizedExpanded) {
+                    Mode1BannerLayout.notificationExpandedMaxHeightPx(availableHeight, density, islandConfig)
+                } else {
+                    availableHeight
+                }
+                view.limitExpandedHeight(targetMaxHeight)
             } else {
                 val metrics = DisplayMetrics()
                 @Suppress("DEPRECATION")
@@ -395,12 +408,20 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
                     imeBottomPx = imeBottom,
                     minHeightPx = touchSize,
                 )
-                view.limitExpandedHeight(availableHeight)
+                val targetMaxHeight = if (view.isNotificationSizedExpanded) {
+                    Mode1BannerLayout.notificationExpandedMaxHeightPx(availableHeight, density, islandConfig)
+                } else {
+                    availableHeight
+                }
+                view.limitExpandedHeight(targetMaxHeight)
             }
         }
         val height = WindowManager.LayoutParams.WRAP_CONTENT
         val topY = geom.islandTopPx
-        if (placement.width == width && placement.height == height && placement.y == topY) return true
+        if (placement.width == width && placement.height == height && placement.y == topY) {
+            view.requestLayout()
+            return true
+        }
         placement.width = width
         placement.height = height
         placement.y = topY
@@ -487,6 +508,7 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
             setTextColor(colors.textSecondary)
             textSize = controls.compactTextSp
             typeface = Typeface.DEFAULT_BOLD
+            fontFeatureSettings = MarsType.TABULAR_NUMS
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -526,7 +548,10 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
             scaleType = ImageView.ScaleType.FIT_CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        private val notifCardApp = label(12f, colors.textSecondary).apply { maxLines = 1 }
+        private val notifCardApp = label(12f, colors.textSecondary).apply {
+            maxLines = 1
+            fontFeatureSettings = MarsType.TABULAR_NUMS
+        }
         private val notifCardTitle = label(15f, colors.textPrimary).apply {
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 2
@@ -595,6 +620,7 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
         private var paused = false
         private var manualExpanded = false
         private var notifExpanded = false
+        private var previewExpanded = false
         private var activeNotification: DynamicIslandNotification? = null
         private var onNotifExpandChanged: ((Boolean) -> Unit)? = null
         private var onNotifDismissLocal: (() -> Unit)? = null
@@ -610,23 +636,41 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
         private var appearanceControls = controls
         private var appearanceDensity = service.resources.displayMetrics.density
         private var appearanceFontScale = service.resources.configuration.fontScale
-        private var chromeCompact: Boolean? = null
+        private var chromeKey: Pair<Boolean, Int>? = null
         private var maxExpandedHeight = Int.MAX_VALUE
+        private var notifScrollMaxHeightPx = service.dp(DynamicIslandConfig.DEFAULT_EXPANDED_MAX_HEIGHT_DP)
+        private val notifScroll = object : ScrollView(service) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val cap = notifScrollMaxHeightPx
+                val height = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) cap
+                    else minOf(cap, MeasureSpec.getSize(heightMeasureSpec))
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST))
+            }
+        }
         private var syntheticTouch = false
         private var geometry = Mode1BannerLayout.computeIslandGeometry(1080, service.resources.displayMetrics.density, config = islandConfig)
         private var clarificationInput: EditText? = null
 
+        val isPreviewMode: Boolean get() = hostMode == HostMode.PREVIEW
+        val isPreviewExpanded: Boolean get() = previewExpanded
+        val isNotificationSizedExpanded: Boolean
+            get() = (hostMode == HostMode.NOTIFICATION && notifExpanded) ||
+                (hostMode == HostMode.PREVIEW && previewExpanded)
+
         val isIslandCompact: Boolean
             get() = when (hostMode) {
-                HostMode.PREVIEW -> true
+                HostMode.PREVIEW -> !previewExpanded
                 HostMode.NOTIFICATION -> !notifExpanded
                 HostMode.TASK -> lastPresentation.usesCompactWindow(paused, manualExpanded)
             }
 
         init {
             orientation = VERTICAL
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             clipToPadding = false
             clipChildren = false
+            setOnClickListener { if (isIslandCompact) handleIslandTap() }
+            setOnTouchListener(createSwipeListener())
 
             // Compact Dynamic Island row wrapping the centered front punch-hole camera.
             leftWing.apply {
@@ -665,7 +709,7 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
                 setOnTouchListener(createSwipeListener())
             }
             notificationExpandedContainer.addView(notifHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            notificationExpandedContainer.addView(panelScroll().apply {
+            notificationExpandedContainer.addView(notifScroll.apply {
                 addView(LinearLayout(service).apply {
                     orientation = VERTICAL
                     addView(notifCardTitle, panelRow())
@@ -717,8 +761,23 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
 
         fun applyGeometry(next: Mode1BannerLayout.DynamicIslandGeometry) {
             geometry = next
-            val rowHeight = if (hostMode == HostMode.PREVIEW) next.islandHeightPx else maxOf(next.islandHeightPx, touchSize)
+            val hasInlineActions = hostMode == HostMode.TASK && islandStop.visibility == View.VISIBLE
+            val rowHeight = Mode1BannerLayout.compactVisualHeightPx(
+                geometry = next,
+                hasInlineActionButtons = hasInlineActions,
+                minTouchPx = touchSize,
+            )
             if (islandRow.minimumHeight != rowHeight) islandRow.minimumHeight = rowHeight
+            val rowParams = islandRow.layoutParams
+            val targetRowHeight = if (!hasInlineActions && !controls.elderCare) rowHeight else LayoutParams.WRAP_CONTENT
+            if (rowParams != null && rowParams.height != targetRowHeight) {
+                rowParams.height = targetRowHeight
+                islandRow.layoutParams = rowParams
+            }
+            val outerMinHeight = if (isIslandCompact) maxOf(rowHeight, touchSize) else 0
+            if (minimumHeight != outerMinHeight) minimumHeight = outerMinHeight
+            val bodyMaxLines = Mode1BannerLayout.notificationBodyMaxLines(islandConfig)
+            if (notifCardBody.maxLines != bodyMaxLines) notifCardBody.maxLines = bodyMaxLines
             val bridgeParams = cutoutBridge.layoutParams
             if (bridgeParams.width != next.cutoutGapPx) {
                 bridgeParams.width = next.cutoutGapPx
@@ -729,9 +788,16 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
 
         fun limitExpandedHeight(availableHeight: Int) {
             val limit = availableHeight.coerceAtLeast(touchSize + paddingTop + paddingBottom)
-            if (maxExpandedHeight == limit) return
-            maxExpandedHeight = limit
-            requestLayout()
+            var changed = false
+            if (maxExpandedHeight != limit) {
+                maxExpandedHeight = limit
+                changed = true
+            }
+            if (isNotificationSizedExpanded && notifScrollMaxHeightPx != limit) {
+                notifScrollMaxHeightPx = limit
+                changed = true
+            }
+            if (changed) requestLayout()
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -825,7 +891,7 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
             appearanceControls = controls
             appearanceDensity = density
             appearanceFontScale = fontScale
-            chromeCompact = null
+            chromeKey = null
             panelAppearanceChanged = true
             clearInterventionCountdown()
 
@@ -859,7 +925,9 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
 
         private fun applySurfaceChrome(compact: Boolean) {
             if (compact) {
-                if (paddingTop != 0) setPadding(0, 0, 0, 0)
+                if (paddingLeft != 0 || paddingTop != 0 || paddingRight != 0 || paddingBottom != 0) {
+                    setPadding(0, 0, 0, 0)
+                }
             } else {
                 val left = service.dp(12)
                 val top = geometry.expandedTopPaddingPx
@@ -868,10 +936,23 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
                     setPadding(left, top, end, end)
                 }
             }
-            if (chromeCompact == compact) return
-            chromeCompact = compact
-            background = islandDrawable(radiusDp = if (compact) 22 else 26)
-            elevation = service.dp(6).toFloat()
+            val radiusDp = if (compact) Mode1BannerLayout.compactVisualRadiusDp(islandConfig.heightDp) else 26
+            val nextKey = compact to radiusDp
+            if (chromeKey == nextKey) return
+            chromeKey = nextKey
+            val surface = islandDrawable(radiusDp = radiusDp)
+            val shadow = service.dp(6).toFloat()
+            if (compact) {
+                background = null
+                elevation = 0f
+                islandContainer.background = surface
+                islandContainer.elevation = shadow
+            } else {
+                islandContainer.background = null
+                islandContainer.elevation = 0f
+                background = surface
+                elevation = shadow
+            }
         }
 
         private fun islandDrawable(radiusDp: Int): MarsCardDrawable {
@@ -916,13 +997,18 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
         fun shouldAvoidScreenPoint(x: Int, y: Int): Boolean {
             val location = IntArray(2)
             getLocationOnScreen(location)
+            val visualBottom = if (isIslandCompact && islandContainer.height > 0) {
+                location[1] + islandContainer.height
+            } else {
+                location[1] + height
+            }
             return Mode1BannerLayout.shouldAvoidGesture(
                 x = x,
                 y = y,
                 bannerLeft = location[0],
                 bannerTop = location[1],
                 bannerRight = location[0] + width,
-                bannerBottom = location[1] + height,
+                bannerBottom = visualBottom,
                 compactIslandMaxBottomPx = maxOf(
                     Mode1BannerLayout.ISLAND_MAX_BOTTOM_PX,
                     geometry.islandTopPx + islandContainer.height + Mode1BannerLayout.AVOIDANCE_MARGIN_PX,
@@ -1248,6 +1334,7 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
         fun show(presentation: Presentation) {
             hostMode = HostMode.TASK
             notifExpanded = false
+            previewExpanded = false
             activeNotification = null
             islandIcon.setImageResource(R.mipmap.ic_launcher_round)
             islandDot.visibility = View.VISIBLE
@@ -1275,25 +1362,51 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
             updatePlacement(this)
         }
 
-        fun showPreview(config: DynamicIslandConfig) {
+        fun showPreview(config: DynamicIslandConfig, expanded: Boolean = false) {
             hostMode = HostMode.PREVIEW
+            previewExpanded = expanded
             notifExpanded = false
             manualExpanded = false
             islandIcon.setImageResource(R.mipmap.ic_launcher_round)
             islandIcon.visibility = View.VISIBLE
             islandStatus.maxLines = 1
-            islandDot.visibility = View.VISIBLE
-            (islandDot.background as? GradientDrawable)?.setColor(colors.inkSuccess)
-            islandStatus.updateText("灵动岛预览")
-            islandRightSummary.updateText("${config.widthDp}×${config.heightDp}")
-            islandRightSummary.visibility = View.VISIBLE
+            islandDot.visibility = View.GONE
             islandMic.visibility = View.GONE
             islandToggle.visibility = View.GONE
             islandStop.visibility = View.GONE
-            islandContainer.visibility = View.VISIBLE
-            expandedContainer.visibility = View.GONE
-            notificationExpandedContainer.visibility = View.GONE
-            applySurfaceChrome(compact = true)
+            if (!expanded) {
+                islandStatus.updateText("消息预览")
+                islandRightSummary.updateText("${config.widthDp}×${config.heightDp}")
+                islandRightSummary.visibility = View.VISIBLE
+                islandContainer.visibility = View.VISIBLE
+                expandedContainer.visibility = View.GONE
+                notificationExpandedContainer.visibility = View.GONE
+            } else {
+                notifCardIcon.setImageResource(R.mipmap.ic_launcher_round)
+                notifCardApp.updateText("展开预览 · ${config.expandedWidthDp}×${config.expandedMaxHeightDp}dp")
+                notifCardTitle.updateText("示例消息 · 展开尺寸预览")
+                notifCardBody.updateText(
+                    "拖动下方滑块可实时调节收到消息时的展开宽度与高度上限。内容较长时会自动按高度调整显示行数，并在超出上限后支持卡片内滚动查看完整正文。",
+                )
+                notifCardBody.visibility = View.VISIBLE
+                notifCardBody.maxLines = Mode1BannerLayout.notificationBodyMaxLines(config)
+                notifCardProgress.visibility = View.GONE
+                notifCardActions.removeAllViews()
+                notifCardActions.orientation = if (controls.elderCare) VERTICAL else HORIZONTAL
+                notifCardActions.addView(
+                    actionButton("打开", colors.primaryActionFill, colors.textPrimary),
+                    notificationActionParams(),
+                )
+                notifCardActions.addView(
+                    actionButton("关闭", colors.bgSurfaceAlt, colors.textSecondary),
+                    if (controls.elderCare) panelRow() else LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+                )
+                notifScroll.scrollTo(0, 0)
+                islandContainer.visibility = View.GONE
+                expandedContainer.visibility = View.GONE
+                notificationExpandedContainer.visibility = View.VISIBLE
+            }
+            applySurfaceChrome(compact = !expanded)
         }
 
         fun showNotification(
@@ -1305,6 +1418,7 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
         ) {
             val sameKey = activeNotification?.key == item.key
             hostMode = HostMode.NOTIFICATION
+            previewExpanded = false
             activeNotification = item
             onNotifExpandChanged = onExpandChanged
             onNotifDismissLocal = onDismissLocal
@@ -1420,6 +1534,14 @@ internal class Mode1TaskOverlay(private val service: Mode1AccessibilityService) 
 
         private fun collapseToIsland() {
             hideInputAndRestoreFlags()
+            if (hostMode == HostMode.PREVIEW) {
+                if (previewExpanded) {
+                    previewExpanded = false
+                    showPreview(islandConfig, expanded = false)
+                    updatePlacement(this)
+                }
+                return
+            }
             if (hostMode == HostMode.NOTIFICATION) {
                 if (notifExpanded) {
                     notifExpanded = false

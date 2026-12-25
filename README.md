@@ -1,6 +1,6 @@
 # Abel Work（公开 Beta）
 
-当前导出：v3.5.0
+当前导出：v3.5.1
 
 Abel Work 让你用 Android 手机通过端到端加密的 iroh P2P 通道控制自己的 Linux 电脑：在电脑工作区执行任务、在手机端查看流式日志，并在需要时使用只读的 `DesktopEye` 扩展预览桌面窗口。直连电脑任务不依赖云端账号或 API Key。
 
@@ -23,7 +23,7 @@ Abel Work 让你用 Android 手机通过端到端加密的 iroh P2P 通道控制
 从本仓库的 Releases 页面下载以下文件到同一目录：
 
 - `abel-hostd-linux-x86_64.tar.gz`
-- `abel-work-v3.5.0-arm64.apk`
+- `abel-work-v3.5.1-arm64.apk`
 - `desktop-eye-v0.1.0.tar.gz`（可选，仅安装桌面观测扩展时需要）
 - `SHA256SUMS.txt`
 
@@ -32,7 +32,7 @@ Abel Work 让你用 Android 手机通过端到端加密的 iroh P2P 通道控制
 ```bash
 tar -xzf abel-hostd-linux-x86_64.tar.gz
 chmod +x abel-hostd
-# 将 abel-work-v3.5.0-arm64.apk 传到手机后允许“安装未知应用”并安装
+# 将 abel-work-v3.5.1-arm64.apk 传到手机后允许“安装未知应用”并安装
 ```
 
 ### 2. 校验文件

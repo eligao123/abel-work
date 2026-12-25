@@ -46,4 +46,48 @@ class OtaUiPolicyTest {
     fun unknownSourcesMessageIsDirectlyActionable() {
         assertTrue(OtaUiPolicy.installPermissionMessage().contains("允许安装未知应用"))
     }
+
+    @Test
+    fun normalUserCopyHidesPatJargonAndExplainsRateLimitAndDebugBuilds() {
+        val source = EncryptedConfigStore.OtaUpdateSource.GITHUB
+        assertEquals(
+            "正在检查更新…",
+            OtaUiPolicy.homeSummary("publicBeta", "release", "3.5.0", 3050099, developerMode = false, inProgress = true),
+        )
+        assertEquals(
+            "当前版本 v3.5.0 · 点击检查更新",
+            OtaUiPolicy.homeSummary("publicBeta", "release", "3.5.0", 3050099, developerMode = false),
+        )
+        assertEquals(
+            "当前版本 v3.5.0（调试版）· 点击检查更新",
+            OtaUiPolicy.homeSummary("standard", "debug", "3.5.0", 3050099, developerMode = false),
+        )
+        assertTrue(
+            OtaUiPolicy.homeSummary("publicBeta", "release", "3.5.0", 3050099, developerMode = true)
+                .contains("version_code 3050099"),
+        )
+
+        val userUnauthorized = OtaUiPolicy.checkFailureMessage(
+            source, MarsOpsOtaClient.ErrorKind.UNAUTHORIZED, 403, false, developerMode = false,
+        )
+        assertTrue(!userUnauthorized.contains("PAT"))
+        assertTrue(!userUnauthorized.contains("应用更新源"))
+        assertTrue(userUnauthorized.contains("浏览器"))
+
+        val rateLimited = OtaUiPolicy.checkFailureMessage(
+            source, MarsOpsOtaClient.ErrorKind.HTTP_ERROR, 429, false, developerMode = false,
+        )
+        assertTrue(rateLimited.contains("过于频繁"))
+        assertTrue(rateLimited.contains("浏览器"))
+
+        assertTrue(
+            OtaUiPolicy.noReleaseMessage("standard", "debug", source, "eligao123/abel-work", "ota-standard-debug", developerMode = false)
+                .contains("开发测试版"),
+        )
+        assertTrue(
+            OtaUiPolicy.noReleaseMessage("publicBeta", "release", source, "eligao123/abel-work", "ota-public-beta-release", developerMode = false)
+                .contains("暂未发布"),
+        )
+        assertEquals("https://github.com/eligao123/abel-work/releases", OtaUiPolicy.browserReleasesUrl("eligao123/abel-work"))
+    }
 }

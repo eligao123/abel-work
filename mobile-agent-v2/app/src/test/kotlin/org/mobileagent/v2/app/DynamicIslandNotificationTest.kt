@@ -46,6 +46,50 @@ class DynamicIslandNotificationTest {
     }
 
     @Test
+    fun `expanded notification dimensions default safely, persist, and clamp out-of-range values`() {
+        val values = mutableMapOf<String, Any>()
+        val loader = SharedPreferences::class.java.classLoader
+        val editor = Proxy.newProxyInstance(loader, arrayOf(SharedPreferences.Editor::class.java)) { proxy, method, args ->
+            when (method.name) {
+                "putInt", "putBoolean" -> proxy.also { values[args[0] as String] = args[1] }
+                "apply" -> null
+                else -> error(method.name)
+            }
+        } as SharedPreferences.Editor
+        val prefs = Proxy.newProxyInstance(loader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+            when (method.name) {
+                "getInt", "getBoolean" -> values[args[0]] ?: args[1]
+                else -> error(method.name)
+            }
+        } as SharedPreferences
+
+        val defaults = MarsControlPrefsStore.readIslandConfig(prefs)
+        assertEquals(DynamicIslandConfig.DEFAULT_EXPANDED_WIDTH_DP, defaults.expandedWidthDp)
+        assertEquals(DynamicIslandConfig.DEFAULT_EXPANDED_MAX_HEIGHT_DP, defaults.expandedMaxHeightDp)
+
+        val custom = defaults.copy(
+            widthDp = 186,
+            heightDp = 32,
+            expandedWidthDp = 296,
+            expandedMaxHeightDp = 310,
+        )
+        MarsControlPrefsStore.writeIslandConfig(editor, custom).apply()
+        assertEquals(296, values["dynamic_island_expanded_width_dp"])
+        assertEquals(310, values["dynamic_island_expanded_max_height_dp"])
+        val reloaded = MarsControlPrefsStore.readIslandConfig(prefs)
+        assertEquals(186, reloaded.widthDp)
+        assertEquals(32, reloaded.heightDp)
+        assertEquals(296, reloaded.expandedWidthDp)
+        assertEquals(310, reloaded.expandedMaxHeightDp)
+
+        values["dynamic_island_expanded_width_dp"] = 999
+        values["dynamic_island_expanded_max_height_dp"] = 10
+        val clamped = MarsControlPrefsStore.readIslandConfig(prefs)
+        assertEquals(DynamicIslandConfig.MAX_EXPANDED_WIDTH_DP, clamped.expandedWidthDp)
+        assertEquals(DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP, clamped.expandedMaxHeightDp)
+    }
+
+    @Test
     fun `Mars queue replaces the same route, keeps distinct runs, and rolls back a failed mount`() {
         val queue = DynamicIslandNotificationQueue(maxSize = 2)
         val mirrored = DynamicIslandNotification("mirror", "other.app", "Other", "Other", "Body")

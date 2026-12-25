@@ -19,12 +19,16 @@ data class DynamicIslandConfig(
     val hideSensitiveBody: Boolean = true,
     val autoDismissSec: Int = DEFAULT_AUTO_DISMISS_SEC,
     val preferIslandForMarsAlerts: Boolean = false,
+    val expandedWidthDp: Int = DEFAULT_EXPANDED_WIDTH_DP,
+    val expandedMaxHeightDp: Int = DEFAULT_EXPANDED_MAX_HEIGHT_DP,
 ) {
     fun clamped(): DynamicIslandConfig = copy(
         topOffsetDp = topOffsetDp.coerceIn(MIN_TOP_OFFSET_DP, MAX_TOP_OFFSET_DP),
         widthDp = widthDp.coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP),
         heightDp = heightDp.coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP),
         autoDismissSec = autoDismissSec.coerceIn(MIN_AUTO_DISMISS_SEC, MAX_AUTO_DISMISS_SEC),
+        expandedWidthDp = expandedWidthDp.coerceIn(MIN_EXPANDED_WIDTH_DP, MAX_EXPANDED_WIDTH_DP),
+        expandedMaxHeightDp = expandedMaxHeightDp.coerceIn(MIN_EXPANDED_MAX_HEIGHT_DP, MAX_EXPANDED_MAX_HEIGHT_DP),
     )
 
     companion object {
@@ -32,14 +36,20 @@ data class DynamicIslandConfig(
         const val DEFAULT_WIDTH_DP = 252
         const val DEFAULT_HEIGHT_DP = 36
         const val DEFAULT_AUTO_DISMISS_SEC = 5
+        const val DEFAULT_EXPANDED_WIDTH_DP = 336
+        const val DEFAULT_EXPANDED_MAX_HEIGHT_DP = 240
         const val MIN_TOP_OFFSET_DP = -4
         const val MAX_TOP_OFFSET_DP = 24
-        const val MIN_WIDTH_DP = 200
-        const val MAX_WIDTH_DP = 330
+        const val MIN_WIDTH_DP = 180
+        const val MAX_WIDTH_DP = 344
         const val MIN_HEIGHT_DP = 30
         const val MAX_HEIGHT_DP = 56
         const val MIN_AUTO_DISMISS_SEC = 3
         const val MAX_AUTO_DISMISS_SEC = 10
+        const val MIN_EXPANDED_WIDTH_DP = 240
+        const val MAX_EXPANDED_WIDTH_DP = 360
+        const val MIN_EXPANDED_MAX_HEIGHT_DP = 140
+        const val MAX_EXPANDED_MAX_HEIGHT_DP = 360
     }
 }
 
@@ -173,6 +183,8 @@ object MarsControlPrefsStore {
     private const val KEY_ISLAND_HIDE_SENSITIVE = "dynamic_island_hide_sensitive_body"
     private const val KEY_ISLAND_AUTO_DISMISS_SEC = "dynamic_island_auto_dismiss_sec"
     private const val KEY_ISLAND_PREFER_MARS_ALERTS = "dynamic_island_prefer_mars_alerts"
+    private const val KEY_ISLAND_EXPANDED_WIDTH_DP = "dynamic_island_expanded_width_dp"
+    private const val KEY_ISLAND_EXPANDED_MAX_HEIGHT_DP = "dynamic_island_expanded_max_height_dp"
     private const val KEY_OFFLINE_ASR_ROUTING_MODE = "offline_asr_routing_mode"
     private const val KEY_OFFLINE_ASR_ACTIVE_PACK_ID = "offline_asr_active_pack_id"
     private const val KEY_OFFLINE_ASR_TWO_PASS_ENABLED = "offline_asr_two_pass_enabled"
@@ -325,6 +337,11 @@ object MarsControlPrefsStore {
             hideSensitiveBody = prefs.getBoolean(KEY_ISLAND_HIDE_SENSITIVE, true),
             autoDismissSec = prefs.getInt(KEY_ISLAND_AUTO_DISMISS_SEC, DynamicIslandConfig.DEFAULT_AUTO_DISMISS_SEC),
             preferIslandForMarsAlerts = prefs.getBoolean(KEY_ISLAND_PREFER_MARS_ALERTS, false),
+            expandedWidthDp = prefs.getInt(KEY_ISLAND_EXPANDED_WIDTH_DP, DynamicIslandConfig.DEFAULT_EXPANDED_WIDTH_DP),
+            expandedMaxHeightDp = prefs.getInt(
+                KEY_ISLAND_EXPANDED_MAX_HEIGHT_DP,
+                DynamicIslandConfig.DEFAULT_EXPANDED_MAX_HEIGHT_DP,
+            ),
         ).clamped()
 
     internal fun writeIslandConfig(editor: SharedPreferences.Editor, island: DynamicIslandConfig): SharedPreferences.Editor =
@@ -336,6 +353,8 @@ object MarsControlPrefsStore {
             .putBoolean(KEY_ISLAND_HIDE_SENSITIVE, island.hideSensitiveBody)
             .putInt(KEY_ISLAND_AUTO_DISMISS_SEC, island.autoDismissSec)
             .putBoolean(KEY_ISLAND_PREFER_MARS_ALERTS, island.preferIslandForMarsAlerts)
+            .putInt(KEY_ISLAND_EXPANDED_WIDTH_DP, island.expandedWidthDp)
+            .putInt(KEY_ISLAND_EXPANDED_MAX_HEIGHT_DP, island.expandedMaxHeightDp)
 
     fun addListener(listener: (MarsControlConfig) -> Unit) {
         listeners.add(listener)

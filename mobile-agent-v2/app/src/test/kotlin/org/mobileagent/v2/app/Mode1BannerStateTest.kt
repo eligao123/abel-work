@@ -156,10 +156,59 @@ class Mode1BannerStateTest {
         assertEquals(930, custom.islandWidthPx)
         assertEquals(144, custom.islandHeightPx)
 
-        val extremeCfg = DynamicIslandConfig(topOffsetDp = 999, widthDp = 999, heightDp = 1).clamped()
+        val extremeCfg = DynamicIslandConfig(
+            topOffsetDp = 999,
+            widthDp = 999,
+            heightDp = 1,
+            expandedWidthDp = 999,
+            expandedMaxHeightDp = 50,
+        ).clamped()
         assertEquals(DynamicIslandConfig.MAX_TOP_OFFSET_DP, extremeCfg.topOffsetDp)
         assertEquals(DynamicIslandConfig.MAX_WIDTH_DP, extremeCfg.widthDp)
         assertEquals(DynamicIslandConfig.MIN_HEIGHT_DP, extremeCfg.heightDp)
+        assertEquals(DynamicIslandConfig.MAX_EXPANDED_WIDTH_DP, extremeCfg.expandedWidthDp)
+        assertEquals(DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP, extremeCfg.expandedMaxHeightDp)
+
+        val narrowCfg = DynamicIslandConfig(widthDp = 100, expandedWidthDp = 100, expandedMaxHeightDp = 999).clamped()
+        assertEquals(DynamicIslandConfig.MIN_WIDTH_DP, narrowCfg.widthDp)
+        assertEquals(DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP, narrowCfg.expandedWidthDp)
+        assertEquals(DynamicIslandConfig.MAX_EXPANDED_MAX_HEIGHT_DP, narrowCfg.expandedMaxHeightDp)
+    }
+
+    @Test
+    fun dynamicIslandIncomingMessageRespectsVisualHeightRadiusAndExpandedDimensions() {
+        val density = 3f
+        val minTouchPx = 144 // 48dp @ 3x
+
+        val thinGeom = Mode1BannerLayout.computeIslandGeometry(
+            displayWidthPx = 1_080,
+            density = density,
+            config = DynamicIslandConfig(widthDp = 180, heightDp = 30),
+        )
+        assertEquals(90, Mode1BannerLayout.compactVisualHeightPx(thinGeom, hasInlineActionButtons = false, minTouchPx = minTouchPx))
+        assertEquals(minTouchPx, Mode1BannerLayout.compactVisualHeightPx(thinGeom, hasInlineActionButtons = true, minTouchPx = minTouchPx))
+        assertEquals(15, Mode1BannerLayout.compactVisualRadiusDp(30))
+        assertEquals(18, Mode1BannerLayout.compactVisualRadiusDp(36))
+        assertEquals(28, Mode1BannerLayout.compactVisualRadiusDp(56))
+
+        // Expanded notification card width respects user setting and clamps cleanly to safe screen width.
+        val compactExpanded = DynamicIslandConfig(expandedWidthDp = 240, expandedMaxHeightDp = 140)
+        val mediumExpanded = DynamicIslandConfig(expandedWidthDp = 300, expandedMaxHeightDp = 240)
+        val wideExpanded = DynamicIslandConfig(expandedWidthDp = 360, expandedMaxHeightDp = 360)
+        assertEquals(720, Mode1BannerLayout.notificationExpandedWidth(1_080, density, compactExpanded))
+        assertEquals(900, Mode1BannerLayout.notificationExpandedWidth(1_080, density, mediumExpanded))
+        assertEquals(1_008, Mode1BannerLayout.notificationExpandedWidth(1_080, density, wideExpanded))
+        assertEquals(600, Mode1BannerLayout.notificationExpandedWidth(672, density, compactExpanded))
+
+        // Expanded height clamps to available screen/IME height and scales body maxLines monotonically.
+        assertEquals(420, Mode1BannerLayout.notificationExpandedMaxHeightPx(1_500, density, compactExpanded))
+        assertEquals(720, Mode1BannerLayout.notificationExpandedMaxHeightPx(1_500, density, mediumExpanded))
+        assertEquals(1_080, Mode1BannerLayout.notificationExpandedMaxHeightPx(1_500, density, wideExpanded))
+        assertEquals(600, Mode1BannerLayout.notificationExpandedMaxHeightPx(600, density, wideExpanded))
+
+        assertEquals(2, Mode1BannerLayout.notificationBodyMaxLines(compactExpanded))
+        assertEquals(7, Mode1BannerLayout.notificationBodyMaxLines(mediumExpanded))
+        assertEquals(12, Mode1BannerLayout.notificationBodyMaxLines(wideExpanded))
     }
 
     @Test

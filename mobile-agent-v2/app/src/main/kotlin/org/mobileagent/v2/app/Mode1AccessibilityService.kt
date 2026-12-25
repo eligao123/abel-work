@@ -45,6 +45,7 @@ class Mode1AccessibilityService : AccessibilityService() {
     private val notificationQueue = DynamicIslandNotificationQueue()
     @Volatile private var islandConfig: DynamicIslandConfig = DynamicIslandConfig()
     @Volatile private var islandPreviewEnabled = false
+    @Volatile private var islandPreviewExpanded = false
     @Volatile private var connected = false
     internal val isBound: Boolean get() = connected && current === this
     private val windowEventThrottle = Mode1WindowEventThrottle()
@@ -284,8 +285,9 @@ class Mode1AccessibilityService : AccessibilityService() {
         refreshTaskOverlay()
     }
 
-    internal fun setIslandPreview(enabled: Boolean) {
+    internal fun setIslandPreview(enabled: Boolean, expanded: Boolean = false) {
         islandPreviewEnabled = enabled
+        islandPreviewExpanded = enabled && expanded
         refreshTaskOverlay()
     }
 
@@ -440,7 +442,7 @@ class Mode1AccessibilityService : AccessibilityService() {
             return
         }
         if (islandPreviewEnabled) {
-            overlay.renderPreview()
+            overlay.renderPreview(expanded = islandPreviewExpanded)
             return
         }
         if (notificationQueue.current?.isMarsAlert == true && !canShowMarsAlert()) {

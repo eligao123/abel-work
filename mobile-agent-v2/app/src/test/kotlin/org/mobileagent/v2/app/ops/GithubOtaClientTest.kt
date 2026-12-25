@@ -203,6 +203,112 @@ class GithubOtaClientTest {
         assertInvalidResponse(result)
     }
 
+    @Test
+    fun directPublicReleaseCheckAndDownloadBypassApiRateLimitsAndRejectUnsafeFilename(@TempDir tempDir: Path) {
+        val apkBytes = "DIRECT_PUBLIC_RELEASE_APK_PAYLOAD_987654".toByteArray(Charsets.UTF_8)
+        val apkSha256 = sha256Hex(apkBytes)
+        var apiHits = 0
+        var directManifestBody = """
+            {
+              "flavor":"public-beta",
+              "channel":"release",
+              "version_code":3050099,
+              "version_name":"3.5.0",
+              "git_sha":"4c692ac",
+              "sha256":"$apkSha256",
+              "size_bytes":${apkBytes.size},
+              "filename":"abel-work-v3.5.0-arm64.apk",
+              "changelog":"Direct release check",
+              "published_at_ms":1798138936688
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        var directManifestStatus = 200
+
+        val cdnServer = MiniHttpServer { path, _ ->
+            if (path == "/cdn/abel-work-v3.5.0-arm64.apk") HttpReply(200, body = apkBytes)
+            else HttpReply(404)
+        }
+        val directServer = MiniHttpServer { path, _ ->
+            when (path) {
+                "/owner/repo/releases/download/ota-public-beta-release/ota-manifest.json" ->
+                    HttpReply(directManifestStatus, body = if (directManifestStatus == 200) directManifestBody else ByteArray(0))
+                "/owner/repo/releases/download/ota-public-beta-release/abel-work-v3.5.0-arm64.apk" ->
+                    HttpReply(302, headers = mapOf("Location" to "http://localhost:${cdnServer.port}/cdn/abel-work-v3.5.0-arm64.apk"))
+                else -> HttpReply(404)
+            }
+        }
+        val apiServer = MiniHttpServer { _, _ ->
+            apiHits++
+            HttpReply(403, headers = mapOf("X-RateLimit-Remaining" to "0"))
+        }
+
+        try {
+            val client = GithubOtaClient(
+                maxApkBytes = 1024 * 1024,
+                apiBaseUrl = "http://127.0.0.1:${apiServer.port}",
+                allowedHosts = setOf("127.0.0.1", "localhost"),
+                requireHttps = false,
+                directReleaseBaseUrl = "http://127.0.0.1:${directServer.port}",
+            )
+
+            // 1. Anonymous check uses direct release download URL, bypassing api.github.com completely.
+            val update = client.checkLatest(
+                repoSlug = "owner/repo",
+                flavor = "public-beta",
+                channel = "release",
+                installedApkSha256 = "0".repeat(64),
+                installedVersionCode = 3040001,
+                token = null,
+            ) as MarsOpsOtaClient.CheckResult.UpdateAvailable
+            assertEquals(0, apiHits)
+            assertEquals(3050099, update.release.versionCode)
+            assertEquals("3.5.0", update.release.versionName)
+            assertFalse(update.isVersionCodeDowngrade)
+
+            // 2. Download follows 302 redirect to CDN and verifies SHA-256.
+            val dl = client.downloadRelease(update.release, tempDir.resolve("ota-direct").toFile())
+                as MarsOpsOtaClient.DownloadResult.Success
+            assertEquals(apkSha256, sha256Hex(dl.file.readBytes()))
+
+            // 3. Matching SHA returns UpToDate with zero API hits.
+            val upToDate = client.checkLatest("owner/repo", "public-beta", "release", apkSha256, 3050099)
+            assertTrue(upToDate is MarsOpsOtaClient.CheckResult.UpToDate)
+            assertEquals(0, apiHits)
+
+            // 4. 404 returns NoRelease with zero API hits.
+            directManifestStatus = 404
+            val noRelease = client.checkLatest("owner/repo", "public-beta", "release", apkSha256, 3050099)
+            assertEquals(MarsOpsOtaClient.CheckResult.NoRelease, noRelease)
+            assertEquals(0, apiHits)
+
+            // 5. Unsafe filenames fail closed with INVALID_RESPONSE.
+            directManifestStatus = 200
+            for (badName in listOf("../evil.apk", "sub/app.apk", "notes.txt")) {
+                directManifestBody = """
+                    {"flavor":"public-beta","channel":"release","version_code":3050099,"version_name":"3.5.0","sha256":"$apkSha256","size_bytes":${apkBytes.size},"filename":"$badName"}
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                val bad = client.checkLatest("owner/repo", "public-beta", "release", "0".repeat(64), 3040001)
+                assertEquals(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.INVALID_RESPONSE, 200), bad)
+            }
+
+            // 6. Tokened request uses API server, and 403 with X-RateLimit-Remaining: 0 maps to HTTP 429.
+            val rateLimited = client.checkLatest(
+                repoSlug = "owner/repo",
+                flavor = "public-beta",
+                channel = "release",
+                installedApkSha256 = "0".repeat(64),
+                installedVersionCode = 3040001,
+                token = "ghp_test_token",
+            )
+            assertEquals(1, apiHits)
+            assertEquals(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.HTTP_ERROR, 429), rateLimited)
+        } finally {
+            apiServer.close()
+            directServer.close()
+            cdnServer.close()
+        }
+    }
+
     private fun checkLatestForManifest(
         manifest: String?,
         apkAssets: List<Pair<String, String>>,

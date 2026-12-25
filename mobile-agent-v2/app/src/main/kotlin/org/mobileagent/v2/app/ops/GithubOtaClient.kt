@@ -31,12 +31,14 @@ class GithubOtaClient internal constructor(
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
     private val allowedHosts: Set<String> = DEFAULT_ALLOWED_HOSTS,
     private val requireHttps: Boolean = true,
+    private val directReleaseBaseUrl: String? = null,
 ) {
     constructor() : this(
         maxApkBytes = DEFAULT_MAX_APK_BYTES,
         apiBaseUrl = DEFAULT_API_BASE_URL,
         allowedHosts = DEFAULT_ALLOWED_HOSTS,
         requireHttps = true,
+        directReleaseBaseUrl = DEFAULT_DIRECT_RELEASE_BASE_URL,
     )
 
     init {
@@ -58,6 +60,18 @@ class GithubOtaClient internal constructor(
         }
         val authToken = normalizeToken(token)
         val tag = releaseTagFor(flavor, channel)
+        val directBase = directReleaseBaseUrl?.takeIf { authToken == null }
+        if (directBase != null) {
+            return checkLatestDirect(
+                directBaseUrl = directBase,
+                slug = slug,
+                tag = tag,
+                flavor = flavor,
+                channel = channel,
+                installedApkSha256 = installedApkSha256,
+                installedVersionCode = installedVersionCode,
+            )
+        }
         val releaseUrl = "${apiBaseUrl.trimEnd('/')}/repos/$slug/releases/tags/$tag"
 
         return try {
@@ -73,7 +87,12 @@ class GithubOtaClient internal constructor(
                     200 -> parseReleaseMeta(connection)
                         ?.let { ReleaseFetchOutcome.Ok(it) }
                         ?: ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.INVALID_RESPONSE, status))
-                    401, 403 -> ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.UNAUTHORIZED, status))
+                    401 -> ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.UNAUTHORIZED, status))
+                    403 -> if (connection.getHeaderField("X-RateLimit-Remaining")?.trim() == "0") {
+                        ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.HTTP_ERROR, 429))
+                    } else {
+                        ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.UNAUTHORIZED, status))
+                    }
                     404 -> ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.NoRelease)
                     in 300..399 -> ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.REDIRECT_REJECTED, status))
                     else -> ReleaseFetchOutcome.Err(MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.HTTP_ERROR, status))
@@ -217,6 +236,115 @@ class GithubOtaClient internal constructor(
             ReleaseAsset(name = name, apiUrl = apiUrl, browserUrl = browserUrl)
         }
         return ReleaseMeta(id = id, body = body, assets = assets)
+    }
+
+    private fun checkLatestDirect(
+        directBaseUrl: String,
+        slug: String,
+        tag: String,
+        flavor: String,
+        channel: String,
+        installedApkSha256: String,
+        installedVersionCode: Int,
+    ): MarsOpsOtaClient.CheckResult {
+        val directManifestUrl = "${directBaseUrl.trimEnd('/')}/$slug/releases/download/$tag/$MANIFEST_FILENAME"
+        return try {
+            val manifestOutcome = withRedirectingGet(
+                url = directManifestUrl,
+                accept = "application/octet-stream",
+                readTimeoutMs = 15_000,
+                authToken = null,
+                apiHost = null,
+            ) { connection ->
+                when (val status = connection.responseCode) {
+                    200 -> {
+                        val bytes = readBoundedBytes(connection, MAX_METADATA_BYTES)
+                            ?: return@withRedirectingGet ManifestOutcome.Err(
+                                MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.INVALID_RESPONSE, status),
+                            )
+                        ManifestOutcome.Ok(bytes)
+                    }
+                    404 -> ManifestOutcome.Err(MarsOpsOtaClient.CheckResult.NoRelease)
+                    401, 403 -> ManifestOutcome.Err(
+                        MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.UNAUTHORIZED, status),
+                    )
+                    in 300..399 -> ManifestOutcome.Err(
+                        MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.REDIRECT_REJECTED, status),
+                    )
+                    else -> ManifestOutcome.Err(
+                        MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.HTTP_ERROR, status),
+                    )
+                }
+            }
+            val manifestBytes = when (manifestOutcome) {
+                is ManifestOutcome.Ok -> manifestOutcome.bytes
+                is ManifestOutcome.Err -> return manifestOutcome.failure
+            }
+            val release = buildDirectOtaReleaseFromManifest(
+                manifestBytes = manifestBytes,
+                slug = slug,
+                tag = tag,
+                flavor = flavor,
+                channel = channel,
+                directBaseUrl = directBaseUrl,
+            ) ?: return MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.INVALID_RESPONSE, 200)
+
+            val localSha256 = installedApkSha256.takeIf(SHA256::matches)?.lowercase(Locale.ROOT) ?: installedApkSha256
+            if (localSha256 == release.sha256) {
+                MarsOpsOtaClient.CheckResult.UpToDate(release, localSha256)
+            } else {
+                MarsOpsOtaClient.CheckResult.UpdateAvailable(
+                    release = release,
+                    localSha256 = localSha256,
+                    isVersionCodeDowngrade = release.versionCode < installedVersionCode,
+                )
+            }
+        } catch (_: RedirectPolicyException) {
+            MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.REDIRECT_REJECTED)
+        } catch (_: SocketTimeoutException) {
+            MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.TIMEOUT)
+        } catch (_: IOException) {
+            MarsOpsOtaClient.CheckResult.Failure(MarsOpsOtaClient.ErrorKind.NETWORK_ERROR)
+        }
+    }
+
+    private fun buildDirectOtaReleaseFromManifest(
+        manifestBytes: ByteArray,
+        slug: String,
+        tag: String,
+        flavor: String,
+        channel: String,
+        directBaseUrl: String,
+    ): MarsOpsOtaClient.OtaRelease? {
+        val obj = decodeJsonObject(manifestBytes) ?: return null
+        if (obj["flavor"] != flavor || obj["channel"] != channel) return null
+        val versionCode = (obj["version_code"] as? JsonNumber)?.asIntOrNull()?.takeIf { it > 0 } ?: return null
+        val versionName = (obj["version_name"] as? String)?.takeIf { it.isNotBlank() } ?: return null
+        val sha256 = (obj["sha256"] as? String)?.takeIf { SHA256.matches(it) }?.lowercase(Locale.ROOT) ?: return null
+        val sizeBytes = (obj["size_bytes"] as? JsonNumber)?.asLongOrNull()?.takeIf { it in 1L..maxApkBytes } ?: return null
+        val filename = (obj["filename"] as? String)?.takeIf {
+            it.isNotBlank() && !it.contains("..") && SAFE_APK_FILENAME.matches(it)
+        } ?: return null
+        val gitSha = (obj["git_sha"] as? String).orEmpty()
+        val changelog = (obj["changelog"] as? String).orEmpty()
+        val publishedAtMs = (obj["published_at_ms"] as? JsonNumber)?.asLongOrNull()
+        val downloadUrl = "${directBaseUrl.trimEnd('/')}/$slug/releases/download/$tag/$filename"
+        if (!isAllowedUrl(downloadUrl)) return null
+
+        return MarsOpsOtaClient.OtaRelease(
+            id = versionCode.toLong(),
+            flavor = flavor,
+            channel = channel,
+            versionCode = versionCode,
+            versionName = versionName,
+            gitSha = gitSha,
+            sha256 = sha256,
+            sizeBytes = sizeBytes,
+            filename = filename,
+            changelog = changelog,
+            publishedAtMs = publishedAtMs,
+            downloadPath = downloadUrl,
+        )
     }
 
     private fun buildOtaReleaseFromManifest(
@@ -495,6 +623,7 @@ class GithubOtaClient internal constructor(
 
     companion object {
         const val DEFAULT_API_BASE_URL = "https://api.github.com"
+        const val DEFAULT_DIRECT_RELEASE_BASE_URL = "https://github.com"
         const val MANIFEST_FILENAME = "ota-manifest.json"
         private const val GITHUB_API_VERSION = "2022-11-28"
         private const val USER_AGENT = "Mars-Android-OTA/1.0"
@@ -507,6 +636,7 @@ class GithubOtaClient internal constructor(
         private val SHA256 = Regex("[0-9a-fA-F]{64}")
         private val TARGET = Regex("[A-Za-z0-9._-]+")
         private val REPO_SLUG = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+        private val SAFE_APK_FILENAME = Regex("^[A-Za-z0-9._-]+\\.apk$")
         private val activeDownloads = ConcurrentHashMap.newKeySet<File>()
 
         val DEFAULT_ALLOWED_HOSTS: Set<String> = setOf(

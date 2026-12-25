@@ -141,6 +141,39 @@ internal object Mode1BannerLayout {
 
     fun width(safeWidthPx: Int, density: Float): Int =
         minOf((460 * density).roundToInt(), safeWidthPx - 2 * (12 * density).roundToInt()).coerceAtLeast(1)
+
+    fun compactVisualHeightPx(
+        geometry: DynamicIslandGeometry,
+        hasInlineActionButtons: Boolean,
+        minTouchPx: Int,
+    ): Int = if (hasInlineActionButtons) maxOf(geometry.islandHeightPx, minTouchPx) else geometry.islandHeightPx
+
+    fun compactVisualRadiusDp(heightDp: Int): Int =
+        ((heightDp.coerceIn(DynamicIslandConfig.MIN_HEIGHT_DP, DynamicIslandConfig.MAX_HEIGHT_DP) + 1) / 2)
+            .coerceIn(15, 28)
+
+    fun notificationExpandedWidth(
+        safeWidthPx: Int,
+        density: Float,
+        config: DynamicIslandConfig = DynamicIslandConfig(),
+    ): Int {
+        val maxSafe = width(safeWidthPx, density)
+        val desired = (config.clamped().expandedWidthDp * density).roundToInt()
+        val minFloor = minOf((DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP * density).roundToInt(), maxSafe)
+        return desired.coerceIn(minFloor, maxSafe).coerceAtLeast(1)
+    }
+
+    fun notificationExpandedMaxHeightPx(
+        availableHeightPx: Int,
+        density: Float,
+        config: DynamicIslandConfig = DynamicIslandConfig(),
+    ): Int {
+        val desired = (config.clamped().expandedMaxHeightDp * density).roundToInt()
+        return minOf(desired, availableHeightPx.coerceAtLeast(1)).coerceAtLeast(1)
+    }
+
+    fun notificationBodyMaxLines(config: DynamicIslandConfig = DynamicIslandConfig()): Int =
+        ((config.clamped().expandedMaxHeightDp - 110) / 18).coerceIn(2, 12)
 }
 
 /** Presentation of the single overlay window. All inputs and transitions run on the main thread. */
