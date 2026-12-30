@@ -836,6 +836,18 @@ where
         .map_err(|error| ProxyError::Io(error.to_string()))
 }
 
+#[cfg(not(unix))]
+pub async fn serve_uds<F>(
+    _socket_path: impl AsRef<Path>,
+    _router: Router,
+    _shutdown: F,
+) -> Result<(), ProxyError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    Err(ProxyError::Io("UDS proxy server requires Unix".to_string()))
+}
+
 #[cfg(unix)]
 fn is_shared_parent(path: &Path) -> bool {
     if matches!(

@@ -6,17 +6,21 @@
 
 use super::{ApprovalGate, BrokerDecision, BrokerError, ToolProposal};
 use std::future::Future;
+#[cfg(unix)]
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
 pub const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 pub const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(unix)]
 fn is_shared_parent(path: &Path) -> bool {
     if matches!(
         path.to_str(),
@@ -27,6 +31,7 @@ fn is_shared_parent(path: &Path) -> bool {
     std::env::var_os("HOME").is_some_and(|home| path == Path::new(&home))
 }
 
+#[cfg(unix)]
 fn prepare_listener(socket_path: &Path) -> Result<UnixListener, BrokerError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if let Some(parent) = socket_path.parent() {
@@ -67,6 +72,7 @@ fn prepare_listener(socket_path: &Path) -> Result<UnixListener, BrokerError> {
     Ok(listener)
 }
 
+#[cfg(unix)]
 async fn read_line_limited(
     stream: &mut UnixStream,
     max_bytes: usize,
@@ -98,6 +104,7 @@ async fn read_line_limited(
     }
 }
 
+#[cfg(unix)]
 async fn handle_connection<G: ApprovalGate>(mut stream: UnixStream, gate: Arc<G>) {
     let decision = match tokio::time::timeout(
         CONNECTION_READ_TIMEOUT,
@@ -139,6 +146,7 @@ async fn handle_connection<G: ApprovalGate>(mut stream: UnixStream, gate: Arc<G>
 }
 
 /// Serve the approval gate on a host UDS socket until the future resolves.
+#[cfg(unix)]
 pub async fn serve_uds_gate_until<G, F>(
     socket_path: impl AsRef<Path>,
     gate: Arc<G>,
@@ -169,6 +177,20 @@ where
     Ok(())
 }
 
+/// Fail-closed stub on non-Unix hosts where Unix domain socket IPC is unavailable.
+#[cfg(not(unix))]
+pub async fn serve_uds_gate_until<G, F>(
+    _socket_path: impl AsRef<Path>,
+    _gate: Arc<G>,
+    _shutdown: F,
+) -> Result<(), BrokerError>
+where
+    G: ApprovalGate + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    Err(BrokerError::Io("UDS broker IPC requires Unix".to_string()))
+}
+
 /// Serve the approval gate on a host UDS socket indefinitely.
 pub async fn serve_uds_gate<G>(
     socket_path: impl AsRef<Path>,
@@ -180,6 +202,7 @@ where
     serve_uds_gate_until(socket_path, gate, std::future::pending::<()>()).await
 }
 
+#[cfg(unix)]
 fn map_client_io_error(error: std::io::Error) -> BrokerError {
     match error.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => BrokerError::Timeout,
@@ -188,6 +211,7 @@ fn map_client_io_error(error: std::io::Error) -> BrokerError {
 }
 
 /// Synchronous client helper for hidden CLI processes and tests.
+#[cfg(unix)]
 pub fn send_proposal(
     uds_path: &Path,
     proposal: &ToolProposal,
@@ -239,4 +263,14 @@ pub fn send_proposal(
     let decision: BrokerDecision = serde_json::from_str(line.trim())
         .map_err(|_| BrokerError::Protocol("invalid broker decision JSON".to_string()))?;
     Ok(decision)
+}
+
+/// Fail-closed stub on non-Unix hosts where Unix domain socket IPC is unavailable.
+#[cfg(not(unix))]
+pub fn send_proposal(
+    _uds_path: &Path,
+    _proposal: &ToolProposal,
+    _timeout: Duration,
+) -> Result<BrokerDecision, BrokerError> {
+    Err(BrokerError::Io("UDS broker IPC requires Unix".to_string()))
 }

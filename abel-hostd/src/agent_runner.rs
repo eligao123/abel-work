@@ -1643,6 +1643,14 @@ where
     Ok(())
 }
 
+#[cfg(not(unix))]
+async fn serve_unavailable_uds<F>(_socket_path: PathBuf, _shutdown: F) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    Err("UDS proxy server requires Unix".to_string())
+}
+
 async fn wait_for_socket(path: &Path, timeout: Duration) -> Result<(), AgentRunnerError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {

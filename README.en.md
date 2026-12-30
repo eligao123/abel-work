@@ -2,7 +2,7 @@
 
 **English** | [中文](README.md)
 
-Current Version: v3.6.1
+Current Version: v3.6.2
 
 **Abel Work** is a privacy-first, ready-to-use **Android autonomous AI assistant + end-to-end encrypted computer control** runtime.
 
@@ -24,8 +24,11 @@ No root required: on your phone, Abel uses Android Accessibility Services to aut
 | **Encrypted PC Control (`/pc`)** | `/pc run -- echo "hello"`, run scripts/builds/log checks, optional read-only desktop screenshots | `iroh` P2P encrypted tunnel (**zero cloud account, zero API key required**), QR fingerprint verification, live streaming logs |
 | **Offline Mode & BYOK Privacy** | Offline chat, offline speech recognition, local knowledge retrieval | API keys stored strictly in Android Keystore; supports `Sherpa-ONNX` offline ASR and GGUF local LLMs |
 
-### What's New in v3.6.1
+### What's New in v3.6.2
 
+- **Native Windows Pairing & `/pc` Job Control (Stage A)**
+  - Added cross-platform `cfg(unix)` / `cfg(windows)` abstractions and fail-closed guards across `abel-hostd` (`uds_ipc`, `proxy/server`, `uds_bridge`, `agent_runner`, `sandbox/readback`, and `supervisor` `taskkill` process-tree cleanup).
+  - Updated public-beta CI/release workflow templates with a `windows-latest` job and `abel-hostd-windows-x86_64.zip` packaging (Windows `DesktopEye` GUI observation/control and Linux `bwrap` coding sandbox remain Stage B / Linux-only and fail closed on Windows).
 - **In-Chat Live Video Render Progress Card & Raised Budgets**
   - Added a 4-stage live render progress card (`Assets → Audio → Render → Mux`, shimmer progress bar, tabular rolling percentage, and a `>= 48dp` Stop button). Video/storyboard follow-ups (e.g., "OK looks good", "continue generating the video") now stay in the chat pipeline instead of switching to Workstation mode.
   - Raised per-task token budget tiers to `500k / 2M (default) / 20M (unlimited)`, per-task steps to `128`, daily limits to `50M tokens / 1024 steps`, and Workstation default rounds to `40`.
@@ -60,10 +63,10 @@ Abel separates "autonomous execution" from "strict authority limits" with two ha
 | Component | Supported Platform / Arch | Notes |
 | --- | --- | --- |
 | **Abel Work Beta APK (`work.abel.beta`)** | Android 12+ (API 31+), `arm64-v8a` | Can coexist alongside the standard build |
-| **`abel-hostd` Host Daemon** | Linux `x86_64` | Single-process host daemon handling pairing, jobs, and extensions |
+| **`abel-hostd` Host Daemon** | Linux `x86_64` / Windows `x86_64` (Native Beta) | Full features on Linux; pairing, `/pc` jobs, and streaming logs on Windows (`bwrap` coding sandbox is Linux-only) |
 | **`DesktopEye` Extension (Optional)** | Linux `x86_64` native desktop session | Read-only window summary / single-window capture; runs in `mock` mode on WSL2 without a native desktop CLI |
 
-Windows/macOS hosts, Android x86 emulators, and 32-bit devices are not yet supported. On WSL2, `/pc` jobs and streaming logs work normally while `DesktopEye` falls back to `mock` output without reading your real desktop.
+macOS hosts, native Windows `DesktopEye` desktop control (planned for Stage B), Android x86 emulators, and 32-bit devices are not yet supported. On WSL2, `/pc` jobs and streaming logs work normally while `DesktopEye` falls back to `mock` output without reading your real desktop.
 
 ---
 
@@ -71,41 +74,52 @@ Windows/macOS hosts, Android x86 emulators, and 32-bit devices are not yet suppo
 
 ### Scenario A: Standalone Android Use (AI Chat + Phone Control)
 
-1. Download and install `abel-work-v3.6.1-arm64.apk` from the **Releases** page (allow "Install unknown apps").
+1. Download and install `abel-work-v3.6.2-arm64.apk` from the **Releases** page (allow "Install unknown apps").
 2. Open the app and go to **Settings → Connection Status Bar (Models & Orchestration)** (or tap **`+`** in chat → top model bar). Enter your OpenAI-compatible HTTPS Base URL and API Key, then tap **Save & Test Connection**.
 3. Once connected, select your primary model directly (or switch anytime from the chat `+` panel).
 4. Enable the **Abel Accessibility Service** when prompted on the home screen to start chatting, snapping photos, making real-time voice calls, or delegating phone workflows.
 
-### Scenario B: Paired Linux Computer Control
+### Scenario B: Paired Linux / Windows Computer Control
 
 #### 1. Download & Verify
 
 Download these files from the **Releases** page into the same directory:
 
-- `abel-hostd-linux-x86_64.tar.gz`
-- `abel-work-v3.6.1-arm64.apk`
-- `desktop-eye-v0.1.0.tar.gz` (optional, only if you want desktop observation)
+- Linux host: `abel-hostd-linux-x86_64.tar.gz` — or Windows host: `abel-hostd-windows-x86_64.zip`
+- `abel-work-v3.6.2-arm64.apk`
+- `desktop-eye-v0.1.0.tar.gz` (optional, Linux desktop observation only)
 - `SHA256SUMS.txt`
 
-Extract the host daemon and verify integrity:
+Extract and verify checksums (Linux):
 
 ```bash
 tar -xzf abel-hostd-linux-x86_64.tar.gz
 chmod +x abel-hostd
 
-# If you downloaded all 4 files:
-sha256sum -c SHA256SUMS.txt
-
-# If you skipped the optional desktop-eye-v0.1.0.tar.gz:
+# Verify downloaded files:
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-Every line must print `OK`. If any checksum fails, re-download the file and do not install it.
+Windows PowerShell extract & verify:
+
+```powershell
+Expand-Archive abel-hostd-windows-x86_64.zip -DestinationPath . -Force
+Get-FileHash .\abel-hostd-windows-x86_64.zip -Algorithm SHA256
+# Confirm the hash matches SHA256SUMS.txt before running
+```
+
+Every checksum must match / print `OK`. If any check fails, re-download the file and do not install it.
 
 #### 2. Pair via Terminal QR & Run Your First Job
 
 ```bash
+# Linux
 ./abel-hostd up
+```
+
+```powershell
+# Windows (PowerShell)
+.\abel-hostd.exe up
 ```
 
 The terminal displays a QR code, a one-line `abel://p1/...` pairing link, and the host fingerprint. Scan the QR code (or paste the link) in **Abel Work Beta**, verify the fingerprints match on both screens, and confirm pairing.
@@ -172,14 +186,20 @@ cargo test  --offline --manifest-path abel-embed-jni/Cargo.toml
 
 ## Uninstall & Cleanup
 
-1. Stop active jobs on Linux and run uninstall:
+1. Stop active jobs on Linux / Windows and run uninstall:
 
 ```bash
-# Remove user-level service, binary, data, and cache
+# Linux: remove user-level service, binary, data, and cache
 ./abel-hostd --uninstall
 
 # Also remove configuration and pairing data
 ./abel-hostd --uninstall --purge-config
+```
+
+```powershell
+# Windows (PowerShell)
+.\abel-hostd.exe --uninstall
+.\abel-hostd.exe --uninstall --purge-config
 ```
 
 2. Optionally verify no leftover directories remain:

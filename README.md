@@ -2,7 +2,7 @@
 
 **中文** | [English](README.en.md)
 
-当前版本：v3.6.1
+当前版本：v3.6.2
 
 **Abel Work** 是一个隐私优先、开箱即用的 **Android 自主 AI 助手 + 端到端加密电脑控制** 工具。
 
@@ -24,8 +24,11 @@
 | **端到端加密控电脑（`/pc`）** | `/pc run -- echo "hello"`、跑脚本/编译/查日志、可选只读桌面截图 | `iroh` P2P 加密直连（**零云端账号、零 API Key**），扫码核对指纹配对、实时流式回传日志 |
 | **离线运行与 BYOK 隐私** | 断网对话、离线语音识别、本地知识检索 | API Key 仅存本机 Android Keystore；支持 `Sherpa-ONNX` 离线 ASR 与 GGUF 离线大模型 |
 
-### 本版亮点（v3.6.1）
+### 本版亮点（v3.6.2）
 
+- **原生 Windows 配对与 `/pc` 任务控制（阶段 A）**
+  - 完成 `abel-hostd` 在 `x86_64-pc-windows-msvc` 下的跨平台抽象与 fail-closed 边界（`uds_ipc`、`proxy/server`、`uds_bridge`、`agent_runner`、`sandbox/readback` 与 `supervisor` `taskkill` 进程树回收）。
+  - 公开仓 CI/Release 工作流模板新增 `windows-latest` 构建与 `abel-hostd-windows-x86_64.zip` 打包流程（Windows 桌面观测 `DesktopEye` 与 Linux `bwrap` 编码沙盒暂归阶段 B，当前在 Windows 上 fail-closed）。
 - **聊天内实时视频生成进度卡 & 预算放宽**
   - 新增四阶段实时渲染进度卡（`素材 → 配音 → 渲染 → 封装`、流光进度条、等宽滚动百分比与 `>= 48dp` 停止按钮）；视频/分镜追问（如 `OK 没问题`、`继续生成视频`）默认留在对话通道继续推进。
   - 单任务 Token 预算档位提升至 `500k / 2M（默认）/ 20M（不限）`，单任务步数 `128`、日上限 `50M / 1024 步`、工作站默认 `40` 轮。
@@ -60,10 +63,10 @@ Abel 将「能自主干活」与「绝不越权」拆成两层硬隔离：
 | 组件 | 支持平台 / 架构 | 说明 |
 | --- | --- | --- |
 | **Abel Work Beta APK（`work.abel.beta`）** | Android 12+（API 31+），`arm64-v8a` | 可与正式版同机共存 |
-| **`abel-hostd` 主机端** | Linux `x86_64` | 单进程主机守护程序，负责配对、任务与扩展管理 |
+| **`abel-hostd` 主机端** | Linux `x86_64` / Windows `x86_64`（Native Beta） | Linux 支持完整能力；Windows 支持配对、`/pc` 命令与流式日志（`bwrap` 编码沙盒仅 Linux） |
 | **`DesktopEye` 扩展（可选）** | Linux `x86_64` 原生桌面会话 | 只读窗口摘要 / 单窗截图；WSL2 无原生桌面 CLI 时走 `mock` 模式，不读取真实桌面 |
 
-当前暂不支持 Windows / macOS 主机、Android x86 模拟器或 32 位设备。WSL2 环境下可正常使用 `/pc` 任务与流式日志，`DesktopEye` 会以 `mock` 模式返回模拟结果。
+当前暂不支持 macOS 主机、原生 Windows `DesktopEye` 桌面操控（阶段 B 规划中）、Android x86 模拟器或 32 位设备。WSL2 环境下可正常使用 `/pc` 任务与流式日志，`DesktopEye` 会以 `mock` 模式返回模拟结果。
 
 ---
 
@@ -71,41 +74,52 @@ Abel 将「能自主干活」与「绝不越权」拆成两层硬隔离：
 
 ### 场景 A：Android 手机独立使用（AI 对话 + 自主控机）
 
-1. 从本仓库 **Releases** 页面下载 `abel-work-v3.6.1-arm64.apk` 并安装（允许“安装未知应用”）。
+1. 从本仓库 **Releases** 页面下载 `abel-work-v3.6.2-arm64.apk` 并安装（允许“安装未知应用”）。
 2. 打开应用，进入 **设置 → 顶部连接状态栏（模型与智能编排）**（或点对话框左侧 `+` → 顶部模型条），填入兼容 OpenAI 的 HTTPS Base URL 与 API Key，点击 **「保存并检测连接」**。
 3. 检测通过后，直接点击 **「主力模型」**（或在聊天页 `+` 面板顶部）选择模型。
 4. 按首页提示开启 **Abel 无障碍服务**，即可开始对话、拍照发图、实时语音通话或让 Abel 代操作手机。
 
-### 场景 B：配对控制 Linux 电脑
+### 场景 B：配对控制 Linux / Windows 电脑
 
 #### 1. 下载并校验
 
 从本仓库 **Releases** 页面下载以下文件到同一目录：
 
-- `abel-hostd-linux-x86_64.tar.gz`
-- `abel-work-v3.6.1-arm64.apk`
-- `desktop-eye-v0.1.0.tar.gz`（可选，仅安装桌面观测扩展时需要）
+- Linux 主机：`abel-hostd-linux-x86_64.tar.gz`；或 Windows 主机：`abel-hostd-windows-x86_64.zip`
+- `abel-work-v3.6.2-arm64.apk`
+- `desktop-eye-v0.1.0.tar.gz`（可选，仅 Linux 安装桌面观测扩展时需要）
 - `SHA256SUMS.txt`
 
-解压主机端并校验文件完整性：
+解压主机端并校验文件完整性（Linux）：
 
 ```bash
 tar -xzf abel-hostd-linux-x86_64.tar.gz
 chmod +x abel-hostd
 
-# 已下载全部 4 个文件：
-sha256sum -c SHA256SUMS.txt
-
-# 如跳过了可选的 desktop-eye-v0.1.0.tar.gz：
+# 校验已下载文件：
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-每行输出都应为 `OK`。若任一文件校验失败，请重新下载，切勿继续安装。
+Windows PowerShell 解压与校验：
+
+```powershell
+Expand-Archive abel-hostd-windows-x86_64.zip -DestinationPath . -Force
+Get-FileHash .\abel-hostd-windows-x86_64.zip -Algorithm SHA256
+# 对照 SHA256SUMS.txt 中的哈希值一致后再运行
+```
+
+每行校验结果都应一致 / `OK`。若任一文件校验失败，请重新下载，切勿继续安装。
 
 #### 2. 终端扫码配对并运行首条任务
 
 ```bash
+# Linux
 ./abel-hostd up
+```
+
+```powershell
+# Windows (PowerShell)
+.\abel-hostd.exe up
 ```
 
 终端会展示二维码、单行 `abel://p1/...` 配对链接与主机指纹。在手机 **Abel Work Beta** 的配对页面扫码（或粘贴链接），核对手机与电脑指纹一致后确认配对。
@@ -172,14 +186,20 @@ cargo test  --offline --manifest-path abel-embed-jni/Cargo.toml
 
 ## 卸载与清理
 
-1. 在 Linux 电脑上停止运行中的任务并执行卸载：
+1. 在 Linux / Windows 电脑上停止运行中的任务并执行卸载：
 
 ```bash
-# 移除用户级服务、二进制、数据与缓存
+# Linux：移除用户级服务、二进制、数据与缓存
 ./abel-hostd --uninstall
 
 # 同时删除配置与配对信息
 ./abel-hostd --uninstall --purge-config
+```
+
+```powershell
+# Windows (PowerShell)
+.\abel-hostd.exe --uninstall
+.\abel-hostd.exe --uninstall --purge-config
 ```
 
 2. 如需手动确认清理残留目录：

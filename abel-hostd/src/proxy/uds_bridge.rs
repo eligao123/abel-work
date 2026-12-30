@@ -6,12 +6,16 @@
 //! wrapped agent CLI as a child while relaying its HTTP traffic to the UDS.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::path::Path;
 
 use crate::proxy::ProxyError;
 
+#[cfg(unix)]
 async fn serve_bridge_connections(listener: tokio::net::TcpListener, uds_path: PathBuf) {
     loop {
         let (client, _peer) = match listener.accept().await {
@@ -30,6 +34,7 @@ async fn serve_bridge_connections(listener: tokio::net::TcpListener, uds_path: P
     }
 }
 
+#[cfg(unix)]
 pub async fn run_uds_http_bridge(uds_path: &Path, listen: SocketAddr) -> Result<(), ProxyError> {
     if !listen.ip().is_loopback() {
         return Err(ProxyError::InvalidInput(
@@ -48,11 +53,19 @@ pub async fn run_uds_http_bridge(uds_path: &Path, listen: SocketAddr) -> Result<
     Ok(())
 }
 
+#[cfg(not(unix))]
+pub async fn run_uds_http_bridge(_uds_path: &Path, _listen: SocketAddr) -> Result<(), ProxyError> {
+    Err(ProxyError::InvalidInput(
+        "unix sockets are only supported on Unix".to_string(),
+    ))
+}
+
 /// Supervises the wrapped agent CLI behind the TCP→UDS bridge inside the
 /// sandbox. Fails closed *before* spawning `program` when the listen address
 /// is not a concrete loopback port, the mounted proxy socket is missing or not
 /// a Unix socket, or the loopback listener cannot bind. Returns the child's
 /// exit code (`1` when terminated by signal).
+#[cfg(unix)]
 pub async fn run_uds_http_bridge_exec(
     uds_path: &Path,
     listen: SocketAddr,
@@ -70,7 +83,6 @@ pub async fn run_uds_http_bridge_exec(
             uds_path.display()
         ))
     })?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         if !metadata.file_type().is_socket() {
@@ -79,13 +91,6 @@ pub async fn run_uds_http_bridge_exec(
                 uds_path.display()
             )));
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        return Err(ProxyError::InvalidInput(
-            "unix sockets are only supported on Unix".to_string(),
-        ));
     }
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -119,4 +124,16 @@ pub async fn run_uds_http_bridge_exec(
         }
     };
     Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(not(unix))]
+pub async fn run_uds_http_bridge_exec(
+    _uds_path: &Path,
+    _listen: SocketAddr,
+    _program: &std::ffi::OsStr,
+    _args: &[OsString],
+) -> Result<i32, ProxyError> {
+    Err(ProxyError::InvalidInput(
+        "unix sockets are only supported on Unix".to_string(),
+    ))
 }

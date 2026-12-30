@@ -1070,7 +1070,25 @@ fn kill_process_group(pgid: u32, signal: i32) -> Result<(), String> {
         }
         Err(format!("failed to signal supervised process group: {error}"))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if pgid == 0 || pgid == std::process::id() {
+            return Err(format!("refusing to signal invalid pid={pgid}"));
+        }
+        let pid = pgid.to_string();
+        let mut command = Command::new("taskkill");
+        command.args(["/PID", pid.as_str(), "/T"]);
+        if signal == SIGKILL {
+            command.arg("/F");
+        }
+        let _ = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pgid, signal);
         Err("process-group signaling is unsupported on this platform".to_string())
@@ -1192,6 +1210,12 @@ pub fn run_with_stop_flag(
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(_) => {
@@ -1279,7 +1303,7 @@ pub fn run_with_stop_flag(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

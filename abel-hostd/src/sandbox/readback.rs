@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -130,7 +131,17 @@ fn parse_status_entries(bytes: &[u8]) -> Result<Vec<StatusEntry>, SandboxError> 
             ));
         }
         let status = String::from_utf8_lossy(&record[0..2]).into_owned();
+        #[cfg(unix)]
         let path = OsString::from_vec(record[3..].to_vec());
+        #[cfg(not(unix))]
+        let path = {
+            let text = std::str::from_utf8(&record[3..]).map_err(|_| {
+                SandboxError::InvalidReadbackPath(
+                    "non-UTF-8 path in git status -z output".to_string(),
+                )
+            })?;
+            OsString::from(text)
+        };
         if (record[0] == b'R' || record[1] == b'R' || record[0] == b'C' || record[1] == b'C')
             && index < bytes.len()
         {
