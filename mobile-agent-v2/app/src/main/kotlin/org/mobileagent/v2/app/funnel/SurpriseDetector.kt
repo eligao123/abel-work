@@ -31,6 +31,9 @@ data class PendingL1Execution(
     val pathwayId: String,
     val expectedNextFp: String,
     val subgoalTag: String,
+    val expectedNextSkeletonFp: String = "",
+    val expectedPackageName: String = "",
+    val expectedNextSemanticAnchorHash: String = "",
 )
 
 /**
@@ -45,6 +48,8 @@ object SurpriseDetector {
     fun detectPreDecision(
         surface: ObservedSurface,
         pendingL1: PendingL1Execution?,
+        expectedSemanticAnchorHash: String = "",
+        actualSemanticAnchorHash: String = "",
     ): SurpriseInterrupt? {
         // 1. S4_GATE_BOUNDARY (Highest priority: ALWAYS bypasses L1 & L2 straight to L3 + Gate 2)
         if (surface.isSecureFlagSuspected ||
@@ -78,17 +83,43 @@ object SurpriseDetector {
             )
         }
 
-        // 2. S1_DRIFT (Verify previous L1 pathway step landed on expected_next_fp)
-        if (pendingL1 != null &&
+        // 2. S1_DRIFT / S3_SEMANTIC_FORK (Verify previous L1 pathway step landed on expected_next_fp)
+        val resolvedExpectedAnchor = expectedSemanticAnchorHash.ifBlank {
+            pendingL1?.expectedNextSemanticAnchorHash.orEmpty()
+        }
+        val fpMismatch = pendingL1 != null &&
             pendingL1.expectedNextFp.isNotBlank() &&
             surface.surfaceFingerprint != pendingL1.expectedNextFp
-        ) {
+        val expectedSkeleton = pendingL1?.expectedNextSkeletonFp.orEmpty()
+        val skeletonMatchesExpectedNext = pendingL1 != null &&
+            expectedSkeleton.isNotBlank() &&
+            pendingL1.expectedPackageName == surface.packageName &&
+            SurfaceSkeletonFingerprint.extract(surface).skeletonFingerprint == expectedSkeleton
+        val semanticFork = resolvedExpectedAnchor.isNotBlank() &&
+            actualSemanticAnchorHash.isNotBlank() &&
+            resolvedExpectedAnchor != actualSemanticAnchorHash &&
+            (fpMismatch || skeletonMatchesExpectedNext)
+        if (semanticFork) {
+            // Same 5x5 skeleton (or a would-be S1 drift) but the interactive semantic anchors
+            // diverged (e.g. product A vs product B): never let L1 continue silently.
             return SurpriseInterrupt(
-                kind = SurpriseKind.S1_DRIFT,
-                detail = "NEXT_FP_MISMATCH(expected=${pendingL1.expectedNextFp.take(12)},actual=${surface.surfaceFingerprint.take(12)})",
-                pathwayId = pendingL1.pathwayId,
+                kind = SurpriseKind.S3_SEMANTIC_FORK,
+                detail = "SEMANTIC_ANCHOR_FORK(expected=${resolvedExpectedAnchor.take(12)},actual=${actualSemanticAnchorHash.take(12)},skeletonSame=$skeletonMatchesExpectedNext)",
+                pathwayId = pendingL1?.pathwayId,
                 forceSlowBrainL3 = false,
             )
+        }
+        if (fpMismatch) {
+            // Anti-false-positive for dynamic pages: a pure dynamic refresh (clock/price/badge)
+            // keeps the same structural skeleton even though the raw fingerprint changed.
+            if (!skeletonMatchesExpectedNext) {
+                return SurpriseInterrupt(
+                    kind = SurpriseKind.S1_DRIFT,
+                    detail = "NEXT_FP_MISMATCH(expected=${pendingL1!!.expectedNextFp.take(12)},actual=${surface.surfaceFingerprint.take(12)})",
+                    pathwayId = pendingL1.pathwayId,
+                    forceSlowBrainL3 = false,
+                )
+            }
         }
 
         // 3. S3_SEMANTIC_FORK (Minimum order shortfall, multi-SKU specs, ride-tier choice, or ad modal)

@@ -19,9 +19,11 @@ import org.mobileagent.v2.app.cloud.CacheProtocolDialect
 import org.mobileagent.v2.app.cloud.CacheExtensionField
 import org.mobileagent.v2.app.cloud.EndpointCapabilityCache
 import org.mobileagent.v2.app.cloud.EndpointCacheCapabilities
+import org.mobileagent.v2.app.cloud.NativeModelWebSearchPolicy
 import org.mobileagent.v2.app.cloud.PromptPrefixCacheGovernor
 import org.mobileagent.v2.app.cloud.CanonicalJsonSerializer
 import org.mobileagent.v2.app.cloud.endpointCapabilityKey
+import org.mobileagent.v2.app.memory.PromptTimelineFormatter
 import org.mobileagent.v2.kernel.StrictJsonCodec
 import org.mobileagent.v2.app.research.WebResearchEvidence
 import org.mobileagent.v2.app.research.WebResearchPlan
@@ -100,6 +102,7 @@ class HttpsCloudSlowBrain(
     private val onReasoningDelta: ((String) -> Unit)? = null,
     private val enableMode1Streaming: Boolean = true,
     private val localTeachingContext: ((ObservedSurface) -> String?)? = null,
+    private val visualFallbackAttachment: ((ObservedSurface, String) -> ChatAttachment.Image?)? = null,
 ) : EffortAwareSlowBrainBackend {
     constructor(
         endpointUrl: String,
@@ -146,6 +149,7 @@ class HttpsCloudSlowBrain(
             onReasoningDelta = onReasoningDelta,
             enableMode1Streaming = enableMode1Streaming,
             localTeachingContext = localTeachingContext,
+            visualFallbackAttachment = visualFallbackAttachment,
         )
 
     internal fun withCanRetryAfterUsage(
@@ -174,6 +178,7 @@ class HttpsCloudSlowBrain(
             onReasoningDelta = onReasoningDelta,
             enableMode1Streaming = enableMode1Streaming,
             localTeachingContext = localTeachingContext,
+            visualFallbackAttachment = visualFallbackAttachment,
         )
 
     internal fun withMaxCallTimeoutNanos(timeoutNanos: Long): HttpsCloudSlowBrain =
@@ -199,6 +204,7 @@ class HttpsCloudSlowBrain(
             onReasoningDelta = onReasoningDelta,
             enableMode1Streaming = enableMode1Streaming,
             localTeachingContext = localTeachingContext,
+            visualFallbackAttachment = visualFallbackAttachment,
         )
 
     internal fun withTaskSession(
@@ -209,6 +215,7 @@ class HttpsCloudSlowBrain(
         onReasoningDelta: ((String) -> Unit)? = null,
         dialect: CacheProtocolDialect = CacheProtocolDialect.detect(endpoint),
         localTeachingContext: ((ObservedSurface) -> String?)? = this.localTeachingContext,
+        visualFallbackAttachment: ((ObservedSurface, String) -> ChatAttachment.Image?)? = this.visualFallbackAttachment,
     ): HttpsCloudSlowBrain = HttpsCloudSlowBrain(
         endpointUrl = endpointUrl, model = model, apiKey = apiKey, clock = clock, connectionFactory = connectionFactory,
         reasoningEffort = reasoningEffort, emergencyKilled = emergencyKilled, maxStreamDisconnectRetries = maxStreamDisconnectRetries,
@@ -218,6 +225,7 @@ class HttpsCloudSlowBrain(
         onTextDelta = onTextDelta, onReasoningDelta = onReasoningDelta,
         enableMode1Streaming = enableMode1Streaming,
         localTeachingContext = localTeachingContext,
+        visualFallbackAttachment = visualFallbackAttachment,
     )
 
     private val endpoint = CloudSlowBrainProtocol.chatCompletionsEndpoint(endpointUrl).toURL()
@@ -232,7 +240,13 @@ class HttpsCloudSlowBrain(
 
     override fun invoke(surface: ObservedSurface, prompt: String, deadlineNanos: Long): BrainResponse {
         val teaching by lazy { localTeachingContext?.invoke(surface) }
-        return invokeWithLengthRetry(
+        val visualAttachment: ChatAttachment.Image? = if (unsupportedVisualFallback[endpointKey] == null) {
+            runCatching { visualFallbackAttachment?.invoke(surface, prompt) }.getOrNull()
+        } else {
+            null
+        }
+        val stableMode1MaxTokens = if (prefixGovernor != null && !CloudSlowBrainProtocol.isThinkingModel(model)) 2048 else null
+        fun runInvoke(att: ChatAttachment.Image?): BrainResponse = invokeWithLengthRetry(
             isVoiceConversation = false,
             prompt = prompt,
             deadlineNanos = deadlineNanos,
@@ -242,9 +256,10 @@ class HttpsCloudSlowBrain(
                     userContent = promptText,
                     reasoningEffort = reasoningEffort,
                     endpointHost = endpoint.host,
-                    maxTokensOverride = maxTokensOverride,
+                    maxTokensOverride = maxTokensOverride ?: stableMode1MaxTokens,
                     responseFormat = includeResponseFormat,
                     localTeachingPlaybook = teaching,
+                    attachment = att,
                 )
             },
             parse = { raw ->
@@ -254,9 +269,22 @@ class HttpsCloudSlowBrain(
             },
             channel = ProtocolChannel.MODE1,
             responseFormat = true,
+            lengthRetryInitialTokens = stableMode1MaxTokens,
+            attachment = att,
+            localTeachingPlaybook = teaching,
             onTextDelta = onTextDelta,
             onReasoningDelta = onReasoningDelta,
         )
+        return try {
+            runInvoke(visualAttachment)
+        } catch (err: ChatImageUnsupported) {
+            if (visualAttachment == null) throw err
+            unsupportedVisualFallback[endpointKey] = Unit
+            runCatching {
+                Log.w("V2Mode1Task", "event=MODE1_VISUAL_FALLBACK_UNSUPPORTED fallback=text_only")
+            }
+            runInvoke(null)
+        }
     }
 
     internal fun taskPlannerBackend(
@@ -317,10 +345,12 @@ class HttpsCloudSlowBrain(
         lessonMemory: String? = null,
         variantPromptOverlay: String = "",
         maxTokensOverride: Int? = null,
+        sessionId: String? = null,
+        allowNativeWebSearch: Boolean = false,
     ): SlowBrainBackend =
         object : SlowBrainBackend {
             override fun invoke(surface: ObservedSurface, prompt: String, deadlineNanos: Long): BrainResponse {
-                val request = CloudSlowBrainProtocol.buildVoiceConversationRequestJson(
+                val rawRequest = CloudSlowBrainProtocol.buildVoiceConversationRequestJson(
                     model, prompt, reasoningEffort, endpoint.host, history, spokenReply,
                     conversationIdentity(accessibilityConnected, prompt, locationLabel),
                     attachment = attachment,
@@ -330,8 +360,25 @@ class HttpsCloudSlowBrain(
                     lessonMemory = lessonMemory.orEmpty(),
                     variantPromptOverlay = variantPromptOverlay,
                     maxTokensOverride = maxTokensOverride,
+                    temporalAnchor = PromptTimelineFormatter.formatCurrentTimeAnchor(),
                 )
-                val requestBytes = request.toByteArray(Charsets.UTF_8)
+                val capabilities = EndpointCapabilityCache.get(endpointKey)
+                val fields = StrictJsonCodec().parseObject(rawRequest).toMutableMap()
+                if (!capabilities.supportsResponseFormat) fields.remove("response_format")
+                if (!capabilities.supportsReasoningEffort) fields.remove("reasoning_effort")
+                if (sessionId != null && capabilities.supportsPromptCacheKey) {
+                    fields["prompt_cache_key"] = PromptPrefixCacheGovernor(sessionId, model).promptCacheKey
+                }
+                if (allowNativeWebSearch && webResearch.isNullOrBlank()) {
+                    NativeModelWebSearchPolicy.applyToRequestFields(
+                        fields = fields,
+                        endpointUrl = endpointUrl,
+                        model = model,
+                        enabled = true,
+                        supportsNativeWebSearch = capabilities.supportsNativeWebSearch,
+                    )
+                }
+                val request = CanonicalJsonSerializer.encode(fields)
                 // Plain chat/preflight replies always use SSE first, even when the caller does not
                 // render deltas (for example semantic-router fallbacks). invokeCompletion falls back
                 // to requestBytes once if an OpenAI-compatible endpoint rejects stream=true, and
@@ -343,23 +390,40 @@ class HttpsCloudSlowBrain(
                     onFirstDelta = onFirstStreamDelta,
                     isCancelled = { emergencyKilled() || emergencyStopBus?.isKilled() == true || Thread.currentThread().isInterrupted },
                 )
+                if (!capabilities.supportsStreamOptions) stream.removeExtension("stream_options")
                 val deadline = minOf(deadlineNanos, clock.monotonicNanos() + maxCallTimeoutNanos)
-                return invokeCompletion(requestBytes, deadline, { raw ->
-                    val reply = CloudSlowBrainProtocol.parseVoiceConversationResponseJson(raw)
-                    BrainResponse(
-                        proposal = ActionProposal(
-                            actionId = UUID.randomUUID().toString(),
-                            sessionId = surface.captureId,
-                            captureId = surface.captureId,
-                            monotonicDeadlineNanos = deadlineNanos,
-                            actionKind = ActionKind.UNKNOWN,
-                            expectedSurfaceFingerprint = surface.surfaceFingerprint,
-                        ),
-                        usage = reply.usage,
-                        done = true,
-                        summary = reply.text,
-                    )
-                }, stream, nonStreamBody = { requestBytes }, chatMetrics = true)
+                fun nonStreamBody(): ByteArray = CanonicalJsonSerializer.encode(fields).toByteArray(Charsets.UTF_8)
+                return invokeCompletion(
+                    stream.body(capabilities.supportsStreamOptions),
+                    deadline,
+                    { raw ->
+                        val reply = CloudSlowBrainProtocol.parseVoiceConversationResponseJson(raw)
+                        BrainResponse(
+                            proposal = ActionProposal(
+                                actionId = UUID.randomUUID().toString(),
+                                sessionId = surface.captureId,
+                                captureId = surface.captureId,
+                                monotonicDeadlineNanos = deadlineNanos,
+                                actionKind = ActionKind.UNKNOWN,
+                                expectedSurfaceFingerprint = surface.surfaceFingerprint,
+                            ),
+                            usage = reply.usage,
+                            done = true,
+                            summary = reply.text,
+                        )
+                    },
+                    stream = stream,
+                    rebuildBody = { field ->
+                        if (field == CacheExtensionField.NATIVE_WEB_SEARCH) {
+                            NativeModelWebSearchPolicy.stripFromFields(fields)
+                        } else {
+                            fields.remove(field.name.lowercase(Locale.ROOT))
+                        }
+                        CanonicalJsonSerializer.encode(fields).toByteArray(Charsets.UTF_8)
+                    },
+                    nonStreamBody = ::nonStreamBody,
+                    chatMetrics = true,
+                )
             }
         }
 
@@ -378,6 +442,9 @@ class HttpsCloudSlowBrain(
         spokenReply: Boolean = false,
         variantPromptOverlay: String = "",
         maxTokensOverride: Int? = null,
+        onTextDelta: ((String) -> Unit)? = null,
+        onReasoningDelta: ((String) -> Unit)? = null,
+        sessionId: String? = null,
     ): (List<ChatToolExchange>, List<ChatToolSpec>) -> ChatToolCompletion {
         val base = CloudSlowBrainProtocol.buildVoiceConversationRequestJson(
             model, utterance, reasoningEffort, endpoint.host, history, spokenReply,
@@ -390,20 +457,67 @@ class HttpsCloudSlowBrain(
             lessonMemory = lessonMemory.orEmpty(),
             variantPromptOverlay = variantPromptOverlay,
             maxTokensOverride = maxTokensOverride,
+            temporalAnchor = PromptTimelineFormatter.formatCurrentTimeAnchor(),
         )
+        val promptCacheKey = sessionId?.let { PromptPrefixCacheGovernor(it, model).promptCacheKey }
+        var emittedAnyText = false
+        var emittedThisRound = false
         return { exchanges, specs ->
             fun complete(activeSpecs: List<ChatToolSpec>): ChatToolCompletion {
-                val request = ChatToolProtocol.buildRequestJson(base, exchanges, activeSpecs, secrets + apiKey)
+                emittedThisRound = false
+                val rawRequest = ChatToolProtocol.buildRequestJson(base, exchanges, activeSpecs, secrets + apiKey)
+                val capabilities = EndpointCapabilityCache.get(endpointKey)
+                val fields = StrictJsonCodec().parseObject(rawRequest).toMutableMap()
+                if (!capabilities.supportsResponseFormat) fields.remove("response_format")
+                if (!capabilities.supportsReasoningEffort) fields.remove("reasoning_effort")
+                if (promptCacheKey != null && capabilities.supportsPromptCacheKey) {
+                    fields["prompt_cache_key"] = promptCacheKey
+                }
+                val request = CanonicalJsonSerializer.encode(fields)
+                val stream = StreamingChatRequest(
+                    request,
+                    hasImage = attachment is ChatAttachment.Image,
+                    onTextDelta = { delta ->
+                        if (delta.isNotEmpty()) {
+                            if (exchanges.isNotEmpty() && emittedAnyText && !emittedThisRound) {
+                                runCatching { onTextDelta?.invoke("\n\n") }
+                            }
+                            runCatching { onTextDelta?.invoke(delta) }
+                            emittedAnyText = true
+                            emittedThisRound = true
+                        }
+                    },
+                    onReasoningDelta = { delta -> runCatching { onReasoningDelta?.invoke(delta) } },
+                    onFirstDelta = onFirstStreamDelta,
+                    isCancelled = { emergencyKilled() || emergencyStopBus?.isKilled() == true || Thread.currentThread().isInterrupted },
+                )
+                if (!capabilities.supportsStreamOptions) stream.removeExtension("stream_options")
                 val deadline = clock.monotonicNanos() + minOf(maxCallTimeoutNanos, AUDITED_CHAT_MAX_TIMEOUT_NANOS)
                 lateinit var completion: ChatToolCompletion
-                invokeCompletion(request.encodeToByteArray(), deadline, { raw ->
-                    completion = CloudSlowBrainProtocol.parseChatToolCompletion(raw)
-                    BrainResponse(
-                        ActionProposal(UUID.randomUUID().toString(), "audited-chat", "audited-chat", deadline,
-                            ActionKind.UNKNOWN, ""),
-                        usage = completion.usage, done = true, summary = completion.text,
-                    )
-                })
+                fun nonStreamBody(): ByteArray = CanonicalJsonSerializer.encode(fields).toByteArray(Charsets.UTF_8)
+                invokeCompletion(
+                    stream.body(capabilities.supportsStreamOptions),
+                    deadline,
+                    { raw ->
+                        completion = CloudSlowBrainProtocol.parseChatToolCompletion(raw)
+                        BrainResponse(
+                            ActionProposal(UUID.randomUUID().toString(), "audited-chat", "audited-chat", deadline,
+                                ActionKind.UNKNOWN, ""),
+                            usage = completion.usage, done = true, summary = completion.text,
+                        )
+                    },
+                    stream = stream,
+                    rebuildBody = { field ->
+                        if (field == CacheExtensionField.NATIVE_WEB_SEARCH) {
+                            NativeModelWebSearchPolicy.stripFromFields(fields)
+                        } else {
+                            fields.remove(field.name.lowercase(Locale.ROOT))
+                        }
+                        CanonicalJsonSerializer.encode(fields).toByteArray(Charsets.UTF_8)
+                    },
+                    nonStreamBody = ::nonStreamBody,
+                    chatMetrics = true,
+                )
                 return completion
             }
             try {
@@ -543,7 +657,7 @@ class HttpsCloudSlowBrain(
                     prompt = prompt,
                     deadlineNanos = deadlineNanos,
                     buildRequest = { utterance, maxTokensOverride, includeResponseFormat ->
-                        CloudSlowBrainProtocol.buildSemanticRouteRequestJson(
+                        val built = CloudSlowBrainProtocol.buildSemanticRouteRequestJson(
                             model = model,
                             utterance = utterance,
                             history = history,
@@ -552,8 +666,9 @@ class HttpsCloudSlowBrain(
                             capabilitiesSummary = capabilitiesSummary,
                             soulProfile = soulProfile,
                             identity = conversationIdentity(accessibilityConnected, utterance, locationLabel),
-                            // Semantic routing is a lightweight classification call; never inherit the primary model effort.
-                            reasoningEffort = ReasoningEffort.NONE,
+                            // Semantic route responses are parsed as JSON; sending reasoning_effort adds
+                            // non-portable provider fields without helping a short classification call.
+                            reasoningEffort = ReasoningEffort.DEFAULT,
                             endpointHost = endpoint.host,
                             maxTokensOverride = maxTokensOverride,
                             webResearch = webResearch,
@@ -562,7 +677,16 @@ class HttpsCloudSlowBrain(
                             lessonMemory = lessonMemory,
                             responseFormat = includeResponseFormat,
                             correctionField = correctionField,
+                            temporalAnchor = PromptTimelineFormatter.formatCurrentTimeAnchor(),
                         )
+                        val fields = StrictJsonCodec().parseObject(built).toMutableMap()
+                        fields.remove("reasoning_effort")
+                        val capabilities = EndpointCapabilityCache.get(endpointKey)
+                        if (capabilities.supportsPromptCacheKey) {
+                            val semanticSession = diagnosticSessionId?.let { "semantic:$it" } ?: "semantic:default"
+                            fields["prompt_cache_key"] = PromptPrefixCacheGovernor(semanticSession, model).promptCacheKey
+                        }
+                        CanonicalJsonSerializer.encode(fields)
                     },
                     parse = { json ->
                         val route = CloudSlowBrainProtocol.parseSemanticRouteResponseJson(json, labels)
@@ -575,6 +699,7 @@ class HttpsCloudSlowBrain(
                     lengthRetryInitialTokens = CloudSlowBrainProtocol.SEMANTIC_ROUTE_MAX_TOKENS,
                     lengthRetryMaxTokens = CloudSlowBrainProtocol.SEMANTIC_ROUTE_RETRY_MAX_TOKENS,
                     diagnosticSessionId = diagnosticSessionId,
+                    enableStreaming = enableMode1Streaming,
                 )
         }
     }
@@ -634,6 +759,8 @@ class HttpsCloudSlowBrain(
         lengthRetryMaxTokens: Int? = null,
         diagnosticSessionId: UUID? = null,
         enableStreaming: Boolean = channel == ProtocolChannel.MODE1 && enableMode1Streaming,
+        attachment: ChatAttachment? = null,
+        localTeachingPlaybook: String? = null,
         onTextDelta: ((String) -> Unit)? = null,
         onReasoningDelta: ((String) -> Unit)? = null,
     ): BrainResponse {
@@ -658,7 +785,12 @@ class HttpsCloudSlowBrain(
                 if (!capabilities.supportsResponseFormat) fields.remove("response_format")
                 if (!capabilities.supportsReasoningEffort) fields.remove("reasoning_effort")
                 val requestJson = if (enableStreaming && channel == ProtocolChannel.MODE1 && prefixGovernor != null) {
-                    fields["messages"] = prefixGovernor.buildMessages(CloudSlowBrainProtocol.stepSystemPrompt(promptText), promptText)
+                    fields["messages"] = prefixGovernor.buildMessages(
+                        systemPrompt = CloudSlowBrainProtocol.stepSystemPrompt(promptText),
+                        stepPrompt = promptText,
+                        attachment = attachment,
+                        localTeachingPlaybook = localTeachingPlaybook,
+                    )
                     prefixGovernor.applyCacheProtocol(fields, capabilities, true)
                 } else if (enableStreaming) {
                     fields["stream"] = true
@@ -667,12 +799,17 @@ class HttpsCloudSlowBrain(
                 } else StrictJsonCodec.encode(fields)
                 val stream = if (enableStreaming) StreamingChatRequest(
                     requestJson,
+                    hasImage = attachment is ChatAttachment.Image,
                     onTextDelta = { delta -> runCatching { onTextDelta?.invoke(delta) } },
                     onReasoningDelta = { delta -> runCatching { onReasoningDelta?.invoke(delta) } },
                     onFirstDelta = onFirstStreamDelta,
                     isCancelled = { emergencyKilled() || emergencyStopBus?.isKilled() == true || Thread.currentThread().isInterrupted },
                 ) else null
+                if (stream != null && !capabilities.supportsStreamOptions) stream.removeExtension("stream_options")
                 val body = stream?.body(capabilities.supportsStreamOptions) ?: requestJson.encodeToByteArray()
+                val cacheDiagBase = if (channel == ProtocolChannel.MODE1) {
+                    buildMode1CacheDiag(body, promptText)
+                } else null
                 fun nonStreamBody(): ByteArray {
                     val fallback = LinkedHashMap(fields)
                     fallback.remove("stream")
@@ -692,11 +829,16 @@ class HttpsCloudSlowBrain(
                             StrictJsonCodec.encode(fields).encodeToByteArray()
                         },
                         nonStreamBody = ::nonStreamBody,
+                        cacheDiagBase = cacheDiagBase,
                     ).also {
                         usage = it.usage
                         if (prefixGovernor != null && channel == ProtocolChannel.MODE1 &&
                             !emergencyKilled() && emergencyStopBus?.isKilled() != true && !Thread.currentThread().isInterrupted
-                        ) prefixGovernor.recordCompletedTurn(it.summary.orEmpty().take(240), "completed")
+                        ) {
+                            val stepSummary = formatMode1TurnSummary(it, prefixGovernor)
+                            val outcome = if (it.done) "completed" else "ok"
+                            prefixGovernor.recordCompletedTurn(stepSummary, outcome)
+                        }
                     }
                 } catch (error: RefusedResponseWithUsageException) {
                     usage = error.usage
@@ -780,6 +922,7 @@ class HttpsCloudSlowBrain(
         rebuildBody: ((CacheExtensionField) -> ByteArray)? = null,
         nonStreamBody: (() -> ByteArray)? = null,
         chatMetrics: Boolean = false,
+        cacheDiagBase: String? = null,
     ): BrainResponse {
         var attempt = 0
         var activeStream = stream
@@ -794,6 +937,7 @@ class HttpsCloudSlowBrain(
                     requestBody, deadline, parse, activeStream, includeUsage, channel,
                     if (channel != null) attempts.next() else 0, includeResponseFormat, diagnosticSessionId,
                     chatMetrics = chatMetrics, chatNonStreamFallback = streamFallbackUsed,
+                    cacheDiagBase = cacheDiagBase,
                 )
             } catch (error: StreamUnsupported) {
                 if (activeStream == null) throw error
@@ -811,7 +955,11 @@ class HttpsCloudSlowBrain(
                 if (!removedExtensions.add(error.field)) throw error
                 EndpointCapabilityCache.markUnsupported(endpointKey, error.field)
                 if (activeStream != null) {
-                    activeStream.removeExtension(error.field.name.lowercase(Locale.ROOT))
+                    if (error.field == CacheExtensionField.NATIVE_WEB_SEARCH) {
+                        NativeModelWebSearchPolicy.ALL_WIRE_FIELD_NAMES.forEach { activeStream.removeExtension(it) }
+                    } else {
+                        activeStream.removeExtension(error.field.name.lowercase(Locale.ROOT))
+                    }
                 } else {
                     body = rebuildBody?.invoke(error.field) ?: throw error
                 }
@@ -854,6 +1002,7 @@ class HttpsCloudSlowBrain(
         diagnosticSessionId: UUID? = null,
         chatMetrics: Boolean = false,
         chatNonStreamFallback: Boolean = false,
+        cacheDiagBase: String? = null,
     ): BrainResponse {
         val requestStartedNanos = clock.monotonicNanos()
         var status: Int? = null
@@ -909,9 +1058,7 @@ class HttpsCloudSlowBrain(
                 if (code !in 200..299) {
                     stage = CloudStage.RESPONSE_BODY
                     httpFault = ProtocolFault(ProtocolLayer.HTTP, ProtocolIssue.HTTP_ERROR)
-                    val errorBody = if (code in setOf(400, 415, 422) &&
-                        (stream != null || includeResponseFormat || includeUsage || reasoningEffort.wireValue != null)
-                    ) {
+                    val errorBody = if (code in setOf(400, 415, 422)) {
                         val bytes = connection.errorStream?.use { input ->
                             readResponse(input, deadline) { bytesRead += it }
                         }
@@ -956,7 +1103,9 @@ class HttpsCloudSlowBrain(
                         streamReadResult = stream.readAutoDetect(
                             boundedStream(input, deadline), contentType, { clock.monotonicNanos() }, clock.monotonicNanos(),
                         ) { fallback -> readBody(fallback) }
-                        streamReadResult!!.rawJson
+                        streamReadResult!!.rawJson.also {
+                            if (channel != null && it.isEmpty()) throw EmptyResponseBody()
+                        }
                     }
                 } else if (channel != null) {
                     val bytes = connection.inputStream.use { input ->
@@ -974,7 +1123,8 @@ class HttpsCloudSlowBrain(
                 val result = if (channel == null) parseWithDisplayUsage(raw, body, stream, parse)
                 else parseWithVerifiedUsage(raw, parse)
                 if (stream != null || (chatMetrics && chatNonStreamFallback)) {
-                    val usage = runCatching { TokenUsageSnapshot.fromProvider(StrictJsonCodec().parseObject(raw)["usage"]) }.getOrNull()
+                    val rawUsage = runCatching { StrictJsonCodec().parseObject(raw)["usage"] }.getOrNull()
+                    val usage = runCatching { TokenUsageSnapshot.fromProvider(rawUsage) }.getOrNull()
                     val metrics = streamReadResult
                     val ttftMs = metrics?.ttftNanos?.div(1_000_000L)
                     val totalMs = (clock.monotonicNanos() - requestStartedNanos).coerceAtLeast(0L) / 1_000_000L
@@ -983,16 +1133,26 @@ class HttpsCloudSlowBrain(
                     val completionTokens = usage?.completionTokens ?: result.usage.completionTokens?.toInt()?.coerceAtLeast(0) ?: 0
                     val streamed = stream != null && metrics?.usedSse == true
                     val fallbackNonStream = chatNonStreamFallback || (stream != null && metrics?.usedSse == false)
+                    val cacheDiag = if (channel == ProtocolChannel.MODE1 && cacheDiagBase != null) {
+                        val usageMap = rawUsage as? Map<*, *>
+                        val usageKeys = usageMap?.keys?.map { it.toString() }?.sorted()?.joinToString(",").orEmpty().ifEmpty { "none" }
+                        val ptdMap = usageMap?.get("prompt_tokens_details") as? Map<*, *>
+                        val ptdSuffix = ptdMap?.keys?.map { it.toString() }?.sorted()?.joinToString(",")
+                            ?.takeIf { it.isNotEmpty() }?.let { " ptd_keys=$it" }.orEmpty()
+                        "$cacheDiagBase usage_keys=$usageKeys$ptdSuffix"
+                    } else null
                     if (channel != null) {
                         MarsDiagLog.llmStreamMetrics(
                             channel, ttftMs, totalMs, promptTokens, cachedTokens, completionTokens,
-                            streamed, fallbackNonStream, reasoningEffort,
+                            streamed, fallbackNonStream, reasoningEffort, cacheDiag = cacheDiag,
                         )
                     } else if (chatMetrics) {
-                        emitChatStreamMetrics(
-                            ttftMs, totalMs, promptTokens, cachedTokens, completionTokens,
-                            streamed, fallbackNonStream, reasoningEffort,
-                        )
+                        runCatching {
+                            MarsDiagLog.llmStreamMetrics(
+                                ProtocolChannel.CHAT, ttftMs, totalMs, promptTokens, cachedTokens, completionTokens,
+                                streamed, fallbackNonStream, reasoningEffort,
+                            )
+                        }
                     }
                 }
                 stage = CloudStage.AFTER_COMPLETION
@@ -1025,6 +1185,44 @@ class HttpsCloudSlowBrain(
             throw error
         }
     }
+
+    private fun formatMode1TurnSummary(response: BrainResponse, governor: PromptPrefixCacheGovernor): String {
+        if (response.done && !response.summary.isNullOrBlank()) {
+            return response.summary.orEmpty().take(240)
+        }
+        if (CloudSlowBrainProtocol.extractClarification(response) != null) {
+            return "step=${governor.nextTurnSequence()} CLARIFY"
+        }
+        val p = response.proposal
+        val target = when {
+            p.actionKind == org.mobileagent.v2.spi.ActionKind.TYPE_TEXT ->
+                (p.nodeId?.let { " $it" }.orEmpty()) + " TEXT(len=${p.text?.length ?: 0})"
+            p.nodeId != null -> " ${p.nodeId}"
+            p.xPx != null && p.yPx != null -> " (${p.xPx},${p.yPx})"
+            else -> ""
+        }
+        return "step=${governor.nextTurnSequence()} ${p.actionKind.name}$target"
+    }
+
+    private fun buildMode1CacheDiag(body: ByteArray, promptText: String): String = runCatching {
+        val wire = StrictJsonCodec().parseObject(body.decodeToString())
+        val messages = wire["messages"] as? List<*>
+        val msgCnt = messages?.size ?: 0
+        val sysContent = ((messages?.firstOrNull() as? Map<*, *>)?.get("content") as? String).orEmpty()
+        val stablePrefix = prefixGovernor?.splitMode1Prompt(promptText)?.stablePrefix
+        val sysSha = shortSha8(sysContent)
+        val preSha = if (stablePrefix != null) shortSha8(stablePrefix) else "none"
+        val preChars = sysContent.length + (stablePrefix?.length ?: 0)
+        val maxTok = wire["max_tokens"]?.toString() ?: wire["max_completion_tokens"]?.toString() ?: "none"
+        val ck = if (wire.containsKey("prompt_cache_key")) 1 else 0
+        "msg_cnt=$msgCnt sys_sha=$sysSha pre_sha=$preSha pre_chars=$preChars max_tok=$maxTok ck=$ck"
+    }.getOrDefault("msg_cnt=err")
+
+    private fun shortSha8(text: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .take(4)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private fun transportFault(error: Exception, deadline: Long): ProtocolFault {
         val issue = when {
@@ -1102,37 +1300,6 @@ class HttpsCloudSlowBrain(
 
     private class ResponseFormatRejected : IllegalStateException("cloud endpoint rejected response_format")
     private class ResponseTooLarge : IllegalArgumentException("cloud response exceeds size limit")
-
-    /**
-     * Plain chat and semantic-router fallback preflight calls use the existing "chat" diagnostics
-     * channel. The baseline ProtocolChannel enum only exposes four values and its file is outside
-     * this slice's edit whitelist, so this keeps the exact LLM_STREAM_METRICS line (same format and
-     * diagnostic path) without widening that enum; Logcat remains a safe fallback if obfuscation
-     * hides the private emitter.
-     */
-    private fun emitChatStreamMetrics(
-        ttftMs: Long?,
-        totalMs: Long,
-        promptTokens: Int,
-        cachedTokens: Int,
-        completionTokens: Int,
-        streamed: Boolean,
-        fallbackNonStream: Boolean,
-        effectiveEffort: ReasoningEffort?,
-    ) {
-        val ratio = if (promptTokens > 0) cachedTokens.toDouble() / promptTokens else 0.0
-        val effort = effectiveEffort?.let { " effective_effort=${it.diagnosticLabel}" }.orEmpty()
-        val line = "event=LLM_STREAM_METRICS channel=chat ttft_ms=${ttftMs ?: -1L} " +
-            "total_ms=$totalMs prompt_tokens=$promptTokens cached_tokens=$cachedTokens completion_tokens=$completionTokens " +
-            "cache_hit_ratio=${String.format(Locale.ROOT, "%.3f", ratio)} streamed=$streamed fallback_non_stream=$fallbackNonStream$effort"
-        val emitted = runCatching {
-            val method = MarsDiagLog::class.java.getDeclaredMethod("emit", String::class.java, String::class.java)
-            method.isAccessible = true
-            method.invoke(MarsDiagLog, "V2Mode1Task", line)
-            true
-        }.getOrDefault(false)
-        if (!emitted) runCatching { Log.i("V2Mode1Task", line) }
-    }
 
     private class StreamOptionsRejected : IllegalStateException("cloud endpoint rejected stream_options")
     private class StreamUnsupported : IllegalStateException("cloud endpoint rejected stream")
@@ -1251,6 +1418,12 @@ class HttpsCloudSlowBrain(
         const val RETRY_HEADROOM_MS = 100L
 
         private val unsupportedResponseFormat = Collections.synchronizedMap(
+            object : LinkedHashMap<Triple<String, Int, String>, Unit>(16, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<String, Int, String>, Unit>?) =
+                    size > 128
+            },
+        )
+        private val unsupportedVisualFallback = Collections.synchronizedMap(
             object : LinkedHashMap<Triple<String, Int, String>, Unit>(16, 0.75f, true) {
                 override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<String, Int, String>, Unit>?) =
                     size > 128

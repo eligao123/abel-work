@@ -115,6 +115,7 @@ class SpeakerTemplateIsolationTest {
         assertNotNull(speakerOnly)
         assertFalse(speakerOnly!!.hasLocalAsr)
         assertEquals(DefaultLocalModelManifest.MODEL_CAMPP_MULTI_STD, speakerOnly.speakerIdentity.modelId)
+        assertEquals(192, speakerOnly.speakerEmbeddingDim)
         assertEquals(expectedSha, speakerOnly.speakerIdentity.modelSha256)
         assertEquals(multiOnnx.absolutePath, speakerOnly.camPlusModel.absolutePath)
         speakerOnly.close()

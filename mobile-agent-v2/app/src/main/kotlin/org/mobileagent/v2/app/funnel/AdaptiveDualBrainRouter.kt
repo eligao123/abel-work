@@ -2,13 +2,18 @@ package org.mobileagent.v2.app.funnel
 
 import org.mobileagent.v2.app.CloudSlowBrainProtocol
 import org.mobileagent.v2.app.EffortAwareSlowBrainBackend
+import org.mobileagent.v2.app.PaymentAuthSurfaceDetector
 import org.mobileagent.v2.app.ReasoningEffort
+import org.mobileagent.v2.app.agent.contracts.CasDecisionTriple
+import org.mobileagent.v2.app.agent.contracts.TransitionRisk
+import org.mobileagent.v2.app.world.SqliteMicroWorldModel
 import org.mobileagent.v2.spi.ActionKind
 import org.mobileagent.v2.spi.ActionProposal
 import org.mobileagent.v2.spi.BrainResponse
 import org.mobileagent.v2.spi.ObservedSurface
 import org.mobileagent.v2.spi.SlowBrainBackend
 import org.mobileagent.v2.spi.TokenUsage
+import org.mobileagent.v2.spi.WindowSecurityState
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -24,6 +29,10 @@ internal class DualBrainSessionState(
     @Volatile var pendingL1: PendingL1Execution? = null
     @Volatile var consecutiveL2NonConverge: Int = 0
     @Volatile var lastSurfaceFingerprint: String? = null
+    @Volatile var lastSkeletonFingerprint: String? = null
+    @Volatile var lastSemanticAnchorHash: String? = null
+    @Volatile var lastSurfacePackageName: String? = null
+    @Volatile var lastActionKey: String? = null
     @Volatile var hadAnySecurityAlert: Boolean = false
     @Volatile var stage2SkuClarificationAsked: Boolean = false
     @Volatile var highestRatingStoreMilestoneSpoken: Boolean = false
@@ -64,6 +73,9 @@ internal class AdaptiveDualBrainRouter private constructor(
     private val enableL2WithoutCandidates: Boolean,
     private val purchasePreparation: Boolean,
     private val onShoppingMilestone: (String) -> Unit,
+    private val worldModel: SqliteMicroWorldModel? = null,
+    private val appVersionProvider: (String) -> Long = { 0L },
+    private val onTierDecision: ((String) -> Unit)? = null,
 ) : EffortAwareSlowBrainBackend {
 
     constructor(
@@ -81,6 +93,9 @@ internal class AdaptiveDualBrainRouter private constructor(
         sharedState: DualBrainSessionState = DualBrainSessionState(sessionId, taskGoal),
         purchasePreparation: Boolean = false,
         onShoppingMilestone: (String) -> Unit = {},
+        worldModel: SqliteMicroWorldModel? = null,
+        appVersionProvider: (String) -> Long = { 0L },
+        onTierDecision: ((String) -> Unit)? = null,
     ) : this(
         slowBrainL3 = slowBrainL3,
         pathwayStore = pathwayStore,
@@ -94,6 +109,9 @@ internal class AdaptiveDualBrainRouter private constructor(
         enableL2WithoutCandidates = enableL2WithoutCandidates,
         purchasePreparation = purchasePreparation,
         onShoppingMilestone = onShoppingMilestone,
+        worldModel = worldModel,
+        appVersionProvider = appVersionProvider,
+        onTierDecision = onTierDecision,
     )
 
     override fun withReasoningEffort(effort: ReasoningEffort): SlowBrainBackend {
@@ -112,6 +130,9 @@ internal class AdaptiveDualBrainRouter private constructor(
             enableL2WithoutCandidates = enableL2WithoutCandidates,
             purchasePreparation = purchasePreparation,
             onShoppingMilestone = onShoppingMilestone,
+            worldModel = worldModel,
+            appVersionProvider = appVersionProvider,
+            onTierDecision = onTierDecision,
         )
     }
 
@@ -121,6 +142,13 @@ internal class AdaptiveDualBrainRouter private constructor(
         }
         val stepIndex = ++sessionState.stepCounter
         val mode = modeProvider()
+        val skeleton = SurfaceSkeletonFingerprint.extract(surface)
+        val appVersion = runCatching { appVersionProvider(surface.packageName) }.getOrDefault(0L)
+        val previousFingerprint = sessionState.lastSurfaceFingerprint
+        val previousSkeleton = sessionState.lastSkeletonFingerprint
+        val previousSemanticAnchorHash = sessionState.lastSemanticAnchorHash
+        val previousPackageName = sessionState.lastSurfacePackageName
+        val previousActionKey = sessionState.lastActionKey
 
         // 1. Complete previous observation's afterSurface & check pending L1 verification.
         sessionState.observations.lastOrNull()?.let { prev ->
@@ -128,9 +156,12 @@ internal class AdaptiveDualBrainRouter private constructor(
                 prev.afterSurface = surface
             }
         }
-        val surfaceChangedFromPrev = sessionState.lastSurfaceFingerprint != null &&
-            sessionState.lastSurfaceFingerprint != surface.surfaceFingerprint
+        val surfaceChangedFromPrev = previousFingerprint != null &&
+            previousFingerprint != surface.surfaceFingerprint
         sessionState.lastSurfaceFingerprint = surface.surfaceFingerprint
+        sessionState.lastSkeletonFingerprint = skeleton.skeletonFingerprint
+        sessionState.lastSemanticAnchorHash = skeleton.semanticAnchorHash
+        sessionState.lastSurfacePackageName = surface.packageName
 
         val pendingL1 = sessionState.pendingL1
         sessionState.pendingL1 = null
@@ -140,14 +171,60 @@ internal class AdaptiveDualBrainRouter private constructor(
             sessionState.consecutiveL2NonConverge = 0
         }
 
-        // 2. Run pre-decision SurpriseDetector (S4 > S1 > S3).
-        val preInterrupt = SurpriseDetector.detectPreDecision(surface, pendingL1)
+        // 2. Run pre-decision SurpriseDetector (S4 > S1/S3).
+        val preInterrupt = SurpriseDetector.detectPreDecision(
+            surface = surface,
+            pendingL1 = pendingL1,
+            expectedSemanticAnchorHash = pendingL1?.expectedNextSemanticAnchorHash.orEmpty(),
+            actualSemanticAnchorHash = skeleton.semanticAnchorHash,
+        )
 
-        // If previous L1 step landed cleanly on expected_next_fp, verify & boost its hit count.
-        if (pendingL1 != null && preInterrupt?.kind != SurpriseKind.S1_DRIFT &&
-            (pendingL1.expectedNextFp.isBlank() || surface.surfaceFingerprint == pendingL1.expectedNextFp)
+        // Feed the previous step's (state, action) -> current structural skeleton into the micro
+        // world model so no-op clicks, drift and risk tags are accumulated per app version.
+        if (previousSkeleton != null) {
+            feedMicroWorldModel(
+                previousSkeleton = previousSkeleton,
+                previousSemanticAnchorHash = previousSemanticAnchorHash.orEmpty(),
+                previousActionKey = previousActionKey ?: ActionKind.UNKNOWN.name,
+                currentSkeleton = skeleton.skeletonFingerprint,
+                currentSemanticAnchorHash = skeleton.semanticAnchorHash,
+                surfaceChanged = surfaceChangedFromPrev || previousPackageName != surface.packageName,
+                riskTag = riskTagForSurface(surface, preInterrupt),
+                appVersionCode = appVersion,
+            )
+        }
+
+        // Dynamic single-line pitfall hints for L2/L3; never part of the static cache prefix.
+        val pitfallHints = worldModel?.let { model ->
+            runCatching {
+                model.queryPitfallWarnings(
+                    stateHash = skeleton.skeletonFingerprint,
+                    appVersionCode = appVersion,
+                    maxHints = 2,
+                    semanticAnchorHash = skeleton.semanticAnchorHash,
+                )
+            }.getOrDefault(emptyList())
+        }.orEmpty().toMutableList()
+
+        // If previous L1 step landed cleanly on expected_next_fp (or refreshed to the same structural
+        // skeleton on a dynamic page), verify & boost its hit count. A different interactive semantic
+        // anchor on the same skeleton (product A vs product B) is NOT a clean landing.
+        val expectedNextSemanticAnchor = pendingL1?.expectedNextSemanticAnchorHash.orEmpty()
+        val semanticLandingCompatible = expectedNextSemanticAnchor.isBlank() ||
+            skeleton.semanticAnchorHash.isBlank() ||
+            expectedNextSemanticAnchor == skeleton.semanticAnchorHash
+        val landedOnExpected = pendingL1 != null && semanticLandingCompatible && (
+            pendingL1.expectedNextFp.isBlank() ||
+                surface.surfaceFingerprint == pendingL1.expectedNextFp ||
+                (pendingL1.expectedNextSkeletonFp.isNotBlank() &&
+                    pendingL1.expectedNextSkeletonFp == skeleton.skeletonFingerprint &&
+                    (pendingL1.expectedPackageName.isBlank() || pendingL1.expectedPackageName == surface.packageName))
+            )
+        if (landedOnExpected &&
+            preInterrupt?.kind != SurpriseKind.S1_DRIFT &&
+            preInterrupt?.kind != SurpriseKind.S3_SEMANTIC_FORK
         ) {
-            runCatching { pathwayStore.recordActiveHitVerified(pendingL1.pathwayId) }
+            runCatching { pathwayStore.recordActiveHitVerified(pendingL1!!.pathwayId) }
         }
 
         if (preInterrupt != null) {
@@ -155,7 +232,10 @@ internal class AdaptiveDualBrainRouter private constructor(
             when (preInterrupt.kind) {
                 SurpriseKind.S4_GATE_BOUNDARY -> {
                     onProgress("S4 安全边界拦截 -> 强制交由 L3 慢脑与 Gate 2 核验")
-                    return invokeL3AndRecord(surface, prompt, deadlineNanos, stepIndex, shadowPrediction = null, extraUsage = null)
+                    return invokeL3AndRecord(
+                        surface, prompt, deadlineNanos, stepIndex,
+                        shadowPrediction = null, extraUsage = null, pitfallHints = pitfallHints,
+                    )
                 }
                 SurpriseKind.S1_DRIFT -> {
                     preInterrupt.pathwayId?.let { pid ->
@@ -178,7 +258,14 @@ internal class AdaptiveDualBrainRouter private constructor(
         var shadowPrediction: PathwayMatchResult.Matched? = null
         if (mode != PathwayExecutionMode.OFF && preInterrupt == null) {
             val promotedEdges = runCatching {
-                pathwayStore.findPromoted(surface.packageName, surface.surfaceFingerprint)
+                pathwayStore.findPromoted(
+                    packageName = surface.packageName,
+                    fromSurfaceFp = surface.surfaceFingerprint,
+                    fromSkeletonFp = skeleton.skeletonFingerprint,
+                    anchorTokens = skeleton.anchorTokens,
+                    appVersionCode = appVersion,
+                    fromSemanticAnchorHash = skeleton.semanticAnchorHash,
+                )
             }.getOrDefault(emptyList())
 
             if (promotedEdges.isNotEmpty()) {
@@ -191,23 +278,57 @@ internal class AdaptiveDualBrainRouter private constructor(
                                 deadlineNanos = deadlineNanos,
                                 brainTierTag = TIER_FAST_PATHWAY,
                             )
-                            sessionState.pendingL1 = PendingL1Execution(
-                                pathwayId = matchRes.edge.pathwayId,
-                                expectedNextFp = matchRes.edge.expectedNextFp,
-                                subgoalTag = matchRes.edge.subgoalTag,
-                            )
-                            runCatching {
-                                pathwayStore.recordTierExecution(TIER_FAST_PATHWAY, ESTIMATED_SAVED_TOKENS_PER_L1_STEP)
+                            val l1ActionKey = actionKeyFor(surface, proposal)
+                            val worldAdvice = worldModel?.let { model ->
+                                runCatching {
+                                    model.advise(
+                                        stateHash = skeleton.skeletonFingerprint,
+                                        candidateOptions = listOf(l1ActionKey),
+                                        lastStateHash = previousSkeleton,
+                                        lastAction = previousActionKey,
+                                        appVersionCode = appVersion,
+                                        semanticAnchorHash = skeleton.semanticAnchorHash,
+                                        lastSemanticAnchorHash = previousSemanticAnchorHash.orEmpty(),
+                                    )
+                                }.getOrNull()
                             }
-                            onProgress("L1 熟路直通 · 0 Token (${matchRes.edge.subgoalTag})")
-                            val response = BrainResponse(
-                                proposal = proposal,
-                                usage = TokenUsage(0L, 0L),
-                                done = false,
-                                summary = null,
-                            )
-                            recordObservation(stepIndex, surface, proposal, matchRes.edge.subgoalTag, TIER_FAST_PATHWAY)
-                            return response
+                            if (worldAdvice?.noOpWarning != null ||
+                                worldAdvice?.predictedRisk == TransitionRisk.HIGH_RISK_GATE2
+                            ) {
+                                worldAdvice.noOpWarning?.let { warning ->
+                                    if (warning !in pitfallHints && pitfallHints.size < 3) {
+                                        pitfallHints += warning
+                                    }
+                                }
+                                onTierDecision?.invoke(
+                                    "tier=L1_BLOCKED_BY_WORLD_MODEL subgoal=${matchRes.edge.subgoalTag} risk=${worldAdvice.predictedRisk.name} noOp=${worldAdvice.noOpWarning != null} pitfallHints=${pitfallHints.size}",
+                                )
+                                onProgress("微型世界模型拦截无效/高风险熟路 -> 交由慢脑决策")
+                            } else {
+                                sessionState.pendingL1 = PendingL1Execution(
+                                    pathwayId = matchRes.edge.pathwayId,
+                                    expectedNextFp = matchRes.edge.expectedNextFp,
+                                    subgoalTag = matchRes.edge.subgoalTag,
+                                    expectedNextSkeletonFp = matchRes.edge.expectedNextSkeletonFp,
+                                    expectedPackageName = surface.packageName,
+                                    expectedNextSemanticAnchorHash = matchRes.edge.expectedNextSemanticAnchorHash,
+                                )
+                                runCatching {
+                                    pathwayStore.recordTierExecution(TIER_FAST_PATHWAY, ESTIMATED_SAVED_TOKENS_PER_L1_STEP)
+                                }
+                                onTierDecision?.invoke(
+                                    "tier=$TIER_FAST_PATHWAY subgoal=${matchRes.edge.subgoalTag} pitfallHints=${pitfallHints.size}",
+                                )
+                                onProgress("L1 熟路直通 · 0 Token (${matchRes.edge.subgoalTag})")
+                                val response = BrainResponse(
+                                    proposal = proposal,
+                                    usage = TokenUsage(0L, 0L),
+                                    done = false,
+                                    summary = null,
+                                )
+                                recordObservation(stepIndex, surface, proposal, matchRes.edge.subgoalTag, TIER_FAST_PATHWAY)
+                                return response
+                            }
                         } else {
                             // SHADOW mode: record prediction silently, do NOT take control.
                             shadowPrediction = matchRes
@@ -239,7 +360,14 @@ internal class AdaptiveDualBrainRouter private constructor(
 
         if (l2Backend != null && !emergencyKilled()) {
             val candidateEdges = runCatching {
-                pathwayStore.findCandidatesAndPromoted(surface.packageName, surface.surfaceFingerprint)
+                pathwayStore.findCandidatesAndPromoted(
+                    packageName = surface.packageName,
+                    fromSurfaceFp = surface.surfaceFingerprint,
+                    fromSkeletonFp = skeleton.skeletonFingerprint,
+                    anchorTokens = skeleton.anchorTokens,
+                    appVersionCode = appVersion,
+                    fromSemanticAnchorHash = skeleton.semanticAnchorHash,
+                )
             }.getOrDefault(emptyList())
 
             val shouldCallL2 = candidateEdges.isNotEmpty() ||
@@ -266,6 +394,7 @@ internal class AdaptiveDualBrainRouter private constructor(
                     availableTools = toolRegistry?.availableToolNames().orEmpty(),
                     candidatePathways = candidateHints,
                     recentSteps = sessionState.recentStepList(),
+                    pitfallHints = pitfallHints,
                 )
                 val l2Out = runCatching { l2Backend.decide(compactInput, deadlineNanos) }.getOrNull()
                 if (l2Out != null) {
@@ -299,6 +428,7 @@ internal class AdaptiveDualBrainRouter private constructor(
             stepIndex = stepIndex,
             shadowPrediction = shadowPrediction,
             extraUsage = l2AccumulatedUsage,
+            pitfallHints = pitfallHints,
         )
     }
 
@@ -331,6 +461,7 @@ internal class AdaptiveDualBrainRouter private constructor(
                     pathwayStore.recordTierExecution(l2Out.backendTag, ESTIMATED_SAVED_TOKENS_PER_L2_STEP)
                 }
                 onProgress("L2 快编排(${l2Out.backendTag}) 执行通路 ${edge.subgoalTag}")
+                onTierDecision?.invoke("tier=${l2Out.backendTag} subgoal=${edge.subgoalTag} pitfallHints=0")
                 recordObservation(stepIndex, surface, proposal, edge.subgoalTag, l2Out.backendTag)
                 BrainResponse(proposal = proposal, usage = l2Out.usage, done = false, summary = null)
             }
@@ -373,11 +504,17 @@ internal class AdaptiveDualBrainRouter private constructor(
         stepIndex: Int,
         shadowPrediction: PathwayMatchResult.Matched?,
         extraUsage: TokenUsage?,
+        pitfallHints: List<String> = emptyList(),
     ): BrainResponse {
         if (emergencyKilled()) {
             throw IllegalStateException("EMERGENCY_STOP_ACTIVE")
         }
-        val rawResponse = slowBrainL3.invoke(surface, prompt, deadlineNanos)
+        val effectivePrompt = if (pitfallHints.isEmpty()) {
+            prompt
+        } else {
+            prompt.trimEnd() + "\n" + pitfallHints.take(2).joinToString(" | ")
+        }
+        val rawResponse = slowBrainL3.invoke(surface, effectivePrompt, deadlineNanos)
         val combinedUsage = combineExactUsage(extraUsage, rawResponse.usage)
         val taggedMetadata = LinkedHashMap(rawResponse.proposal.metadata).apply {
             put(PathwayMatcher.META_BRAIN_TIER, TIER_CLOUD_SLOW_BRAIN)
@@ -402,7 +539,10 @@ internal class AdaptiveDualBrainRouter private constructor(
 
         if (!rawResponse.done && CloudSlowBrainProtocol.extractClarification(rawResponse) == null) {
             val subgoal = SubgoalTagNormalizer.infer(sessionState.taskGoal, surface, taggedProposal)
+            onTierDecision?.invoke("tier=$TIER_CLOUD_SLOW_BRAIN subgoal=$subgoal pitfallHints=${pitfallHints.size}")
             recordObservation(stepIndex, surface, taggedProposal, subgoal, TIER_CLOUD_SLOW_BRAIN)
+        } else {
+            onTierDecision?.invoke("tier=$TIER_CLOUD_SLOW_BRAIN subgoal=TERMINAL_OR_CLARIFY pitfallHints=${pitfallHints.size}")
         }
         return taggedResponse
     }
@@ -455,6 +595,52 @@ internal class AdaptiveDualBrainRouter private constructor(
             ),
         )
         sessionState.appendRecentStep("step=$stepIndex tier=$brainTier action=${proposal.actionKind.name} subgoal=$subgoalTag")
+        sessionState.lastActionKey = actionKeyFor(surface, proposal)
+    }
+
+    private fun actionKeyFor(surface: ObservedSurface, proposal: ActionProposal): String {
+        val node = proposal.nodeId?.let(surface::nodeById)
+        val label = node?.let { PathwayAnchorSignature.sanitizeStaticLabel(it.text ?: it.contentDescription) }
+        return label?.takeIf { it.isNotBlank() } ?: proposal.actionKind.name
+    }
+
+    private fun feedMicroWorldModel(
+        previousSkeleton: String,
+        previousSemanticAnchorHash: String,
+        previousActionKey: String,
+        currentSkeleton: String,
+        currentSemanticAnchorHash: String,
+        surfaceChanged: Boolean,
+        riskTag: TransitionRisk,
+        appVersionCode: Long,
+    ) {
+        val model = worldModel ?: return
+        runCatching {
+            model.recordDecision(
+                CasDecisionTriple(
+                    stateHash = previousSkeleton,
+                    userAction = previousActionKey,
+                    deltaNextStateHash = currentSkeleton,
+                    timestampMs = System.currentTimeMillis(),
+                    riskTag = riskTag,
+                    appVersionCode = appVersionCode,
+                    surfaceChanged = surfaceChanged,
+                ),
+                fromSemanticAnchorHash = previousSemanticAnchorHash,
+                toSemanticAnchorHash = currentSemanticAnchorHash,
+            )
+        }
+    }
+
+    private fun riskTagForSurface(surface: ObservedSurface, preInterrupt: SurpriseInterrupt?): TransitionRisk {
+        val protectedSurface = surface.isSecureFlagSuspected ||
+            surface.effectiveWindowSecurityState == WindowSecurityState.SUSPECTED_PROTECTED ||
+            PaymentAuthSurfaceDetector.detectAuthSurface(surface, inPaymentFlow = false) != null
+        return when {
+            protectedSurface || preInterrupt?.kind == SurpriseKind.S4_GATE_BOUNDARY -> TransitionRisk.HIGH_RISK_GATE2
+            preInterrupt?.kind == SurpriseKind.S1_DRIFT -> TransitionRisk.UNEXPECTED_POPUP
+            else -> TransitionRisk.LOW
+        }
     }
 
     /** Marks the most recent recorded step as having encountered a drift/retry or execution refusal. */
@@ -489,10 +675,21 @@ internal class AdaptiveDualBrainRouter private constructor(
             }
             // Verify final pending L1 step if the task completed right after it.
             val pending = sessionState.pendingL1
-            if (completed && pending != null &&
-                (pending.expectedNextFp.isBlank() || finalSurface.surfaceFingerprint == pending.expectedNextFp)
-            ) {
-                runCatching { pathwayStore.recordActiveHitVerified(pending.pathwayId) }
+            val finalSkeleton = SurfaceSkeletonFingerprint.extract(finalSurface)
+            val semanticLandingCompatible = pending != null && (
+                pending.expectedNextSemanticAnchorHash.isBlank() ||
+                    finalSkeleton.semanticAnchorHash.isBlank() ||
+                    pending.expectedNextSemanticAnchorHash == finalSkeleton.semanticAnchorHash
+                )
+            val landedOnExpected = pending != null && semanticLandingCompatible && (
+                pending.expectedNextFp.isBlank() ||
+                    finalSurface.surfaceFingerprint == pending.expectedNextFp ||
+                    (pending.expectedNextSkeletonFp.isNotBlank() &&
+                        pending.expectedNextSkeletonFp == finalSkeleton.skeletonFingerprint &&
+                        (pending.expectedPackageName.isBlank() || pending.expectedPackageName == finalSurface.packageName))
+                )
+            if (completed && landedOnExpected) {
+                runCatching { pathwayStore.recordActiveHitVerified(pending!!.pathwayId) }
             }
             sessionState.pendingL1 = null
         }

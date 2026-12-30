@@ -46,8 +46,15 @@ data class TokenUsageSnapshot(
                 ?: return null
             val completion = tokenCount(fields["completion_tokens"] ?: fields["output_tokens"] ?: fields["candidatesTokenCount"] ?: fields["responseTokenCount"])
                 ?: return null
-            val details = (fields["prompt_tokens_details"] ?: fields["input_token_details"]) as? Map<*, *>
-            val cached = tokenCount(details?.get("cached_tokens") ?: fields["cache_read_input_tokens"] ?: fields["cachedContentTokenCount"]) ?: 0
+            val details = (fields["prompt_tokens_details"]
+                ?: fields["input_tokens_details"]
+                ?: fields["input_token_details"]) as? Map<*, *>
+            val cached = tokenCount(
+                details?.get("cached_tokens")
+                    ?: fields["prompt_cache_hit_tokens"]
+                    ?: fields["cache_read_input_tokens"]
+                    ?: fields["cachedContentTokenCount"],
+            ) ?: 0
             return TokenUsageSnapshot(prompt, completion, cached.coerceAtMost(prompt))
         }
 

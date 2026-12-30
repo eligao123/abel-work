@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use crate::identity::HostIdentity;
 use crate::jobs::JobConfig;
 use crate::qr;
 use crate::rpc::HostService;
+use crate::scheduler::WatcherScheduler;
 use crate::storage::atomic_write;
 use crate::ticket;
 use crate::transport::{
@@ -38,7 +40,8 @@ fn planner_workspace_rev_provider(workspace_dir: PathBuf) -> crate::rpc::Workspa
 
 /// Mounts the approval ledger and, when a valid provider vault exists, the
 /// proxy ledger + planner bus used by `/plan`. Missing `providers.json` keeps
-/// the approval bus available while leaving the planner fail-closed.
+/// the approval bus and fail-closed agent runner available while leaving the
+/// planner fail-closed.
 #[cfg(feature = "agent-sandbox")]
 pub fn mount_agent_sandbox_runtime(
     service: &HostService,
@@ -46,11 +49,14 @@ pub fn mount_agent_sandbox_runtime(
     workspace_dir: &Path,
     allow_dirs: &[PathBuf],
 ) -> Result<Option<crate::provider_vault::ProviderVault>, String> {
+    use crate::agent_runner::{AgentRunner, BwrapAgentLauncher};
     use crate::provider_vault::{ProviderVault, VaultLoadOutcome};
     use crate::proxy::ledger::Ledger;
+    use crate::proxy::server::ProviderConfig;
     use crate::proxy::taint::TaintScanner;
     use crate::rpc::PlannerBus;
     use crate::sandbox::approval_ledger::ApprovalLedger;
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     let approval_ledger = Arc::new(
@@ -62,10 +68,29 @@ pub fn mount_agent_sandbox_runtime(
         Some(planner_workspace_rev_provider(workspace_dir.to_path_buf())),
     )?;
 
+    let canonical_workspace = fs::canonicalize(workspace_dir)
+        .map_err(|error| format!("failed to resolve planner workspace: {error}"))?;
+    let runner_allowed_dirs = if allow_dirs.is_empty() {
+        vec![canonical_workspace.clone()]
+    } else {
+        allow_dirs.to_vec()
+    };
+
     let vault = match ProviderVault::load(Some(workspace_dir), allow_dirs)
         .map_err(|error| format!("failed to load provider vault: {error}"))?
     {
-        VaultLoadOutcome::Missing => return Ok(None),
+        VaultLoadOutcome::Missing => {
+            let runner = AgentRunner::new(
+                canonical_workspace,
+                runner_allowed_dirs,
+                state_dir.to_path_buf(),
+                Arc::new(BwrapAgentLauncher::new()),
+            )
+            .map_err(|error| format!("failed to initialize agent runner: {error}"))?
+            .with_approval_ledger(approval_ledger);
+            service.attach_agent_runner(Arc::new(runner))?;
+            return Ok(None);
+        }
         VaultLoadOutcome::Loaded(vault) => vault,
     };
 
@@ -82,8 +107,70 @@ pub fn mount_agent_sandbox_runtime(
         ))
         .map_err(|error| format!("failed to attach local-rag taint hook: {error}"))?;
 
-    let canonical_workspace = fs::canonicalize(workspace_dir)
-        .map_err(|error| format!("failed to resolve planner workspace: {error}"))?;
+    let mut proxy_providers = HashMap::new();
+    for seat in vault.seats() {
+        let ep = &seat.endpoint;
+        proxy_providers
+            .entry(ep.provider_id.clone())
+            .or_insert_with(|| {
+                ProviderConfig::new(
+                    ep.base_url.clone(),
+                    ep.api_key.clone(),
+                    ep.protocol,
+                    ep.target_scope,
+                    ep.inject_include_usage,
+                )
+            });
+    }
+    for ep in [vault.scout(), vault.converger()].into_iter().flatten() {
+        proxy_providers
+            .entry(ep.provider_id.clone())
+            .or_insert_with(|| {
+                ProviderConfig::new(
+                    ep.base_url.clone(),
+                    ep.api_key.clone(),
+                    ep.protocol,
+                    ep.target_scope,
+                    ep.inject_include_usage,
+                )
+            });
+    }
+    let mut launcher = BwrapAgentLauncher::new().with_proxy(
+        proxy_ledger.clone(),
+        taint.clone(),
+        proxy_providers,
+    );
+    if let Some(endpoint) = vault.converger().into_iter()
+        .chain(vault.seats().iter().map(|seat| &seat.endpoint))
+        .find(|endpoint| {
+            !endpoint.is_local_only()
+                && endpoint.protocol == crate::proxy::sse::ProtocolKind::OpenAiChat
+        })
+    {
+        launcher = launcher.with_native_provider(
+            endpoint.model.clone(),
+            ProviderConfig::new(
+                endpoint.base_url.clone(),
+                endpoint.api_key.clone(),
+                endpoint.protocol,
+                endpoint.target_scope,
+                endpoint.inject_include_usage,
+            ),
+        );
+    }
+    let runner = AgentRunner::new(
+        canonical_workspace.clone(),
+        runner_allowed_dirs,
+        state_dir.to_path_buf(),
+        Arc::new(launcher),
+    )
+    .map_err(|error| format!("failed to initialize agent runner: {error}"))?
+    .with_approval_ledger(approval_ledger.clone())
+    .with_proxy_ledger(proxy_ledger.clone())
+    .with_taint_scanner(taint.clone())
+    .with_token_budget_limit(vault.token_budget_limit());
+    service.attach_agent_runner(Arc::new(runner))?;
+
     let mut planner = PlannerBus::new(
         approval_ledger.clone(),
         proxy_ledger.clone(),
@@ -698,6 +785,14 @@ pub async fn run_up(options: UpOptions) -> Result<(), String> {
     {
         mount_agent_sandbox_runtime(&service, &state_dir, &workspace_dir, &allow_dirs)?;
     }
+    let watcher_scheduler = Arc::new(
+        WatcherScheduler::open(state_dir.clone(), allow_dirs.clone())
+            .map_err(|error| format!("failed to open watcher scheduler: {}", error.message()))?,
+    );
+    service
+        .attach_watcher_scheduler(watcher_scheduler.clone())
+        .map_err(|error| format!("failed to mount watcher scheduler: {error}"))?;
+    let watcher_loop = WatcherTickLoop::spawn(watcher_scheduler);
     let (shutdown_tx, join) = spawn_accept_loop(endpoint.clone(), service.clone());
 
     let paired_count = crate::peers::active_authorized_count(&state_dir);
@@ -718,6 +813,7 @@ pub async fn run_up(options: UpOptions) -> Result<(), String> {
                 service.estop_all();
                 let _ = shutdown_tx.send(());
                 let _ = join.await;
+                watcher_loop.shutdown().await;
                 return Err(message);
             }
         };
@@ -741,6 +837,7 @@ pub async fn run_up(options: UpOptions) -> Result<(), String> {
                 service.estop_all();
                 let _ = shutdown_tx.send(());
                 let _ = join.await;
+                watcher_loop.shutdown().await;
                 return Err(message);
             }
         };
@@ -795,7 +892,54 @@ pub async fn run_up(options: UpOptions) -> Result<(), String> {
     service.estop_all();
     let _ = shutdown_tx.send(());
     let _ = join.await;
+    watcher_loop.shutdown().await;
     Ok(())
+}
+
+const WATCHER_TICK_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Lightweight background tick loop for persisted watchers. Fires immediately
+/// on startup and then every [`WATCHER_TICK_INTERVAL`] seconds. Exits cleanly
+/// when shutdown is signalled or when the scheduler enters estop.
+struct WatcherTickLoop {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl WatcherTickLoop {
+    fn spawn(scheduler: Arc<WatcherScheduler>) -> Self {
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut estop_rx = scheduler.subscribe_estop();
+        let join = tokio::spawn(async move {
+            if scheduler.is_estop_triggered() {
+                return;
+            }
+            let mut interval = tokio::time::interval(WATCHER_TICK_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if scheduler.is_estop_triggered() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    changed = estop_rx.changed() => {
+                        if changed.is_err() || *estop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        scheduler.tick_due(crate::jobs::now_unix_ms()).await;
+                    }
+                }
+            }
+        });
+        Self { shutdown_tx, join }
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = (&mut self.join).await;
+    }
 }
 
 #[cfg(test)]
@@ -960,8 +1104,10 @@ mod tests {
             scope: SystemdScope::User,
             binary: "/opt/Abel Work/abel-hostd".to_string(),
             state_dir: Some("/var/lib/abel-hostd".to_string()),
+            workspace_dir: None,
             allow_dirs: vec!["/home/me/work".to_string()],
             label: Some("客厅主机".to_string()),
+            wants_mars_ops: false,
         };
         let unit = crate::service::render_systemd_unit(&spec).unwrap();
         assert!(unit.contains("up --daemon"));

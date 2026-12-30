@@ -30,6 +30,8 @@ data class MarsPalette(
     val surfaceElevated: Int,
     val primaryActionFill: Int,
     val borderSubtle: Int,
+    /** Elevated card stroke (higher contrast than [borderSubtle] in light mode). */
+    val border: Int = borderSubtle,
     val textPrimary: Int,
     val textSecondary: Int,
     /** Hint and supporting copy color. */
@@ -58,6 +60,12 @@ data class MarsPalette(
     val accentSecondary: Int = accentPrimary,
     val inkSecondary: Int = inkPrimary,
     val atmosphereGradient: List<Int> = MarsThemeTokens.MARS_ATMOSPHERE_GRADIENT,
+    /** Translucent frosted glass fill (Liquid Glass, API 31+ standard mode). */
+    val glassSurface: Int = MarsColorMath.withAlpha(surfaceElevated, if (isDark) 0xCC else 0xD6),
+    /** Subtle top/edge glass stroke. */
+    val glassBorder: Int = MarsColorMath.withAlpha(textPrimary, if (isDark) 0x24 else 0x1F),
+    /** Subtle top inner bevel sheen on glass overlays. */
+    val glassSheen: Int = MarsColorMath.withAlpha(if (isDark) textPrimary else onFill, if (isDark) 0x14 else 0xB8),
 ) {
     val surfaceContainer: Int get() = bgSurfaceAlt
 
@@ -155,13 +163,13 @@ object MarsThemeTokens {
         isDark = true,
         bgCanvas = rgb(0x141413), bgSurface = rgb(0x1E1E1C), bgSurfaceAlt = rgb(0x292927),
         bgUserBubble = rgb(0x292927), surfaceInput = rgb(0x1E1E1C), surfaceElevated = rgb(0x1E1E1C),
-        primaryActionFill = rgb(0x292927), borderSubtle = rgb(0x343431), textPrimary = rgb(0xF2F2EF),
+        primaryActionFill = rgb(0x292927), borderSubtle = rgb(0x343431), border = rgb(0x545450), textPrimary = rgb(0xF2F2EF),
         textSecondary = rgb(0xB3B3AE), textHint = rgb(0x7A7A75), accentPrimary = rgb(0xF2F2EF),
-        accentSuccess = rgb(0xF2F2EF), accentWarning = rgb(0xF2F2EF), accentDanger = rgb(0xF2F2EF),
-        inkPrimary = rgb(0xF2F2EF), inkSuccess = rgb(0xF2F2EF), inkWarning = rgb(0xF2F2EF),
-        inkDanger = rgb(0xF2F2EF), dangerFill = rgb(0xF2F2EF), onFill = rgb(0x161615),
+        accentSuccess = rgb(0x6FB889), accentWarning = rgb(0xD9A76C), accentDanger = rgb(0xE07272),
+        inkPrimary = rgb(0xF2F2EF), inkSuccess = rgb(0x86CC9F), inkWarning = rgb(0xE4B985),
+        inkDanger = rgb(0xEC8E8E), dangerFill = rgb(0xE07272), onFill = rgb(0x161615),
         scrim = argb(0xA6, 0x141413), accentSecondary = rgb(0xB3B3AE), inkSecondary = rgb(0xB3B3AE),
-        disabledFill = rgb(0x262624), disabledBorder = rgb(0x454542), disabledText = rgb(0x8C8C87),
+        disabledFill = rgb(0x262624), disabledBorder = rgb(0x454542), disabledText = rgb(0x9E9E99),
         atmosphereGradient = MARS_ATMOSPHERE_GRADIENT,
     )
 
@@ -172,14 +180,28 @@ object MarsThemeTokens {
         isDark = false,
         bgCanvas = rgb(0xF7F7F5), bgSurface = rgb(0xEFEFED), bgSurfaceAlt = rgb(0xE5E5E2),
         bgUserBubble = rgb(0xE5E5E2), surfaceInput = rgb(0xEFEFED), surfaceElevated = rgb(0xEFEFED),
-        primaryActionFill = rgb(0xE5E5E2), borderSubtle = rgb(0xD4D4D0), textPrimary = rgb(0x181817),
+        primaryActionFill = rgb(0xE5E5E2), borderSubtle = rgb(0xD4D4D0), border = rgb(0xADADAB), textPrimary = rgb(0x181817),
         textSecondary = rgb(0x5C5C58), textHint = rgb(0x8A8A85), accentPrimary = rgb(0x181817),
-        accentSuccess = rgb(0x181817), accentWarning = rgb(0x181817), accentDanger = rgb(0x181817),
-        inkPrimary = rgb(0x181817), inkSuccess = rgb(0x181817), inkWarning = rgb(0x181817),
-        inkDanger = rgb(0x181817), dangerFill = rgb(0x181817), onFill = rgb(0xF5F5F3),
+        accentSuccess = rgb(0x2E7D4F), accentWarning = rgb(0x8C5E22), accentDanger = rgb(0xC63B3B),
+        inkPrimary = rgb(0x181817), inkSuccess = rgb(0x21633D), inkWarning = rgb(0x6E4715),
+        inkDanger = rgb(0x9E2626), dangerFill = rgb(0xB83232), onFill = rgb(0xF5F5F3),
         scrim = argb(0x66, 0x181817), accentSecondary = rgb(0x5C5C58), inkSecondary = rgb(0x5C5C58),
         disabledFill = rgb(0xE1E1DE), disabledBorder = rgb(0xCCCCC7), disabledText = rgb(0x757570),
         atmosphereGradient = MARS_ATMOSPHERE_GRADIENT,
+    )
+
+    /** Warm-paper light canvas dedicated to Elder Care screens (never cold grey-white). */
+    val ELDER_CARE_PAPER = EYE_CARE_LIGHT.copy(
+        bgCanvas = rgb(0xFAF6F0), bgSurface = rgb(0xF1EAE0), bgSurfaceAlt = rgb(0xE7DDD0),
+        bgUserBubble = rgb(0xE7DDD0), surfaceInput = rgb(0xF1EAE0), surfaceElevated = rgb(0xF1EAE0),
+        primaryActionFill = rgb(0xE7DDD0), borderSubtle = rgb(0xD3C7B8), border = rgb(0xB6A898),
+        textPrimary = rgb(0x1F1A17), textSecondary = rgb(0x5C5148), textHint = rgb(0x8A7E72),
+        accentPrimary = rgb(0x1F1A17), accentSuccess = rgb(0x1F1A17), accentWarning = rgb(0x1F1A17),
+        accentDanger = rgb(0x1F1A17), inkPrimary = rgb(0x1F1A17), inkSuccess = rgb(0x1F1A17),
+        inkWarning = rgb(0x1F1A17), inkDanger = rgb(0x1F1A17), dangerFill = rgb(0x1F1A17),
+        onFill = rgb(0xFAF6F0), scrim = argb(0x66, 0x1F1A17),
+        accentSecondary = rgb(0x5C5148), inkSecondary = rgb(0x5C5148),
+        disabledFill = rgb(0xDFD4C6), disabledBorder = rgb(0xB8A996), disabledText = rgb(0x6E6257),
     )
 
     fun resolve(mode: MarsThemeMode, systemIsNight: Boolean, warmNightText: Boolean = false): MarsPalette {
@@ -206,6 +228,17 @@ object MarsThemeTokens {
     internal fun argb(alpha: Int, hex: Int): Int = ((alpha and 0xFF) shl 24) or (hex and 0xFFFFFF)
 }
 
+/** Semantic danger red reserved exclusively for E-Stop surfaces (spec §1 dangerFill/onFill). */
+object MarsEstopTokens {
+    private val DARK_FILL = 0xFFFF6B6B.toInt()
+    private val DARK_ON_FILL = 0xFF12100F.toInt()
+    private val LIGHT_FILL = 0xFFD32F2F.toInt()
+    private val LIGHT_ON_FILL = 0xFFFAF6F0.toInt()
+
+    fun fill(palette: MarsPalette): Int = if (palette.isDark) DARK_FILL else LIGHT_FILL
+    fun onFill(palette: MarsPalette): Int = if (palette.isDark) DARK_ON_FILL else LIGHT_ON_FILL
+}
+
 enum class MarsMatteLevel { STANDARD, DEGRADED_HIGH_CONTRAST }
 
 data class MarsMatteSurfaceSpec(
@@ -229,7 +262,7 @@ object MarsMatteSurfacePolicy {
     ): MarsMatteSurfaceSpec {
         val degraded = reducedMotion || elderCare || thirdPartyOverlay
         val surface = if (elevated) palette.surfaceElevated else palette.bgSurface
-        val border = if (elderCare || thirdPartyOverlay) palette.dropdownColors().fieldBorder else palette.borderSubtle
+        val border = if (elderCare || thirdPartyOverlay) palette.dropdownColors().fieldBorder else palette.border
         return MarsMatteSurfaceSpec(
             level = if (degraded) MarsMatteLevel.DEGRADED_HIGH_CONTRAST else MarsMatteLevel.STANDARD,
             surfaceColor = MarsColorMath.withAlpha(surface, 255),
@@ -245,12 +278,20 @@ object MarsMatteSurfacePolicy {
 
 /** Dimension tokens in dp / sp. Android code converts with display density. */
 object MarsDimens {
+    /** Strict 4dp / 8dp spacing scale (MD3 + Fluent 2 + Carbon + Atlassian). */
+    const val SPACE_XXS = 4
+    const val SPACE_XS = 8
+    const val SPACE_SM = 12
+    const val SPACE_MD = 16
+    const val SPACE_LG = 24
+    const val SPACE_XL = 32
+
     const val TOP_BAR_HEIGHT_DP = 48
     const val COMPOSER_HEIGHT_DP = 56
     const val MIN_TOUCH_TARGET_DP = 48
-    const val SCREEN_GUTTER_DP = 12
-    const val TIMELINE_ITEM_GAP_DP = 10
-    const val CARD_PADDING_H_DP = 14
+    const val SCREEN_GUTTER_DP = 16
+    const val TIMELINE_ITEM_GAP_DP = 12
+    const val CARD_PADDING_H_DP = 16
     const val CARD_PADDING_V_DP = 12
     const val STATUS_BAR_WIDTH_DP = 3
     const val BORDER_WIDTH_DP = 1
@@ -268,20 +309,23 @@ object MarsDimens {
 }
 
 object MarsShape {
-    const val CARD_RADIUS_DP = 14
+    const val CARD_RADIUS_DP = 16
     const val BUBBLE_RADIUS_DP = 16
     /** Corner on the speaker side ("tail") of a bubble. */
     const val BUBBLE_TAIL_RADIUS_DP = 4
     const val CHIP_RADIUS_DP = 14
     const val CAPSULE_RADIUS_DP = 999
     const val COMPOSER_RADIUS_DP = 28
-    const val TABLE_RADIUS_DP = 10
+    const val TABLE_RADIUS_DP = 12
+    const val ERROR_BANNER_RADIUS_DP = 8
 }
 
 object MarsType {
-    const val BODY_SP = 15f
-    const val BODY_LINE_SPACING_MULT = 1.25f
+    const val DISPLAY_SP = 24f
+    const val PAGE_TITLE_SP = 18f
     const val TITLE_SP = 16f
+    const val BODY_SP = 14f
+    const val BODY_LINE_SPACING_MULT = 1.28f
     const val CAPTION_SP = 12f
     const val BADGE_SP = 11f
     const val TABLE_SP = 13f
@@ -292,6 +336,10 @@ object MarsType {
 /** Cubic-bezier control points (x1, y1, x2, y2) usable with `PathInterpolator`. */
 data class MarsEasing(val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
     companion object {
+        /** Primary expand / settle curve (precision bezier-easing). */
+        val PRIMARY_DECEL = MarsEasing(0.22f, 1f, 0.36f, 1f)
+        /** Fast toggle / tab / switch transition curve. */
+        val QUICK_SWITCH = MarsEasing(0.4f, 0f, 0.2f, 1f)
         /** One UI–like decelerate for things entering / snapping. */
         val EMPHASIZED_DECELERATE = MarsEasing(0.05f, 0.7f, 0.1f, 1f)
         val STANDARD = MarsEasing(0.2f, 0f, 0f, 1f)

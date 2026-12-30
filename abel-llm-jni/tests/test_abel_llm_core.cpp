@@ -1,6 +1,7 @@
 #include "abel_llm_core.hpp"
 #include "utf8_stream.hpp"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -83,15 +84,66 @@ static void test_fail_closed_core() {
     assert(!core.load(trunc_path, 512));
     std::remove(trunc_path.c_str());
 
-    // Idempotent unload.
+    // Idempotent unload and unloaded lifecycle helpers fail closed.
     core.unload();
     core.unload();
+    assert(core.last_used_ms() == 0);
+    assert(core.idle_duration_ms(1000) == 0);
+    assert(!core.evict_if_idle(1000, 0));
+    assert(!core.trim_memory());
+    assert(!core.trim_memory());
     std::cout << "PASS test_fail_closed_core\n";
+}
+
+static void test_idle_eviction_and_trim_memory() {
+    const std::string header_path = "/tmp/abel_e2c_test_header_only.gguf";
+    {
+        std::ofstream ofs(header_path, std::ios::binary);
+        std::array<char, 32> hdr {};
+        hdr[0] = 'G';
+        hdr[1] = 'G';
+        hdr[2] = 'U';
+        hdr[3] = 'F';
+        hdr[4] = 3;
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    }
+    abel_llm::AbelLlmCore core;
+    const bool loaded = core.load(header_path, 512);
+    if (!loaded) {
+        std::remove(header_path.c_str());
+        // Real llama.cpp rejects header-only fixtures; unloaded safety still holds.
+        assert(!core.is_loaded());
+        assert(!core.evict_if_idle(100000, 1));
+        assert(!core.trim_memory());
+        std::cout << "PASS test_idle_eviction_and_trim_memory (unloaded fallback)\n";
+        return;
+    }
+
+    assert(core.is_loaded());
+    const int64_t last_used = core.last_used_ms();
+    assert(last_used > 0);
+    assert(core.idle_duration_ms(last_used) == 0);
+    assert(core.idle_duration_ms(last_used + 250) == 250);
+    assert(!core.evict_if_idle(last_used - 1, 0));
+    assert(!core.evict_if_idle(last_used + 999, -1));
+    assert(!core.evict_if_idle(last_used + 499, 500));
+    assert(core.evict_if_idle(last_used + 500, 500));
+    assert(!core.is_loaded());
+    assert(core.last_used_ms() == 0);
+    assert(!core.evict_if_idle(last_used + 1000, 0));
+
+    assert(core.load(header_path, 512));
+    assert(core.trim_memory());
+    assert(!core.is_loaded());
+    assert(!core.trim_memory());
+    std::remove(header_path.c_str());
+    std::cout << "PASS test_idle_eviction_and_trim_memory\n";
 }
 
 int main() {
     test_utf8_stream_decoder();
     test_fail_closed_core();
+    test_idle_eviction_and_trim_memory();
     std::cout << "ALL_CORE_TESTS_PASSED\n";
     return 0;
 }

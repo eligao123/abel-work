@@ -212,6 +212,42 @@ class HttpsCloudSlowBrainTest {
     }
 
     @Test
+    fun chatPathLogsPromptCacheMetricsWithChatChannel() {
+        val clock = FixedClock(1_000_000_000L)
+        val connection = FakeHttpsConnection(URL("https://provider.test/v1"), """
+            data: {"choices":[{"delta":{"content":"你好"}}],"usage":null}
+
+            data: {"choices":[{"delta":{"content":"！"},"finish_reason":"stop"}],"usage":null}
+
+            data: {"choices":[],"usage":{"prompt_tokens":1240,"completion_tokens":145,"total_tokens":1385,"prompt_tokens_details":{"cached_tokens":600}}}
+
+            data: [DONE]
+        """.trimIndent(), mime = "text/event-stream; charset=utf-8")
+        val brain = HttpsCloudSlowBrain(
+            "https://provider.test/v1", "test-model", "key", clock,
+            connectionFactory = { connection },
+        )
+        val logStart = MarsDiagLog.recentEntries().lastOrNull()
+
+        val response = brain.voiceConversationBackend(onTextDelta = {})
+            .invoke(surface(), "你好", clock.now + TimeUnit.SECONDS.toNanos(5))
+
+        assertEquals("你好！", response.summary)
+        val entries = diagnosticsAfter(logStart).filter {
+            it.tag == "V2Mode1Task" && it.event == "LLM_STREAM_METRICS" && "channel=chat" in it.message
+        }
+        assertEquals(1, entries.size)
+        val message = entries.single().message
+        assertTrue("event=LLM_STREAM_METRICS channel=chat" in message)
+        assertTrue("prompt_tokens=1240" in message)
+        assertTrue("cached_tokens=600" in message)
+        assertTrue("completion_tokens=145" in message)
+        assertTrue("cache_hit_ratio=0.484" in message)
+        assertTrue("streamed=true" in message)
+        assertTrue("fallback_non_stream=false" in message)
+    }
+
+    @Test
     fun unsupportedStreamOptionsAreRemovedOnceAndMissingUsageIsEstimated() {
         val clock = FixedClock(1_000_000_000L)
         val url = URL("https://provider.test/v1")
@@ -452,14 +488,15 @@ class HttpsCloudSlowBrainTest {
         assertEquals(2, bodies.size)
         assertTrue("\"max_tokens\":2048" in bodies.first())
         assertTrue("\"max_tokens\":4096" in bodies.last())
-        assertTrue(bodies.all { "\"reasoning_effort\":\"none\"" in it })
         assertTrue(bodies.all { "\"model\":\"cascade-fixture\"" in it })
+        assertTrue(bodies.all { "\"reasoning_effort\"" !in it })
         assertTrue(bodies.all { Regex(utterance).findAll(it).count() == 1 })
         assertTrue("不要冗余推理" in bodies.last())
     }
 
     @Test
-    fun semanticRouterBackendAlwaysUsesNoReasoningEffortEvenIfInstanceConfiguredHigh() {
+    fun semanticRouterBackendOmitsReasoningEffortEvenIfInstanceConfiguredHigh() {
+        EndpointCapabilityCache.clearForTesting()
         val clock = FixedClock(1_000_000L)
         val url = URL("https://effort-override.test/v1/chat/completions")
         val connection = FakeHttpsConnection(url, semanticEnvelope(CHAT_ROUTE))
@@ -471,8 +508,10 @@ class HttpsCloudSlowBrainTest {
         brain.semanticRouterBackend(emptyList(), null, emptyList(), "")
             .invoke(surface(), "你好", clock.now + TimeUnit.SECONDS.toNanos(15))
         val body = connection.requestBody.toString(Charsets.UTF_8)
-        assertTrue("\"reasoning_effort\":\"none\"" in body, body)
+        assertFalse("\"reasoning_effort\"" in body, body)
         assertFalse("\"reasoning_effort\":\"high\"" in body, body)
+        assertFalse("\"reasoning_effort\":\"none\"" in body, body)
+        EndpointCapabilityCache.clearForTesting()
     }
 
     @ParameterizedTest
@@ -504,7 +543,7 @@ class HttpsCloudSlowBrainTest {
         assertEquals(first - "response_format", second)
         assertEquals(second, codec.parseObject(subsequent.requestBody.toString(Charsets.UTF_8)))
         assertTrue(connections.isEmpty())
-        val warning = wireDiagnosticsAfter(logStart).single()
+        val warning = wireDiagnosticsAfter(logStart).filter { it.event == "PROTOCOL_ERROR" }.single()
         assertEquals(
             "event=PROTOCOL_ERROR channel=semantic layer=HTTP attempt=1 issue=RESPONSE_FORMAT_UNSUPPORTED " +
                 "httpStatus=$status contentType=application/json bytesRead=${providerBody.encodeToByteArray().size} " +
@@ -685,7 +724,7 @@ class HttpsCloudSlowBrainTest {
         assertFalse("字段格式无效" in firstRequest)
         assertTrue("clarificationOptions 字段格式无效" in retryRequest)
         assertEquals(1, Regex(Regex.escape(secret)).findAll(retryRequest).count())
-        val warnings = wireDiagnosticsAfter(logStart)
+        val warnings = wireDiagnosticsAfter(logStart).filter { it.event != "LLM_STREAM_METRICS" }
         assertEquals(if (corrected) 1 else 2, warnings.size)
         warnings.forEachIndexed { index, entry ->
             assertTrue("channel=semantic layer=SCHEMA_FIELD attempt=${index + 1} issue=INVALID_FIELD" in entry.message)
@@ -845,7 +884,7 @@ class HttpsCloudSlowBrainTest {
                 else -> null
             }, refused.usage)
         }
-        val logs = wireDiagnosticsAfter(before)
+        val logs = wireDiagnosticsAfter(before).filter { it.event != "LLM_STREAM_METRICS" }
         assertEquals(if (scenario == "second_invalid") 2 else 1, logs.size)
         if (scenario !in setOf("outer_json", "missing_usage")) {
             assertTrue(logs.all { "layer=INNER_JSON" in it.message && "issue=INVALID_JSON" in it.message &&

@@ -310,6 +310,7 @@ class CloudSlowBrainProtocolTest {
             "m", "解释一下 TCP 三次握手", ReasoningEffort.DEFAULT, "example.com", spokenReply = false,
         )
         assertTrue("用文字回答用户" in request)
+        assertTrue("多条要点或时间块使用标准 Markdown 列表，每条独占一行" in request)
         assertFalse("max_tokens" in request || "max_completion_tokens" in request)
         assertFalse("回复将直接朗读" in request)
     }
@@ -874,6 +875,99 @@ class CloudSlowBrainProtocolTest {
         )
         assertTrue("Never invent other kinds (e.g. ADD_ALARM, SET_ALARM)" in request)
         assertTrue("for Clock alarms" in request && "Add alarm (+)" in request)
+    }
+
+    @Test
+    fun stepSystemPromptsRequireCreateFlowAndVerificationForNewItems() {
+        val rule = "Create/add tasks (新建/创建/添加, e.g. alarm/event/note): MUST tap '+'/Add/Create; " +
+            "NEVER edit or toggle existing items unless explicitly asked. Before done=true, verify the newly " +
+            "created item on screen matches requested time and one-time vs repeat state; otherwise keep trying or ASK_USER."
+        val basePrompt = CloudSlowBrainProtocol.stepSystemPrompt("TASK_GOAL\n新建明天的闹钟")
+        val localizedPrompt = CloudSlowBrainProtocol.stepSystemPrompt("DEVICE_ENV locale=zh-CN\nTASK_GOAL\n新建明天的闹钟")
+        assertTrue(rule in basePrompt)
+        assertTrue(rule in localizedPrompt)
+    }
+
+    @Test
+    fun stepSystemPromptsGuideStoreMenuActionNodesAndPerStoreCarts() {
+        val prompt = CloudSlowBrainProtocol.stepSystemPrompt("TASK_GOAL\n点一杯美式")
+        assertTrue("action.node" in prompt && "SPEC/选规格" in prompt)
+        assertTrue("加入购物车/选好了" in prompt && "never touching other stores' carts" in prompt)
+        assertTrue("SWIPE down to browse more stores" in prompt)
+        assertTrue("Cheapest:" in prompt && "lowest-price" in prompt)
+        assertTrue("CheckoutReview:" in prompt && "Gate 2" in prompt)
+    }
+
+    @Test
+    fun plannerAndStepPromptsDeferDefaultDeliveryAddressCheckToCheckout() {
+        val planReq = CloudSlowBrainProtocol.buildTaskPlanRequestJson(
+            model = "gpt-5",
+            taskGoal = "在美团外卖选一杯美式咖啡",
+        )
+        assertTrue("check default delivery address only on checkout (确认订单页)" in planReq)
+        val stepPrompt = CloudSlowBrainProtocol.stepSystemPrompt("TASK_GOAL\n点一杯美式")
+        assertTrue("Addr@确认订单页" in stepPrompt)
+    }
+
+    @Test
+    fun conversationHistoryIsPlacedAfterBackgroundBlocksAndImmediatelyBeforeCurrentUserTurn() {
+        val history = listOf(
+            org.mobileagent.v2.app.voice.VoiceMemoryTurn(org.mobileagent.v2.app.voice.VoiceMemoryTurn.ROLE_USER, "你觉得我点那个更好", 1_000L),
+            org.mobileagent.v2.app.voice.VoiceMemoryTurn(org.mobileagent.v2.app.voice.VoiceMemoryTurn.ROLE_ASSISTANT, "我会点北海道味噌拉面", 2_000L),
+        )
+        val fencedRecall = org.mobileagent.v2.app.rag.RagPromptFormatter.formatHitsForPrompt(
+            listOf(
+                org.mobileagent.v2.app.rag.RagHit(
+                    sourceType = org.mobileagent.v2.app.rag.RagSourceType.CHAT,
+                    docId = "d1",
+                    titleOrPath = "旧配送地址",
+                    snippet = "旧配送地址片段",
+                    score = 0.9,
+                    engine = org.mobileagent.v2.app.rag.RagEngine.FTS5,
+                ),
+            ),
+        )
+        val json = CloudSlowBrainProtocol.buildVoiceConversationRequestJson(
+            model = "gpt-5",
+            utterance = "我不知道这个地址在哪里",
+            reasoningEffort = ReasoningEffort.DEFAULT,
+            endpointHost = "example.test",
+            history = history,
+            spokenReply = false,
+            recentModuleActivity = CrossModuleActivityBoard.PromptData("RECENT_MODULE_ACTIVITY 旧美团任务"),
+            lessonMemory = checkNotNull(org.mobileagent.v2.app.rag.HybridMemoryRecallCoordinator.composeLessonMemory("旧美团经验", fencedRecall)),
+        )
+        val messages = (org.mobileagent.v2.kernel.StrictJsonCodec().parseObject(json)["messages"] as List<*>)
+            .map { (it as Map<*, *>)["content"].toString() }
+        val activityIdx = messages.indexOfFirst { it.startsWith("RECENT_MODULE_ACTIVITY") }
+        val lessonIdx = messages.indexOfFirst { it.startsWith("LOCAL_LESSON_MEMORY") }
+        val hybridIdx = messages.indexOfFirst { it.startsWith("HYBRID_MEMORY_RECALL") }
+        val ramenUserIdx = messages.indexOfFirst { it.contains("你觉得我点那个更好") }
+        val ramenReplyIdx = messages.indexOfFirst { it.contains("北海道味噌拉面") }
+        val finalIdx = messages.lastIndex
+        assertTrue(activityIdx in 1 until ramenUserIdx)
+        assertTrue(lessonIdx in 1 until ramenUserIdx)
+        assertTrue(hybridIdx in 1 until ramenUserIdx)
+        assertTrue(ramenUserIdx < ramenReplyIdx && ramenReplyIdx == finalIdx - 1)
+        assertEquals("我不知道这个地址在哪里", messages[finalIdx])
+    }
+
+    @Test
+    fun `type_text strips extraneous paired coordinates when nodeId and text are valid`() {
+        val withCoords = """{"actionKind":"TYPE_TEXT","nodeId":"n3","xPx":420,"yPx":180,"endXPx":null,"endYPx":null,"text":"美式咖啡","done":false,"summary":null}"""
+        val parsed = CloudSlowBrainProtocol.parseResponseJson(envelope(withCoords))
+        assertEquals(ActionKind.TYPE_TEXT, parsed.actionKind)
+        assertEquals("n3", parsed.nodeId)
+        assertEquals("美式咖啡", parsed.text)
+        assertEquals(null, parsed.xPx)
+        assertEquals(null, parsed.yPx)
+
+        // Strict rejections remain enforced:
+        assertRejected(envelope(withCoords.replace("\"nodeId\":\"n3\"", "\"nodeId\":null")))
+        assertRejected(envelope(withCoords.replace("\"text\":\"美式咖啡\"", "\"text\":\"\"")))
+        assertRejected(envelope(withCoords.replace("\"text\":\"美式咖啡\"", "\"text\":null")))
+        assertRejected(envelope(withCoords.replace("\"yPx\":180", "\"yPx\":null")))
+        assertRejected(envelope(withCoords.replace("\"endXPx\":null,\"endYPx\":null", "\"endXPx\":500,\"endYPx\":200")))
     }
 
     private fun assertRejected(body: String) {

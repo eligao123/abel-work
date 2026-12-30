@@ -316,15 +316,29 @@ internal class ChatInputCoordinator(
         completeReadOnly(system, data, isCurrent).text
     }
 
-    fun completeReadOnly(system: String, data: String, isCurrent: () -> Boolean): CloudSlowBrainProtocol.TextCompletion {
+    fun completeReadOnly(
+        system: String,
+        data: String,
+        isCurrent: () -> Boolean,
+        maxTokensOverride: Int = 768,
+        reasoningEffort: org.mobileagent.v2.app.ReasoningEffort = org.mobileagent.v2.app.ReasoningEffort.DEFAULT,
+        timeoutSeconds: Long = 16L,
+    ): CloudSlowBrainProtocol.TextCompletion {
         val settings = config()
         val key = settings.apiKey?.takeIf(String::isNotBlank)
         require(key != null && settings.cascadeModel.isNotBlank()) { "请先配置云端文本模型。" }
+        val timeoutNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds.coerceIn(2L, 30L))
         return HttpsCloudSlowBrain(
             endpointUrl = settings.baseUrl, model = settings.cascadeModel, apiKey = key, clock = clock,
             emergencyKilled = { !isCurrent() || emergencyKilled() },
-            maxStreamDisconnectRetries = 0, maxCallTimeoutNanos = TimeUnit.SECONDS.toNanos(16),
-        ).completeStructuredReadOnly(system, data)
+            maxStreamDisconnectRetries = 0, maxCallTimeoutNanos = timeoutNanos,
+        ).completeStructuredReadOnly(
+            system = system,
+            data = data,
+            timeoutNanos = timeoutNanos,
+            effort = reasoningEffort,
+            maxTokensOverride = maxTokensOverride,
+        )
     }
 
     fun appendChatReply(

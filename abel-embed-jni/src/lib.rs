@@ -8,11 +8,12 @@
 use jni::objects::{JFloatArray, JLongArray, JObject, JString};
 use jni::sys::{jint, jlong, jsize};
 use jni::JNIEnv;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ORT_SHIM_OK: c_int = 0;
 const ORT_SHIM_ERR_INVALID_ARG: c_int = 1;
@@ -166,41 +167,90 @@ pub fn normalize_l2_in_place(values: &mut [f32]) -> Result<(), String> {
 
 #[derive(Debug, Default)]
 pub struct HandleTable {
-    active: HashSet<usize>,
+    last_used_ms: BTreeMap<usize, i64>,
 }
 
 impl HandleTable {
     pub fn new() -> Self {
         Self {
-            active: HashSet::new(),
+            last_used_ms: BTreeMap::new(),
         }
     }
 
     pub fn register(&mut self, handle: usize) -> bool {
+        self.register_at(handle, 0)
+    }
+
+    pub fn register_at(&mut self, handle: usize, now_ms: i64) -> bool {
         if handle == 0 {
             return false;
         }
-        self.active.insert(handle)
+        self.last_used_ms.insert(handle, now_ms).is_none()
     }
 
     pub fn remove(&mut self, handle: usize) -> bool {
         if handle == 0 {
             return false;
         }
-        self.active.remove(&handle)
+        self.last_used_ms.remove(&handle).is_some()
     }
 
     pub fn contains(&self, handle: usize) -> bool {
-        handle != 0 && self.active.contains(&handle)
+        handle != 0 && self.last_used_ms.contains_key(&handle)
     }
 
     pub fn len(&self) -> usize {
-        self.active.len()
+        self.last_used_ms.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.active.is_empty()
+        self.last_used_ms.is_empty()
     }
+
+    pub fn record_handle_use(&mut self, handle: usize, now_ms: i64) -> bool {
+        match self.last_used_ms.get_mut(&handle) {
+            Some(last_used) => {
+                *last_used = now_ms;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn last_used_ms(&self, handle: usize) -> Option<i64> {
+        self.last_used_ms.get(&handle).copied()
+    }
+
+    pub fn collect_idle_handles(&self, now_ms: i64, max_idle_ms: i64) -> Vec<usize> {
+        if max_idle_ms < 0 {
+            return Vec::new();
+        }
+        self.last_used_ms
+            .iter()
+            .filter_map(|(&handle, &last_used)| {
+                if now_ms >= last_used && now_ms.saturating_sub(last_used) >= max_idle_ms {
+                    Some(handle)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn trim_idle_handles(&mut self, now_ms: i64, max_idle_ms: i64) -> Vec<usize> {
+        let idle = self.collect_idle_handles(now_ms, max_idle_ms);
+        for handle in &idle {
+            self.last_used_ms.remove(handle);
+        }
+        idle
+    }
+}
+
+fn current_time_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn handle_table() -> &'static Mutex<HandleTable> {
@@ -213,6 +263,24 @@ fn lock_handle_table() -> MutexGuard<'static, HandleTable> {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+pub fn record_handle_use(handle: usize, now_ms: i64) -> bool {
+    lock_handle_table().record_handle_use(handle, now_ms)
+}
+
+pub fn collect_idle_handles(now_ms: i64, max_idle_ms: i64) -> Vec<usize> {
+    lock_handle_table().collect_idle_handles(now_ms, max_idle_ms)
+}
+
+pub fn trim_idle_handles(now_ms: i64, max_idle_ms: i64) -> Vec<usize> {
+    let idle = lock_handle_table().trim_idle_handles(now_ms, max_idle_ms);
+    for handle in &idle {
+        unsafe {
+            ort_embed_destroy_session(*handle as *mut c_void);
+        }
+    }
+    idle
 }
 
 fn buffer_to_string(buffer: &[u8]) -> String {
@@ -338,7 +406,7 @@ fn create_session_result(model_path: &str, intra_threads: i32) -> Result<i64, Jn
 
     let raw_handle = handle as usize;
     let mut table = lock_handle_table();
-    if !table.register(raw_handle) {
+    if !table.register_at(raw_handle, current_time_ms()) {
         drop(table);
         unsafe {
             ort_embed_destroy_session(handle);
@@ -402,13 +470,14 @@ fn run_native_embed(
     let mut output = vec![0.0_f32; INITIAL_OUTPUT_CAPACITY];
     let mut error_buffer = [0_u8; ERROR_BUFFER_LEN];
 
-    let table = lock_handle_table();
+    let mut table = lock_handle_table();
     if !table.contains(raw_handle) {
         drop(table);
         return Err(JniFailure::IllegalState(
             "session handle is closed or invalid".to_string(),
         ));
     }
+    table.record_handle_use(raw_handle, current_time_ms());
 
     let mut out_dim: usize = 0;
     let mut status = unsafe {
@@ -429,6 +498,7 @@ fn run_native_embed(
 
     if status == ORT_SHIM_ERR_BUFFER_TOO_SMALL {
         if out_dim == 0 || out_dim > MAX_HIDDEN_DIM {
+            table.record_handle_use(raw_handle, current_time_ms());
             drop(table);
             return Err(JniFailure::IllegalState(format!(
                 "reported embedding dimension {} is out of range",
@@ -454,6 +524,7 @@ fn run_native_embed(
             )
         };
     }
+    table.record_handle_use(raw_handle, current_time_ms());
     drop(table);
 
     if status != ORT_SHIM_OK {
@@ -879,6 +950,31 @@ mod tests {
         assert!(!table.remove(0));
         assert!(table.remove(0x2000));
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn handle_table_tracks_use_timestamps_and_idle_trim() {
+        let mut table = HandleTable::new();
+        assert!(table.register_at(0x10, 100));
+        assert!(table.register_at(0x20, 200));
+        assert!(!table.register_at(0, 1));
+        assert_eq!(table.last_used_ms(0x10), Some(100));
+        assert!(table.record_handle_use(0x10, 900));
+        assert!(!table.record_handle_use(0x99, 900));
+        assert!(table.collect_idle_handles(1000, 801).is_empty());
+        assert_eq!(table.collect_idle_handles(1000, 800), vec![0x20]);
+        assert_eq!(table.collect_idle_handles(1000, 101), vec![0x20]);
+        assert!(table.collect_idle_handles(1000, -1).is_empty());
+        assert!(table.collect_idle_handles(50, 0).is_empty());
+        assert_eq!(table.trim_idle_handles(1000, 101), vec![0x20]);
+        assert!(table.contains(0x10));
+        assert!(!table.contains(0x20));
+        assert!(table.register_at(0x30, 500));
+        assert_eq!(table.trim_idle_handles(500, 0), vec![0x30]);
+        assert_eq!(table.len(), 1);
+        assert!(!record_handle_use(usize::MAX, 100));
+        assert!(collect_idle_handles(100, 10).is_empty());
+        assert!(trim_idle_handles(100, 10).is_empty());
     }
 
     #[test]

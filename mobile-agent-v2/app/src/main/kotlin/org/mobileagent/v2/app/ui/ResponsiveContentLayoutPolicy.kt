@@ -2,6 +2,9 @@ package org.mobileagent.v2.app.ui
 
 import kotlin.math.roundToInt
 
+/** Material Design 3 adaptive width breakpoints (S24 portrait vs DeX split vs DeX expanded). */
+enum class WindowSizeClass { COMPACT, MEDIUM, EXPANDED }
+
 /** Maximum width of the primary chat/content column on wide screens and unfolded foldables. */
 const val MAX_CONTENT_WIDTH_DP: Int = 640
 
@@ -16,6 +19,18 @@ data class ContentColumnLayout(
 /** Namespace-style access for callers that prefer routing through the policy object. */
 object ResponsiveContentLayoutPolicy {
     const val MAX_CONTENT_WIDTH_DP: Int = 640
+    const val MEDIUM_MIN_WIDTH_DP: Int = 600
+    const val EXPANDED_MIN_WIDTH_DP: Int = 840
+
+    fun windowSizeClass(availableWidthPx: Int, density: Float): WindowSizeClass {
+        val safeDensity = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val widthDp = (availableWidthPx.coerceAtLeast(0) / safeDensity)
+        return when {
+            widthDp >= EXPANDED_MIN_WIDTH_DP -> WindowSizeClass.EXPANDED
+            widthDp >= MEDIUM_MIN_WIDTH_DP -> WindowSizeClass.MEDIUM
+            else -> WindowSizeClass.COMPACT
+        }
+    }
 
     /**
      * Returns the content column width in pixels. Phone widths up to 640dp remain full-width so

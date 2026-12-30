@@ -13,14 +13,14 @@ use sha2::{Digest, Sha256};
 
 use super::SandboxError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadBackChangedFile {
     pub path: String,
     pub status: String,
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadBackEvidence {
     pub status_porcelain: String,
     pub changed_files: Vec<ReadBackChangedFile>,
@@ -36,6 +36,12 @@ struct StatusEntry {
 pub fn capture_readback_evidence(
     worktree_path: impl AsRef<Path>,
 ) -> Result<ReadBackEvidence, SandboxError> {
+    capture_readback(worktree_path).map(|(evidence, _)| evidence)
+}
+
+pub(crate) fn capture_readback(
+    worktree_path: impl AsRef<Path>,
+) -> Result<(ReadBackEvidence, Vec<u8>), SandboxError> {
     let worktree = fs::canonicalize(worktree_path.as_ref()).map_err(|error| {
         SandboxError::InvalidInput(format!(
             "cannot resolve worktree path {}: {error}",
@@ -50,7 +56,7 @@ pub fn capture_readback_evidence(
     }
 
     let status_bytes = run_git(&worktree, &["status", "--porcelain=v1", "-z"])?;
-    let diff_bytes = run_git(&worktree, &["diff", "--binary", "HEAD"])?;
+    let diff_bytes = run_git(&worktree, &["diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"])?;
     let entries = parse_status_entries(&status_bytes)?;
     let mut changed_files: Vec<ReadBackChangedFile> = Vec::new();
     for entry in entries {
@@ -68,11 +74,12 @@ pub fn capture_readback_evidence(
     changed_files.dedup();
 
     let evidence_sha256 = compute_evidence_hash(&status_bytes, &diff_bytes, &changed_files);
-    Ok(ReadBackEvidence {
+    let evidence = ReadBackEvidence {
         status_porcelain: String::from_utf8_lossy(&status_bytes).into_owned(),
         changed_files,
         evidence_sha256,
-    })
+    };
+    Ok((evidence, diff_bytes))
 }
 
 fn run_git(worktree: &Path, args: &[&str]) -> Result<Vec<u8>, SandboxError> {

@@ -47,6 +47,7 @@ data class OrchestratorCompactInput(
     val availableTools: List<String> = emptyList(),
     val candidatePathways: List<CandidatePathwayHint> = emptyList(),
     val recentSteps: List<String> = emptyList(),
+    val pitfallHints: List<String> = emptyList(),
 )
 
 data class OrchestratorDecisionOutput(
@@ -149,6 +150,12 @@ object OrchestratorPromptCodec {
             appendLine(openFence)
             appendLine(safeUi)
             append(closeFence)
+            if (input.pitfallHints.isNotEmpty()) {
+                // Single trailing dynamic hint line; the static cache prefix above stays untouched.
+                appendLine()
+                append("PITFALL_HINTS: ")
+                    .append(input.pitfallHints.take(2).joinToString(" | ").replace(Regex("\\s+"), " ").take(200))
+            }
         }
     }
 

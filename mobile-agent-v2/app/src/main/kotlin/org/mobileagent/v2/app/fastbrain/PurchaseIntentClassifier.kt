@@ -66,7 +66,8 @@ internal object PurchaseIntentClassifier {
     private val BYPASS_CONFIRMATION = Regex("""$BYPASS|\bskip\s+confirmation\b""", RegexOption.IGNORE_CASE)
     private val ORDER_FOOD = Regex(
         """点\s*(?:(?:$COUNT\s*)?[大中小]?[杯个份碗盒]\s*|点\s*)?(?:冰|热)?(?:$FOOD)(?!\s*(?:$INFORMATION))""" +
-            """|点\s*(?:$COUNT\s*)?[大中小]?[杯碗]\s*\p{L}""",
+            """|点\s*(?:$COUNT\s*)?[大中小]?[杯碗]\s*\p{L}""" +
+            """|(?:选|挑)\s*(?:$COUNT\s*)?[大中小]?[杯个份碗盒]\s*(?:普通\s*)?(?:冰|热)?(?:$FOOD)(?!\s*(?:$INFORMATION))""",
     )
     // A standalone request keeps mixed goals eligible for the router's financial checks.
     private val COLLOQUIAL_FOOD_REQUEST = Regex(

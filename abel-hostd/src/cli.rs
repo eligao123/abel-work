@@ -26,7 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::doctor;
-use crate::service::{render_systemd_unit, deployment_guidance, SystemdScope, SystemdUnitSpec};
+use crate::service::{
+    deployment_guidance, render_deploy_plan, render_systemd_unit, DeployPlanSpec, DeployProfile,
+    SystemdScope, SystemdUnitSpec,
+};
 use crate::uninstall;
 
 pub const EXIT_OK: u8 = 0;
@@ -92,10 +95,12 @@ impl Default for UpArgs {
 pub struct ServiceArgs {
     pub scope: SystemdScope,
     pub state_dir: Option<PathBuf>,
+    pub workspace_dir: Option<PathBuf>,
     pub allow_dirs: Vec<PathBuf>,
     pub label: Option<String>,
     pub binary: Option<PathBuf>,
     pub output: Option<PathBuf>,
+    pub with_ops: bool,
 }
 
 impl Default for ServiceArgs {
@@ -103,10 +108,39 @@ impl Default for ServiceArgs {
         Self {
             scope: SystemdScope::User,
             state_dir: None,
+            workspace_dir: None,
             allow_dirs: Vec::new(),
             label: None,
             binary: None,
             output: None,
+            with_ops: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployArgs {
+    pub profile: DeployProfile,
+    pub with_rag: bool,
+    pub with_ops: bool,
+    pub ops_port: u16,
+    pub scope: SystemdScope,
+    pub workspace_dir: Option<PathBuf>,
+    pub label: Option<String>,
+    pub json: bool,
+}
+
+impl Default for DeployArgs {
+    fn default() -> Self {
+        Self {
+            profile: DeployProfile::Minimal,
+            with_rag: false,
+            with_ops: false,
+            ops_port: 9100,
+            scope: SystemdScope::User,
+            workspace_dir: None,
+            label: None,
+            json: false,
         }
     }
 }
@@ -178,6 +212,9 @@ pub enum Command {
     Service {
         args: ServiceArgs,
     },
+    Deploy {
+        args: DeployArgs,
+    },
     Supervisor {
         command: SupervisorCommand,
     },
@@ -187,6 +224,14 @@ pub enum Command {
         uds: PathBuf,
         listen: SocketAddr,
     },
+    UdsHttpBridgeExec {
+        uds: PathBuf,
+        listen: SocketAddr,
+        program: String,
+        args: Vec<String>,
+    },
+    #[cfg(feature = "agent-sandbox")]
+    AbelAgent { prompt: String },
     #[cfg(feature = "llm-proxy")]
     HookGate {
         broker: PathBuf,
@@ -209,7 +254,8 @@ USAGE:\n\
   abel-hostd --revoke <peer_id|--all> [--json]\n\
   abel-hostd --uninstall [--dry-run] [--purge-config]\n\
   abel-hostd up [--state-dir DIR] [--workspace-dir DIR] [--allow-dir DIR]... [--label NAME] [--pair] [--no-qr] [--daemon] [--advertise-addr IP:PORT]...\n\
-  abel-hostd service systemd [--user|--system] [--state-dir DIR] [--allow-dir DIR]... [--label NAME] [--binary PATH] [--output PATH]\n\
+  abel-hostd service systemd [--user|--system] [--state-dir DIR] [--workspace-dir DIR] [--allow-dir DIR]... [--label NAME] [--binary PATH] [--output PATH] [--with-ops]\n\
+  abel-hostd deploy plan [--profile minimal|standard|full] [--with-rag] [--with-ops] [--ops-port PORT] [--user|--system] [--workspace-dir DIR] [--label NAME] [--json]\n\
   abel-hostd supervisor status [--state-dir DIR] [--json]\n\
   abel-hostd supervisor stage --bin PATH --version VER [--slot a|b] [--state-dir DIR] [--json]\n\
   abel-hostd supervisor promote --slot a|b --sha256 HEX [--state-dir DIR] [--json]\n\
@@ -232,8 +278,13 @@ COMMANDS:\n\
   --purge-config         Also remove user config during uninstall\n\
   up                     Start single-process boot/pair/run host state machine\n\
   service systemd        Render a Linux systemd unit (default --user scope)\n\
+  deploy plan            Render a read-only selective backend deployment plan\n\
+  --with-ops             Include Mars Ops service dependency (service systemd / deploy plan)\n\
+  --with-rag             Include optional local RAG module (deploy plan)\n\
+  --profile <name>       Preset deploy profile: minimal, standard, or full\n\
+  --ops-port <PORT>      Mars Ops health check port (1024..=65535, default 9100)\n\\
   --state-dir <DIR>      State and identity directory for up/service\n\
-  --workspace-dir <DIR>  Default workspace root for up (overrides ABEL_WORKSPACE_DIR)\n\
+  --workspace-dir <DIR>  Default workspace root for up/service (overrides ABEL_WORKSPACE_DIR)\n\
   --allow-dir <DIR>      Allowed workspace root (repeatable)\n\
   --label <NAME>         Host display label (default hostname)\n\
   --no-qr                Print only the single-line pairing link\n\
@@ -406,6 +457,13 @@ fn parse_service_args(args: &[String]) -> Result<Command, &'static str> {
             service.state_dir = Some(PathBuf::from(value));
             continue;
         }
+        if let Some(value) = take_option_value(args, &mut index, arg, "--workspace-dir")? {
+            if service.workspace_dir.is_some() {
+                return Err("duplicate --workspace-dir");
+            }
+            service.workspace_dir = Some(PathBuf::from(value));
+            continue;
+        }
         if let Some(value) = take_option_value(args, &mut index, arg, "--allow-dir")? {
             service.allow_dirs.push(PathBuf::from(value));
             continue;
@@ -451,10 +509,92 @@ fn parse_service_args(args: &[String]) -> Result<Command, &'static str> {
                 service.scope = SystemdScope::System;
                 index += 1;
             }
+            "--with-ops" => {
+                service.with_ops = true;
+                index += 1;
+            }
             _ => return Err("unrecognized argument"),
         }
     }
     Ok(Command::Service { args: service })
+}
+
+fn parse_ops_port(raw: &str) -> Result<u16, &'static str> {
+    let port: u16 = raw.parse().map_err(|_| "invalid --ops-port value")?;
+    if port < 1024 {
+        return Err("--ops-port must be between 1024 and 65535");
+    }
+    Ok(port)
+}
+
+fn parse_deploy_args(args: &[String]) -> Result<Command, &'static str> {
+    if args.is_empty() || args[0] != "plan" {
+        return Err("deploy requires subcommand 'plan'");
+    }
+    let mut deploy = DeployArgs::default();
+    let mut saw_user = false;
+    let mut saw_system = false;
+    let mut index = 1usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if let Some(value) = take_option_value(args, &mut index, arg, "--profile")? {
+            deploy.profile = DeployProfile::parse(&value)?;
+            continue;
+        }
+        if let Some(value) = take_option_value(args, &mut index, arg, "--ops-port")? {
+            deploy.ops_port = parse_ops_port(&value)?;
+            continue;
+        }
+        if let Some(value) = take_option_value(args, &mut index, arg, "--workspace-dir")? {
+            if deploy.workspace_dir.is_some() {
+                return Err("duplicate --workspace-dir");
+            }
+            deploy.workspace_dir = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = take_option_value(args, &mut index, arg, "--label")? {
+            if deploy.label.is_some() {
+                return Err("duplicate --label");
+            }
+            if value.chars().any(char::is_control) || value.trim().is_empty() {
+                return Err("invalid --label value");
+            }
+            deploy.label = Some(value);
+            continue;
+        }
+        match arg {
+            "--with-rag" => {
+                deploy.with_rag = true;
+                index += 1;
+            }
+            "--with-ops" => {
+                deploy.with_ops = true;
+                index += 1;
+            }
+            "--json" => {
+                deploy.json = true;
+                index += 1;
+            }
+            "--user" => {
+                if saw_system {
+                    return Err("conflicting --user and --system");
+                }
+                saw_user = true;
+                deploy.scope = SystemdScope::User;
+                index += 1;
+            }
+            "--system" => {
+                if saw_user {
+                    return Err("conflicting --user and --system");
+                }
+                saw_system = true;
+                deploy.scope = SystemdScope::System;
+                index += 1;
+            }
+            _ => return Err("unrecognized argument"),
+        }
+    }
+    Ok(Command::Deploy { args: deploy })
 }
 
 fn parse_supervisor_slot(value: &str) -> Result<SupervisorSlot, &'static str> {
@@ -791,6 +931,72 @@ fn parse_uds_bridge_args(args: &[String]) -> Result<Command, &'static str> {
     Ok(Command::UdsHttpBridge { uds, listen })
 }
 
+fn parse_uds_bridge_exec_args(args: &[String]) -> Result<Command, &'static str> {
+    let mut uds: Option<PathBuf> = None;
+    let mut listen: Option<SocketAddr> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--uds" => {
+                if uds.is_some() {
+                    return Err("duplicate --uds");
+                }
+                if index + 1 >= args.len() {
+                    return Err("--uds requires a path");
+                }
+                let value = &args[index + 1];
+                if value.is_empty()
+                    || value.starts_with("--")
+                    || value.chars().any(|ch| ch.is_control())
+                {
+                    return Err("invalid --uds value");
+                }
+                uds = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--listen" => {
+                if listen.is_some() {
+                    return Err("duplicate --listen");
+                }
+                if index + 1 >= args.len() {
+                    return Err("--listen requires an address");
+                }
+                let value = &args[index + 1];
+                let parsed = value
+                    .parse::<SocketAddr>()
+                    .map_err(|_| "invalid --listen address")?;
+                if !parsed.ip().is_loopback() {
+                    return Err("--listen address must be loopback");
+                }
+                if parsed.port() == 0 || parsed.port() == 1 {
+                    return Err("--listen port must be an allocated loopback port (not 0 or 1)");
+                }
+                listen = Some(parsed);
+                index += 2;
+            }
+            "--" => {
+                let rest = &args[index + 1..];
+                let Some(program) = rest.first() else {
+                    return Err("__uds-http-bridge-exec requires a program after --");
+                };
+                if program.is_empty() || program.chars().any(|ch| ch.is_control()) {
+                    return Err("invalid bridge exec program");
+                }
+                let uds = uds.ok_or("__uds-http-bridge-exec requires --uds")?;
+                let listen = listen.ok_or("__uds-http-bridge-exec requires --listen")?;
+                return Ok(Command::UdsHttpBridgeExec {
+                    uds,
+                    listen,
+                    program: program.clone(),
+                    args: rest[1..].to_vec(),
+                });
+            }
+            _ => return Err("unrecognized __uds-http-bridge-exec argument"),
+        }
+    }
+    Err("__uds-http-bridge-exec requires -- <program> [args...]")
+}
+
 #[cfg(feature = "llm-proxy")]
 fn parse_hidden_broker_args(args: &[String]) -> Result<PathBuf, &'static str> {
     let mut broker: Option<PathBuf> = None;
@@ -827,6 +1033,16 @@ fn parse_args(args: &[String]) -> Result<Command, &'static str> {
     if args[0] == "__uds-http-bridge" {
         return parse_uds_bridge_args(&args[1..]);
     }
+    if args[0] == "__uds-http-bridge-exec" {
+        return parse_uds_bridge_exec_args(&args[1..]);
+    }
+    #[cfg(feature = "agent-sandbox")]
+    if args[0] == "__abel-agent" {
+        return match args {
+            [_, prompt] => Ok(Command::AbelAgent { prompt: prompt.clone() }),
+            _ => Err("__abel-agent requires a prompt"),
+        };
+    }
     #[cfg(feature = "llm-proxy")]
     {
         if args[0] == "__hook-gate" {
@@ -858,6 +1074,9 @@ fn parse_args(args: &[String]) -> Result<Command, &'static str> {
     }
     if args[0] == "service" {
         return parse_service_args(&args[1..]);
+    }
+    if args[0] == "deploy" {
+        return parse_deploy_args(&args[1..]);
     }
 
     let mut version = false;
@@ -1276,6 +1495,16 @@ fn execute_service(args: ServiceArgs) -> u8 {
         },
         None => None,
     };
+    let workspace_dir = match args.workspace_dir {
+        Some(path) => match absolute_service_path(&path) {
+            Ok(path) => Some(path.to_string_lossy().into_owned()),
+            Err(message) => {
+                eprintln!("{}: {}", ERR_SERVICE_FAILED, message);
+                return EXIT_SERVICE_FAILED;
+            }
+        },
+        None => None,
+    };
     let mut allow_dirs = Vec::new();
     for dir in args.allow_dirs {
         match absolute_service_path(&dir) {
@@ -1290,8 +1519,10 @@ fn execute_service(args: ServiceArgs) -> u8 {
         scope: args.scope,
         binary: binary.to_string_lossy().into_owned(),
         state_dir,
+        workspace_dir,
         allow_dirs,
         label: args.label,
+        wants_mars_ops: args.with_ops,
     };
     let unit = match render_systemd_unit(&spec) {
         Ok(unit) => unit,
@@ -1398,6 +1629,65 @@ fn execute_uds_http_bridge(uds: PathBuf, listen: SocketAddr) -> u8 {
 fn execute_uds_http_bridge(_uds: PathBuf, _listen: SocketAddr) -> u8 {
     eprintln!(
         "{}: __uds-http-bridge requires a build with llm-proxy",
+        ERR_NOT_IMPLEMENTED
+    );
+    EXIT_NOT_IMPLEMENTED
+}
+
+#[cfg(all(feature = "llm-proxy", unix))]
+fn execute_uds_http_bridge_exec(
+    uds: PathBuf,
+    listen: SocketAddr,
+    program: String,
+    args: Vec<String>,
+) -> u8 {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!(
+                "{}: failed to start UDS bridge runtime",
+                ERR_TRANSPORT_FAILED
+            );
+            return EXIT_TRANSPORT_FAILED;
+        }
+    };
+    let program = std::ffi::OsString::from(program);
+    let child_args: Vec<std::ffi::OsString> = args.into_iter().map(std::ffi::OsString::from).collect();
+    let result = runtime.block_on(async move {
+        tokio::select! {
+            outcome = crate::proxy::uds_bridge::run_uds_http_bridge_exec(
+                &uds,
+                listen,
+                &program,
+                &child_args,
+            ) => outcome,
+            _ = tokio::signal::ctrl_c() => Ok(130),
+        }
+    });
+    match result {
+        Ok(code) => u8::try_from(code).unwrap_or(EXIT_TRANSPORT_FAILED),
+        Err(error) => {
+            eprintln!(
+                "{}: UDS HTTP bridge exec failed: {error}",
+                ERR_TRANSPORT_FAILED
+            );
+            EXIT_TRANSPORT_FAILED
+        }
+    }
+}
+
+#[cfg(not(all(feature = "llm-proxy", unix)))]
+fn execute_uds_http_bridge_exec(
+    _uds: PathBuf,
+    _listen: SocketAddr,
+    _program: String,
+    _args: Vec<String>,
+) -> u8 {
+    eprintln!(
+        "{}: __uds-http-bridge-exec requires a build with llm-proxy",
         ERR_NOT_IMPLEMENTED
     );
     EXIT_NOT_IMPLEMENTED
@@ -1679,6 +1969,38 @@ fn execute_supervisor(_command: SupervisorCommand) -> u8 {
     EXIT_NOT_IMPLEMENTED
 }
 
+fn execute_deploy(args: DeployArgs) -> u8 {
+    let workspace_dir = match args.workspace_dir {
+        Some(path) => match absolute_service_path(&path) {
+            Ok(abs) => Some(abs.to_string_lossy().into_owned()),
+            Err(message) => {
+                eprintln!("{}: {}", ERR_CLI_USAGE, message);
+                return EXIT_CLI_USAGE;
+            }
+        },
+        None => None,
+    };
+    let spec = DeployPlanSpec {
+        profile: args.profile,
+        with_rag: args.with_rag,
+        with_ops: args.with_ops,
+        ops_port: args.ops_port,
+        scope: args.scope,
+        workspace_dir,
+        label: args.label,
+    };
+    match render_deploy_plan(&spec, args.json) {
+        Ok(rendered) => {
+            print!("{rendered}");
+            EXIT_OK
+        }
+        Err(message) => {
+            eprintln!("{}: {}", ERR_CLI_USAGE, message);
+            EXIT_CLI_USAGE
+        }
+    }
+}
+
 pub(crate) fn execute(command: Command) -> u8 {
     match command {
         Command::Help => {
@@ -1734,10 +2056,19 @@ pub(crate) fn execute(command: Command) -> u8 {
         Command::Revoke { target, json } => execute_revoke(target, json),
         Command::Up { options } => execute_up(options),
         Command::Service { args } => execute_service(args),
+        Command::Deploy { args } => execute_deploy(args),
         Command::Supervisor { command } => execute_supervisor(command),
         Command::Run => execute_daemon(false),
         Command::Tunnel => execute_daemon(true),
         Command::UdsHttpBridge { uds, listen } => execute_uds_http_bridge(uds, listen),
+        Command::UdsHttpBridgeExec {
+            uds,
+            listen,
+            program,
+            args,
+        } => execute_uds_http_bridge_exec(uds, listen, program, args),
+        #[cfg(feature = "agent-sandbox")]
+        Command::AbelAgent { prompt } => crate::native_agent::run(&prompt),
         #[cfg(feature = "llm-proxy")]
         Command::HookGate { broker } => crate::broker::mcp_broker::run_hook_gate(&broker),
         #[cfg(feature = "llm-proxy")]
@@ -2307,5 +2638,54 @@ mod tests {
             .expect("wait loop task panicked");
         assert!(stop_flag.load(Ordering::SeqCst));
         assert!(!done_flag.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod deploy_cli_tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|i| i.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_service_with_ops_flag() {
+        let cmd = parse_args(&s(&["service", "systemd", "--user", "--with-ops"])).unwrap();
+        match cmd {
+            Command::Service { args } => {
+                assert_eq!(args.scope, SystemdScope::User);
+                assert!(args.with_ops);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_deploy_plan_and_rejects_invalid_inputs() {
+        let cmd = parse_args(&s(&[
+            "deploy",
+            "plan",
+            "--profile",
+            "standard",
+            "--with-ops",
+            "--ops-port",
+            "9200",
+            "--json",
+        ]))
+        .unwrap();
+        match cmd {
+            Command::Deploy { args } => {
+                assert_eq!(args.profile, DeployProfile::Standard);
+                assert!(args.with_ops);
+                assert!(!args.with_rag);
+                assert_eq!(args.ops_port, 9200);
+                assert!(args.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_args(&s(&["deploy", "apply"])).is_err());
+        assert!(parse_args(&s(&["deploy", "plan", "--profile", "bogus"])).is_err());
+        assert!(parse_args(&s(&["deploy", "plan", "--ops-port", "80"])).is_err());
     }
 }

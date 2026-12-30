@@ -26,7 +26,9 @@ class CoreMemoryAssembler {
             .map { state ->
                 val title = oneLine(state.title).take(60)
                 val checkpoint = oneLine(state.currentCheckpoint).take(120)
-                "[${state.workstreamId}] $title | $checkpoint"
+                val dateTag = PromptTimelineFormatter.formatDateTag(state.updatedAtMs)
+                if (dateTag.isNotEmpty()) "[${state.workstreamId}] $title ($dateTag) | $checkpoint"
+                else "[${state.workstreamId}] $title | $checkpoint"
             }
             .joinToString("\n")
             .take(MAX_NAV_CHARS)
@@ -49,14 +51,20 @@ class CoreMemoryAssembler {
         domainLessons: String,
         namespaceNotes: String,
         charBudget: Int = DEFAULT_RESUME_BUDGET,
+        spaceChecklistSummary: String = "",
     ): String {
         if (charBudget <= 0) return ""
         val lessons = sanitizeText(domainLessons).lines().map(::oneLine)
             .filter(String::isNotBlank).take(MAX_RESUME_LESSONS)
         val notes = sanitizeText(namespaceNotes).lines().map(::oneLine)
             .filter(String::isNotBlank).take(MAX_RESUME_NOTES)
+        val spaceBoard = sanitizeText(spaceChecklistSummary)
+            .take(MAX_SPACE_BOARD_CHARS)
+            .trim()
+        val dateTag = PromptTimelineFormatter.formatDateTag(workstream.updatedAtMs)
+        val updatedSuffix = if (dateTag.isNotEmpty()) " | 更新于 $dateTag" else ""
         val text = buildString {
-            appendLine("[工作流续接] ${workstream.workstreamId} | ${oneLine(workstream.title)} | ${workstream.status.name}")
+            appendLine("[工作流续接] ${workstream.workstreamId} | ${oneLine(workstream.title)} | ${workstream.status.name}$updatedSuffix")
             appendLine("目标：${oneLine(workstream.goalSummary)}")
             appendLine("当前坐标：${oneLine(workstream.currentCheckpoint)}")
             appendLine("下一步：${oneLine(workstream.nextAction)}")
@@ -68,6 +76,10 @@ class CoreMemoryAssembler {
             if (notes.isNotEmpty()) {
                 appendLine("命名空间笔记（${workstream.memoryNamespace}）：")
                 notes.forEach { appendLine("- $it") }
+            }
+            if (spaceBoard.isNotEmpty()) {
+                appendLine("空间看板：")
+                appendLine(spaceBoard)
             }
         }.trimEnd()
         return text.take(charBudget.coerceAtLeast(0))
@@ -161,6 +173,7 @@ class CoreMemoryAssembler {
         const val MAX_NAV_WORKSTREAMS = 3
         const val MAX_RESUME_LESSONS = 5
         const val MAX_RESUME_NOTES = 4
+        const val MAX_SPACE_BOARD_CHARS = 500
         private const val FAMILY_DICTIONARY_TOKEN = "soul_family_dictionary"
     }
 }

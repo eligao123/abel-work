@@ -122,7 +122,7 @@ internal object MarsLegacyPanelStyler {
             is GradientDrawable -> if (background.color?.defaultColor?.let(MarsColorMath::alpha) == 255) {
                 (background.mutate() as GradientDrawable).apply {
                     setColor(palette.surfaceElevated)
-                    setStroke(strokePx(view.context, 0.85f), palette.borderSubtle)
+                    setStroke(strokePx(view.context, 0.85f), palette.border)
                 }
             }
             is ColorDrawable -> if (MarsColorMath.alpha(background.color) == 255) {
@@ -187,9 +187,8 @@ internal object MarsLegacyPanelStyler {
 
     fun styleDialog(dialog: AlertDialog, palette: MarsPalette) {
         val decor = dialog.window?.decorView ?: return
-        val colors = palette.dropdownColors()
         dialog.window?.setBackgroundDrawable(
-            InsetDrawable(rounded(decor.context, palette.surfaceElevated, colors.fieldBorder, 16), decor.context.dp(12)),
+            InsetDrawable(rounded(decor.context, palette.surfaceElevated, palette.border, 18, strokeWidthDp = 1f), decor.context.dp(12)),
         )
         decor.findViewById<TextView>(android.R.id.message)?.let { mark(it, Role.SECONDARY_TEXT) }
         for (which in listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL)) {
@@ -317,19 +316,16 @@ internal class MarsThemedSpinnerAdapter<T>(
             ellipsize = TextUtils.TruncateAt.END
             minHeight = context.dp(52)
             setPaddingRelative(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
-            val fill = when {
-                selected -> colors.selectedFill
-                popup -> colors.popupSurface
-                else -> colors.fieldSurface
+            background = when {
+                selected -> MarsLegacyPanelStyler.ripple(
+                    palette,
+                    MarsLegacyPanelStyler.rounded(context, colors.selectedFill, colors.selectedBorder, 10),
+                )
+                popup -> MarsLegacyPanelStyler.ripple(palette, null)
+                else -> MarsLegacyPanelStyler.ripple(
+                    palette,
+                    MarsLegacyPanelStyler.rounded(context, colors.fieldSurface, colors.fieldBorder, 10),
+                )
             }
-            val stroke = when {
-                selected -> colors.selectedBorder
-                popup -> colors.rowDivider
-                else -> colors.fieldBorder
-            }
-            background = MarsLegacyPanelStyler.ripple(
-                palette,
-                MarsLegacyPanelStyler.rounded(context, fill, stroke, 10),
-            )
         }
 }

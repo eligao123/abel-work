@@ -95,6 +95,7 @@ class Mode1AccessibilityObserverTest {
         ) { source, children -> source.node.copy(children = children) }
 
         assertTrue(captured.coverageIncomplete)
+        assertTrue(captured.timedOut)
         assertTrue(captured.root.children.isEmpty())
     }
 
@@ -113,7 +114,52 @@ class Mode1AccessibilityObserverTest {
         }
 
         assertTrue(captured.coverageIncomplete)
+        assertFalse(captured.timedOut)
         assertEquals(listOf("survives"), captured.root.children.map { it.text })
+    }
+
+    @Test fun meituanCanReadADeepTreeInOnePassWithinItsOwnBudget() {
+        val root = Source(Node(), listOf(Source(Node(text = "搜索")), Source(Node(text = "提交订单"))))
+        fun read(packageName: String, teaching: Boolean): CapturedAccessibilityTree {
+            var elapsed = 0L
+            return captureAccessibilityTree(
+                root = root,
+                childCount = { it.children.size },
+                getChild = { source, index -> source.children[index] },
+                nativeNodes = IdentityHashMap(),
+                hasAdditionalSemantics = Source::additionalSemantics,
+                maxDurationMillis = accessibilityTreeCaptureBudgetMillis(packageName, teaching),
+                nowNanos = { elapsed.also { elapsed += 420_000_000L } },
+            ) { source, children -> source.node.copy(children = children) }
+        }
+
+        assertTrue(read("org.example", teaching = false).timedOut)
+        assertTrue(read("com.sankuai.meituan", teaching = true).timedOut)
+        val complete = read("com.sankuai.meituan", teaching = false)
+        assertFalse(complete.coverageIncomplete)
+        assertEquals(listOf("搜索", "提交订单"), complete.root.children.map { it.text })
+    }
+
+    @Test fun onlyPossibleDecorationsNeedTheAdditionalSemanticsRead() {
+        val ordinary = Source(Node(text = "搜索"))
+        val decoration = Source(Node())
+        val nativeControl = Source(Node(), additionalSemantics = true)
+        val root = Source(Node(), listOf(ordinary, decoration, nativeControl))
+        val semanticsReads = mutableListOf<Source>()
+        val captured = captureAccessibilityTree(
+            root = root,
+            childCount = { it.children.size },
+            getChild = { source, index -> source.children[index] },
+            nativeNodes = IdentityHashMap(),
+            hasAdditionalSemantics = {
+                semanticsReads += it
+                it.additionalSemantics
+            },
+        ) { source, children -> source.node.copy(children = children) }
+
+        assertFalse(captured.coverageIncomplete)
+        assertEquals(listOf(decoration, nativeControl), semanticsReads)
+        assertEquals(listOf(ordinary.node, nativeControl.node), captured.root.children)
     }
 
     @Test fun anActivePermissionWindowTakesPrecedenceEvenBeforeItsChildrenAppear() {

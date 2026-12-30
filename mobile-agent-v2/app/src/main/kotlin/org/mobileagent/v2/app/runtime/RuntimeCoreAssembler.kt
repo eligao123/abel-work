@@ -49,11 +49,14 @@ import org.mobileagent.v2.app.chat.ChatRole
 import org.mobileagent.v2.app.cognitive.AutonomousMemoryTools
 import org.mobileagent.v2.app.cognitive.CognitivePruningFlags
 import org.mobileagent.v2.app.cognitive.ProgressiveSkillTools
+import org.mobileagent.v2.app.cognitive.V36ModuleChatTools
 import org.mobileagent.v2.app.core.RuntimeSecurityTooling
 import org.mobileagent.v2.app.core.RuntimeServiceRegistry
 import org.mobileagent.v2.app.feedback.FeedbackRuntime
 import org.mobileagent.v2.app.location.AndroidUserLocationProvider
 import org.mobileagent.v2.app.location.UserLocationProvider
+import org.mobileagent.v2.app.managed.ManagedPhonePrefsStore
+import org.mobileagent.v2.app.managed.ManagedPhoneStore
 import org.mobileagent.v2.app.memory.AgentLessonStore
 import org.mobileagent.v2.app.model.LocalModelPackageManager
 import org.mobileagent.v2.app.memory.MemoryRuntimeModule
@@ -67,7 +70,17 @@ import org.mobileagent.v2.app.office.OfficeMeetingRuntime
 import org.mobileagent.v2.app.orchestration.guiRouteRejection
 import org.mobileagent.v2.app.order.OrderAuditLedger
 import org.mobileagent.v2.app.quant.GoldenParityExpected
+import org.mobileagent.v2.app.proactive.AndroidJobSchedulerProactiveDriver
+import org.mobileagent.v2.app.proactive.ProactiveAlertNotifier
+import org.mobileagent.v2.app.proactive.ProactiveWatcherScheduler
+import org.mobileagent.v2.app.fastbrain.AndroidPhoneCapabilityLauncher
+import org.mobileagent.v2.app.fastbrain.AndroidPhoneCapabilityProbe
+import org.mobileagent.v2.app.fastbrain.PhoneCapabilityChatTools
+import org.mobileagent.v2.app.video.AndroidNativeVideoRenderer
+import org.mobileagent.v2.app.video.VideoGalleryExporter
+import org.mobileagent.v2.app.video.VideoStudioChatTools
 import org.mobileagent.v2.app.remote.tunnel.AbelHostCapabilityBridge
+import org.mobileagent.v2.app.remote.tunnel.AbelHostWatcherBridge
 import org.mobileagent.v2.app.research.WebResearchContext
 import org.mobileagent.v2.app.research.WebResearchJobs
 import org.mobileagent.v2.app.screen.ScreenRiskRuntime
@@ -120,7 +133,11 @@ internal class RuntimeCoreAssembler(
 
     val assistantJobs = ConcurrentHashMap<String, ChatMessage>()
     val timelineRetries = TimelineRetryAttempts()
+    val sessionVisualCache = org.mobileagent.v2.app.chat.SessionVisualContextCache()
     val embeddedNode = lazy { DefaultEmbeddedNodeClient(appContext.filesDir) }
+    private val managedPhoneToolStore: Lazy<ManagedPhoneStore> = lazy { ManagedPhoneStore.open(appContext) }
+    private val hostAgentChatGateway: Lazy<V36ModuleChatTools.HostAgentChatGateway> =
+        lazy { V36ModuleChatTools.AppHostAgentChatGateway(appContext) }
     val webResearchJobs = WebResearchJobs(::notifyTimelineChanged, ::releaseEmbeddedNodeIfIdle)
 
     val activeTaskSteering: ActiveTaskSteering by lazy {
@@ -249,6 +266,18 @@ internal class RuntimeCoreAssembler(
     }
     val knowledgeBase get() = memoryRuntime.knowledgeBase
     val soulDocument get() = memoryRuntime.soulDocument
+
+    private val proactiveWatcherSchedulerLazy = lazy {
+        ProactiveWatcherScheduler(
+            engine = memoryRuntime.proactiveWatcherEngine,
+            hostAlertSyncer = {
+                AbelHostWatcherBridge.syncHostAlertsIfConnected(memoryRuntime.proactiveWatcherEngine)
+            },
+            systemJobDriver = AndroidJobSchedulerProactiveDriver(appContext),
+        )
+    }
+    internal val proactiveWatcherScheduler: ProactiveWatcherScheduler
+        get() = proactiveWatcherSchedulerLazy.value
 
     internal val officeRuntime: OfficeMeetingRuntime by lazy {
         OfficeMeetingRuntime(
@@ -646,7 +675,20 @@ internal class RuntimeCoreAssembler(
         executorOwner.registerShutdownHook {
             if (trajectoryFeedbackExecutorLazy.isInitialized()) runCatching { trajectoryFeedbackExecutorLazy.value.shutdownNow() }
             if (trajectoryMaintenanceLazy.isInitialized()) runCatching { trajectoryMaintenanceLazy.value.shutdownNow() }
+            if (proactiveWatcherSchedulerLazy.isInitialized()) runCatching { proactiveWatcherSchedulerLazy.value.stop() }
         }
+        memoryRuntime.proactiveWatcherEngine.setOnAlertEmitted { alert ->
+            taskHandler.post {
+                runCatching { ProactiveAlertNotifier(appContext).notifyAlert(alert) }
+            }
+        }
+        memoryRuntime.proactiveWatcherEngine.setHostWatcherSyncer {
+            AbelHostWatcherBridge.syncHostAlertsIfConnected(memoryRuntime.proactiveWatcherEngine)
+        }
+        memoryRuntime.proactiveWatcherStore.setOnWatchersChangedListener {
+            proactiveWatcherScheduler.syncSystemJob()
+        }
+        proactiveWatcherScheduler.start()
         val progressiveCapabilities = VariantCapabilityProvider {
             RuntimeCapabilitySnapshot(
                 remoteNodeOnline = !elderCare && featureProvider().remoteConnection() != null,
@@ -685,6 +727,149 @@ internal class RuntimeCoreAssembler(
                     .getOrDefault("")
             },
             emergencyStopBus = EmergencyStopBus.GLOBAL,
+        )
+        V36ModuleChatTools.registerAll(
+            registry = serviceRegistry.chatToolRegistry,
+            proactiveWatcherStore = memoryRuntime.proactiveWatcherStore,
+            spaceChecklistStore = memoryRuntime.spaceChecklistStore,
+            hostAgentGateway = hostAgentChatGateway.value,
+            managedPhoneConfigProvider = { ManagedPhonePrefsStore.load(appContext) },
+            managedPhoneStoreProvider = { managedPhoneToolStore.value },
+            emergencyStopBus = EmergencyStopBus.GLOBAL,
+            elderCareProvider = { elderCare },
+            onHostAgentProposed = { sid, proposal ->
+                taskHandler.post {
+                    mode1.activity?.takeUnless { it.isDestroyed }?.presentHostAgentProposalInChat(sid, proposal)
+                }
+            },
+        )
+        val videoOutputDir = VideoGalleryExporter.managedOutputDir(appContext)
+        val videoAssetsDir = org.mobileagent.v2.app.video.VideoAssetRepository.managedAssetsDir(videoOutputDir)
+        memoryRuntime.videoStudioStore.configureManagedDir(videoOutputDir)
+        memoryRuntime.videoAssetRepository.configureAssetsDir(videoAssetsDir)
+        val videoCloudConfigProvider: () -> org.mobileagent.v2.app.video.VideoCloudEndpointConfig? = {
+            val loaded = runCatching { serviceRegistry.config.load() }.getOrNull()
+            val key = loaded?.apiKey?.trim().orEmpty()
+            val url = loaded?.baseUrl?.trim().orEmpty()
+            if (loaded != null && key.isNotEmpty() && url.isNotEmpty()) {
+                org.mobileagent.v2.app.video.VideoCloudEndpointConfig(baseUrl = url, apiKey = key)
+            } else null
+        }
+        val videoNarrationSynth = org.mobileagent.v2.app.video.CompositeNarrationSynthesizer(
+            cloudTts = org.mobileagent.v2.app.video.ByokCloudTtsSynthesizer(videoCloudConfigProvider),
+            localTts = org.mobileagent.v2.app.video.AndroidTtsNarrationSynthesizer(appContext, EmergencyStopBus.GLOBAL),
+            neuralLocalTts = org.mobileagent.v2.app.video.SherpaNeuralTtsSynthesizer(appContext, EmergencyStopBus.GLOBAL),
+        )
+        val videoImageGen = org.mobileagent.v2.app.video.ByokHttpSlideImageGenerator(videoCloudConfigProvider)
+        val videoPreviewFrameSampler = org.mobileagent.v2.app.video.AndroidOffscreenSlideFrameSampler(
+            appContext,
+            EmergencyStopBus.GLOBAL,
+        )
+        val videoVisionPhysicsCritic = org.mobileagent.v2.app.video.ByokHttpVisionPhysicsCritic(
+            configProvider = {
+                val loaded = runCatching { serviceRegistry.config.load() }.getOrNull()
+                    ?: return@ByokHttpVisionPhysicsCritic null
+                val key = loaded.apiKey?.trim().orEmpty()
+                val url = loaded.baseUrl?.trim().orEmpty()
+                val primaryModel = loaded.primaryModel.trim().ifEmpty { loaded.model.trim() }
+                if (key.isNotEmpty() && url.isNotEmpty() && primaryModel.isNotEmpty()) {
+                    // imageModel slot carries the configured primary multimodal chat model for the critic.
+                    org.mobileagent.v2.app.video.VideoCloudEndpointConfig(
+                        baseUrl = url,
+                        apiKey = key,
+                        imageModel = primaryModel,
+                    )
+                } else null
+            },
+        )
+        val cloudVideoClient = org.mobileagent.v2.app.video.MultiDialectCloudVideoClient(
+            configProvider = {
+                val loaded = runCatching { serviceRegistry.config.load() }.getOrNull() ?: return@MultiDialectCloudVideoClient null
+                org.mobileagent.v2.app.video.VideoCloudProviderConfig.fromSettings(
+                    presetRaw = loaded.videoCloudPreset,
+                    baseUrl = loaded.videoCloudBaseUrl,
+                    model = loaded.videoCloudModel,
+                    mainApiKey = loaded.apiKey,
+                    videoApiKey = loaded.videoCloudApiKey,
+                    reuseMainApiKey = loaded.videoCloudReuseMainKey,
+                )
+            },
+            emergencyStopCheck = EmergencyStopBus.GLOBAL::isKilled,
+        )
+        val cloudVideoRegistry = object : org.mobileagent.v2.app.video.CloudVideoProviderRegistry {
+            override fun resolveDefault(): org.mobileagent.v2.app.video.CloudVideoProvider? {
+                val loaded = runCatching { serviceRegistry.config.load() }.getOrNull() ?: return null
+                val preset = org.mobileagent.v2.app.video.CloudVideoPreset.parse(loaded.videoCloudPreset)
+                return if (preset == org.mobileagent.v2.app.video.CloudVideoPreset.LOCAL_ONLY) null else cloudVideoClient
+            }
+        }
+        VideoStudioChatTools.registerAll(
+            registry = serviceRegistry.chatToolRegistry,
+            store = memoryRuntime.videoStudioStore,
+            outputDir = videoOutputDir,
+            renderer = AndroidNativeVideoRenderer(
+                context = appContext,
+                emergencyStopBus = EmergencyStopBus.GLOBAL,
+                narrationSynthesizer = videoNarrationSynth,
+                assetResolver = memoryRuntime.videoAssetRepository::resolveAssetPath,
+                slideImageGenerator = videoImageGen,
+                assetMetadataResolver = memoryRuntime.videoAssetRepository::get,
+                cloudVideoClient = cloudVideoClient,
+            ),
+            assetRepository = memoryRuntime.videoAssetRepository,
+            allowedImageRoots = listOf(appContext.filesDir, appContext.cacheDir),
+            cloudRegistry = cloudVideoRegistry,
+            emergencyStopBus = EmergencyStopBus.GLOBAL,
+            elderCareProvider = { elderCare },
+            onVideoDelivered = { sid, payload ->
+                if (!sid.isNullOrBlank()) {
+                    runCatching {
+                        serviceRegistry.chatHistory.appendMessage(
+                            sessionId = sid,
+                            role = ChatRole.ASSISTANT,
+                            kind = org.mobileagent.v2.app.chat.ChatMessageKind.VIDEO_DELIVERY_CARD,
+                            content = payload.title,
+                            cardJson = payload.encode(),
+                        )
+                        taskHandler.post { notifyTimelineChanged(sid) }
+                    }
+                }
+            },
+            frameSampler = videoPreviewFrameSampler,
+            visionCritic = videoVisionPhysicsCritic,
+        )
+        org.mobileagent.v2.app.chat.tool.ChatImageGenerationTool.register(
+            registry = serviceRegistry.chatToolRegistry,
+            generator = videoImageGen,
+            outputDir = File(appContext.filesDir, "generated_images"),
+            referencePhotoProvider = { sid ->
+                sid?.let { sessionVisualCache.peekLatest(it, System.currentTimeMillis()) }
+            },
+            thumbnailEncoder = org.mobileagent.v2.app.chat.ChatImageAttachment::encodeThumbnailJpeg,
+            emergencyStopBus = EmergencyStopBus.GLOBAL,
+            elderCareProvider = { elderCare },
+            onImageGenerated = { sid, img, _ ->
+                if (!sid.isNullOrBlank()) {
+                    sessionVisualCache.record(sid, img, System.currentTimeMillis())
+                    runCatching {
+                        serviceRegistry.chatHistory.appendMessage(
+                            sessionId = sid,
+                            role = ChatRole.ASSISTANT,
+                            kind = ChatMessageKind.TEXT,
+                            content = "已生成图片：${img.name}",
+                            cardJson = org.mobileagent.v2.app.chat.ChatAttachmentPreview.from(img).encode(),
+                        )
+                        taskHandler.post { notifyTimelineChanged(sid) }
+                    }
+                }
+            },
+        )
+        PhoneCapabilityChatTools.registerAll(
+            registry = serviceRegistry.chatToolRegistry,
+            probe = AndroidPhoneCapabilityProbe(appContext),
+            launcher = AndroidPhoneCapabilityLauncher(appContext),
+            emergencyStopBus = EmergencyStopBus.GLOBAL,
+            elderCareProvider = { elderCare },
         )
         val memorySearchHandler = MemorySearchToolHandler(
             indexService = memoryRuntime.memoryRagIndexService,

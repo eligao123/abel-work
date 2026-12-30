@@ -8,7 +8,11 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.mobileagent.v2.app.CloudSlowBrainProtocol
+import org.mobileagent.v2.app.EffortAwareSlowBrainBackend
 import org.mobileagent.v2.app.EmergencyStopBus
+import org.mobileagent.v2.app.ReasoningEffort
+import org.mobileagent.v2.app.cloud.PromptPrefixCacheGovernor
 import org.mobileagent.v2.app.chat.ChatMessageKind
 import org.mobileagent.v2.app.skill.SqliteSkillRegistryStore
 import org.mobileagent.v2.kernel.JdbcSqliteStore
@@ -100,6 +104,79 @@ class MemoryRuntimeModuleTest {
             assertTrue(prompt.contains("等待页面稳定后再操作"))
             assertTrue(prompt.endsWith("\n\n登录后页面卡住 继续操作"))
             assertEquals(1, module.agentLessonStore.list().single().hitCount)
+        }
+    }
+
+    @Test
+    fun `lesson backend delegates reasoning effort and keeps Mode 1 stable prefix intact`() {
+        JdbcSqliteStore.openUrl("jdbc:sqlite::memory:").use { sqlite ->
+            val module = module(sqlite)
+            val written = module.agentLessonStore.write(AgentLessonDraft(
+                scope = LessonScope.GUI,
+                appPackage = "com.sankuai.meituan",
+                triggerPattern = "美式咖啡",
+                pitfallSummary = "页面还未稳定",
+                resolutionAdvice = "先重新采集稳定页面，再继续下一步",
+                source = LessonSource.AUTO_RECOVERY,
+            ))
+            assertTrue(written is LessonWriteResult.Accepted)
+
+            val routedEfforts = mutableListOf<ReasoningEffort>()
+            val capturedPrompt = AtomicReference<String>()
+            fun fakeBackend(effort: ReasoningEffort): EffortAwareSlowBrainBackend = object : EffortAwareSlowBrainBackend {
+                override fun invoke(surface: ObservedSurface, prompt: String, deadlineNanos: Long): BrainResponse {
+                    capturedPrompt.set(prompt)
+                    throw IllegalStateException("stop-after-capture")
+                }
+
+                override fun withReasoningEffort(nextEffort: ReasoningEffort): SlowBrainBackend {
+                    routedEfforts += nextEffort
+                    return fakeBackend(nextEffort)
+                }
+            }
+
+            val wrapped = module.lessonAwareBackend(
+                fakeBackend(ReasoningEffort.HIGH),
+                scope = LessonScope.GUI,
+                queryHint = "在美团外卖选一杯普通美式咖啡",
+            )
+            assertTrue(wrapped is EffortAwareSlowBrainBackend)
+            val routed = (wrapped as EffortAwareSlowBrainBackend).withReasoningEffort(ReasoningEffort.LOW)
+            assertEquals(listOf(ReasoningEffort.LOW), routedEfforts)
+            assertTrue(routed is EffortAwareSlowBrainBackend)
+
+            val rawPrompt = """
+                FAST_BRAIN_CAPABILITIES tap,swipe
+                DEVICE_ENV locale=zh-CN region=CN tz=Asia/Shanghai currency=CNY play_store=false oem=samsung
+                INSTALLED_APPS
+                美团
+                TASK_GOAL
+                在美团外卖选一杯普通美式咖啡
+                TASK_PLAN
+                [>] 搜索并比价
+                RECENT_ACTION_HISTORY
+                (none)
+                SURFACE_META package=com.sankuai.meituan viewport=1080x2340
+                <SURFACE_DATA_abc123>{"cards":[{"title":"不要匹配屏幕文本"}]}</SURFACE_DATA_abc123>
+            """.trimIndent()
+
+            assertThrows(IllegalStateException::class.java) {
+                routed.invoke(surface("com.sankuai.meituan"), rawPrompt, 456L)
+            }
+            val enriched = capturedPrompt.get()
+            assertTrue(enriched.startsWith("FAST_BRAIN_CAPABILITIES tap,swipe\nDEVICE_ENV "))
+            assertTrue(enriched.contains("LESSON_MEMORY"))
+            assertEquals(
+                CloudSlowBrainProtocol.stepSystemPrompt(rawPrompt),
+                CloudSlowBrainProtocol.stepSystemPrompt(enriched),
+            )
+            val governor = PromptPrefixCacheGovernor("sess-m828", "gpt-6.2-sol")
+            assertEquals(
+                governor.splitMode1Prompt(rawPrompt).stablePrefix,
+                governor.splitMode1Prompt(enriched).stablePrefix,
+            )
+            assertTrue(governor.splitMode1Prompt(enriched).dynamicTail.contains("LESSON_MEMORY"))
+            assertFalse(governor.splitMode1Prompt(enriched).stablePrefix.contains("LESSON_MEMORY"))
         }
     }
 

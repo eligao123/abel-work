@@ -63,7 +63,11 @@ class B4IntegrationTest {
             assertFalse(destination.isAvailable(defaults))
             assertTrue(destination in MainTab.drawerTabs(developer))
         }
-        assertEquals(listOf("选择图片", "选择文件"), ChatAttachmentPicker.entries.map { it.label })
+        assertEquals(listOf("拍照", "选择图片", "选择文件"), ChatAttachmentPicker.entries.map { it.label })
+        assertTrue(ChatAttachmentPicker.CAMERA.accepts("photo.jpg"))
+        val camName = ChatAttachmentPicker.buildCameraFilename(nowMs = 1_700_000_000_000L, randomLetters = "abCD")
+        assertTrue(Regex("^photo-[a-z]{4}-\\d{4}\\.jpg$").matches(camName), camName)
+        assertEquals(camName, org.mobileagent.v2.kernel.SensitiveTextRedactor.redact(camName))
         assertTrue(ChatAttachmentPicker.IMAGE.accepts("image.JPG"))
         assertTrue(ChatAttachmentPicker.FILE.accepts("data.csv"))
         assertTrue(ChatAttachmentPicker.FILE.accepts("document.pdf"))

@@ -11,6 +11,7 @@ import org.mobileagent.v2.spi.ObservedSurface
 import org.mobileagent.v2.spi.PrunedNode
 import org.mobileagent.v2.spi.WindowSecurityState
 import java.text.Normalizer
+import java.util.Locale
 
 object WorldLedgerSanitizer {
     const val PROTECTED_AUTH_SURFACE = "[PROTECTED_AUTH_SURFACE]"
@@ -18,6 +19,8 @@ object WorldLedgerSanitizer {
     private const val UI_LIMIT = 2_048
     private val entryIdFormat =
         Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    private val standardUuidFormat =
+        Regex("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
     private val fingerprintFormat = Regex("[0-9a-f]{32,128}")
     private val operationalCode = Regex("[A-Z][A-Z_0-9]{0,63}")
     private val packageFormat = Regex("[a-zA-Z_][a-zA-Z0-9_]*(?:\\.[a-zA-Z_][a-zA-Z0-9_]*)*")
@@ -140,8 +143,8 @@ object WorldLedgerSanitizer {
         return record.copy(
             contentHash = "",
             prevEntryHash = "",
-            sessionId = clean(record.sessionId, 120).orEmpty(),
-            taskId = clean(record.taskId, 120).orEmpty(),
+            sessionId = cleanIdentifier(record.sessionId, 120).orEmpty(),
+            taskId = cleanIdentifier(record.taskId, 120).orEmpty(),
             taskPlan = plan.copy(
                 planGoalSummary = clean(plan.planGoalSummary, 256).takeIf { keepText && actionKind != "TYPE_TEXT" },
                 activeStepTitle = clean(plan.activeStepTitle, 128).takeIf { keepText && actionKind != "TYPE_TEXT" },
@@ -155,7 +158,7 @@ object WorldLedgerSanitizer {
             beforeRawBytes = record.beforeRawBytes.takeUnless { beforeProtected },
             beforeDehydratedBytes = record.beforeDehydratedBytes.takeUnless { beforeProtected },
             beforeUiSummary = summary(record.beforeUiSummary, beforeProtected, tainted),
-            actionId = clean(record.actionId, 120),
+            actionId = cleanIdentifier(record.actionId, 120),
             actionKind = actionKind,
             actionTargetSummary = when {
                 !keepText -> null
@@ -197,6 +200,18 @@ object WorldLedgerSanitizer {
 
     private fun fingerprint(value: String?): String? =
         value?.takeIf(fingerprintFormat::matches) ?: clean(value, 120)
+
+    /**
+     * Identifiers such as session/task/action IDs are frequently standard UUIDs whose digit groups
+     * look like phone/card numbers to [internationalPhoneOrCard]. A strict UUID is returned as-is
+     * (lowercased); anything else still goes through the full [clean] redaction pipeline.
+     */
+    fun cleanIdentifier(value: String?, limit: Int): String? {
+        if (value == null) return null
+        val trimmed = Normalizer.normalize(value, Normalizer.Form.NFKC).replace(invisible, "").trim()
+        if (standardUuidFormat.matches(trimmed)) return trimmed.lowercase(Locale.ROOT)
+        return clean(value, limit)
+    }
 
     private fun clean(value: String?, limit: Int): String? {
         if (value == null) return null

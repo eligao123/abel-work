@@ -59,6 +59,19 @@ internal object ChatImageAttachment {
         }
     }
 
+    fun encodeThumbnailJpeg(jpegBytes: ByteArray): ByteArray = runCatching {
+        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(jpegBytes)) { decoder, info, _ ->
+            val size = ChatAttachmentCodec.scaledImageSize(info.size.width, info.size.height, THUMBNAIL_EDGE)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.setTargetSize(size.width, size.height)
+        }
+        try {
+            encodeJpeg(bitmap)
+        } finally {
+            bitmap.recycle()
+        }
+    }.getOrDefault(ByteArray(0))
+
     private fun encodeJpeg(bitmap: Bitmap): ByteArray {
         val output = ByteArrayOutputStream()
         check(bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)) { "图片压缩失败。" }

@@ -9,9 +9,12 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 import org.mobileagent.v2.app.memory.AgentLesson
 import org.mobileagent.v2.app.memory.LessonScope
+import org.mobileagent.v2.app.memory.SpaceProgress
 import org.mobileagent.v2.app.memory.WorkstreamDraft
 import org.mobileagent.v2.app.memory.WorkstreamState
 import org.mobileagent.v2.app.memory.WorkstreamStatus
@@ -23,12 +26,17 @@ import org.mobileagent.v2.app.ui.widget.MarsDrawables
 
 internal interface MemoryHubWorkstreamCallbacks {
     fun onSaveWorkstream(draft: WorkstreamDraft)
+    fun onSaveWorkstream(draft: WorkstreamDraft, template: SpaceTemplate?) {
+        onSaveWorkstream(draft)
+    }
     fun onResumeWorkstream(state: WorkstreamState)
     fun onTogglePinWorkstream(state: WorkstreamState)
     fun onHandoffWorkstream(state: WorkstreamState)
+    fun onOpenSpaceBoard(state: WorkstreamState) = Unit
     fun onDeleteWorkstream(state: WorkstreamState)
     fun onDeleteLesson(lessonId: String)
     fun onClearLessons()
+    fun progressForWorkstream(workstreamId: String): SpaceProgress = SpaceProgress.EMPTY
 }
 
 internal object MemoryHubWidgets {
@@ -60,13 +68,14 @@ internal object MemoryHubWidgets {
         textSize = 14f
         minWidth = dp(context, 48)
         minHeight = dp(context, 48)
+        minimumHeight = dp(context, 48)
         gravity = Gravity.CENTER
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         setPadding(dp(context, 12), 0, dp(context, 12), 0)
         setTextColor(if (selected) palette.inkPrimary else palette.textPrimary)
         val fill = if (selected) palette.primaryActionFill else palette.surfaceContainer
-        background = MarsDrawables.matteCapsule(context, fill, palette.borderSubtle, 0.85f)
+        background = MarsDrawables.matteCapsule(context, fill, palette.border, 0.85f)
         setOnClickListener { onClick() }
     }
 
@@ -85,8 +94,13 @@ internal object MemoryHubWidgets {
             }
             setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8))
             background = MarsDrawables.roundedRect(
-                context, palette.surfaceInput, palette.borderSubtle, MarsShape.TABLE_RADIUS_DP,
+                context, palette.surfaceInput, palette.border, MarsShape.TABLE_RADIUS_DP,
             )
+            val minPx = dp(context, 48)
+            minHeight = minPx
+            minimumHeight = minPx
+            minimumWidth = minPx
+            includeFontPadding = false
         }
 
     fun cardBackground(context: Context, palette: MarsPalette): android.graphics.drawable.GradientDrawable {
@@ -121,14 +135,17 @@ internal class MemoryHubWorkstreamPane(
     }
     private val goalInput = MemoryHubWidgets.editText(context, palette, "目标摘要（可选）")
     private val constraintsInput = MemoryHubWidgets.editText(context, palette, "硬性约束（可选）", multiline = true)
-    private val namespaceInput = MemoryHubWidgets.editText(context, palette, "记忆命名空间（默认 ns_general）")
+    private val namespaceInput = MemoryHubWidgets.editText(context, palette, "分组名称（留空默认通用）")
     private val advancedToggle = MemoryHubWidgets.button(context, palette, "高级约束（可选）") {
         advancedHost.visibility = if (advancedHost.visibility == View.GONE) View.VISIBLE else View.GONE
     }
-    private val saveButton = MemoryHubWidgets.button(context, palette, "保存任务") { submitEditor() }
+    private val saveButton = MemoryHubWidgets.button(context, palette, "保存空间") { submitEditor() }
     private val cancelButton = MemoryHubWidgets.button(context, palette, "取消") {
         editorHost.visibility = View.GONE
     }
+    private val templateHost = LinearLayout(context).apply { orientation = VERTICAL }
+    private val templateButtons = linkedMapOf<SpaceTemplate, TextView>()
+    private var selectedTemplate: SpaceTemplate = SpaceTemplate.CUSTOM
     private var editing: WorkstreamState? = null
 
     init {
@@ -138,14 +155,41 @@ internal class MemoryHubWorkstreamPane(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(
-                MemoryHubWidgets.label(context, palette, if (elderCare) "任务清单" else "当前任务", 16f, bold = true),
+                MemoryHubWidgets.label(context, palette, if (elderCare) "空间清单" else "当前空间", 16f, bold = true),
                 LayoutParams(0, -2, 1f),
             )
-            addView(MemoryHubWidgets.button(context, palette, "新建任务") { openEditor(null) })
+            addView(MemoryHubWidgets.button(context, palette, "新建空间") { openEditor(null) })
         }
         addView(header, LayoutParams(-1, -2))
         addView(listHost, LayoutParams(-1, -2))
-        editorHost.addView(MemoryHubWidgets.label(context, palette, "任务标题", 13f))
+        val templateRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+        SpaceTemplate.values().forEachIndexed { index, template ->
+            val button = MemoryHubWidgets.button(
+                context,
+                palette,
+                template.label,
+                selected = template == selectedTemplate,
+            ) {
+                selectedTemplate = template
+                titleInput.hint = template.defaultTitleHint
+                updateTemplateButtons()
+            }.apply {
+                setPadding(
+                    MemoryHubWidgets.dp(context, 4), 0,
+                    MemoryHubWidgets.dp(context, 4), 0,
+                )
+            }
+            templateButtons[template] = button
+            templateRow.addView(button, LayoutParams(0, -2, 1f).apply {
+                if (index < SpaceTemplate.values().lastIndex) {
+                    marginEnd = MemoryHubWidgets.dp(context, 4)
+                }
+            })
+        }
+        templateHost.addView(MemoryHubWidgets.label(context, palette, "快速模板", 13f))
+        templateHost.addView(templateRow, LayoutParams(-1, -2))
+        editorHost.addView(templateHost, LayoutParams(-1, -2))
+        editorHost.addView(MemoryHubWidgets.label(context, palette, "空间标题", 13f))
         editorHost.addView(titleInput, LayoutParams(-1, -2))
         editorHost.addView(MemoryHubWidgets.label(context, palette, "当前坐标", 13f))
         editorHost.addView(checkpointInput, LayoutParams(-1, -2))
@@ -156,7 +200,7 @@ internal class MemoryHubWorkstreamPane(
         advancedHost.addView(goalInput, LayoutParams(-1, -2))
         advancedHost.addView(MemoryHubWidgets.label(context, palette, "硬性约束", 13f))
         advancedHost.addView(constraintsInput, LayoutParams(-1, -2))
-        advancedHost.addView(MemoryHubWidgets.label(context, palette, "记忆命名空间", 13f))
+        advancedHost.addView(MemoryHubWidgets.label(context, palette, "分组名称", 13f))
         advancedHost.addView(namespaceInput, LayoutParams(-1, -2))
         editorHost.addView(advancedHost, LayoutParams(-1, -2))
         editorHost.addView(LinearLayout(context).apply {
@@ -172,7 +216,7 @@ internal class MemoryHubWorkstreamPane(
         val ordered = MemoryHubUiPolicy.workstreamsForDisplay(states)
         if (ordered.isEmpty()) {
             listHost.addView(
-                MemoryHubWidgets.label(context, palette, "暂无任务，点「新建任务」记下跨对话的目标、坐标和下一步。", 14f),
+                MemoryHubWidgets.label(context, palette, "暂无空间，点「新建空间」记下跨对话的目标、坐标和下一步。", 14f),
                 LayoutParams(-1, -2),
             )
             return
@@ -193,7 +237,7 @@ internal class MemoryHubWorkstreamPane(
                 MemoryHubWidgets.dp(context, 12), MemoryHubWidgets.dp(context, 10),
             )
             background = MemoryHubWidgets.cardBackground(context, palette)
-            contentDescription = "任务卡片：${state.title}"
+            contentDescription = "空间卡片：${state.title}"
         }
         val statusText = when (state.status) {
             WorkstreamStatus.ACTIVE -> "进行中"
@@ -238,23 +282,44 @@ internal class MemoryHubWorkstreamPane(
             },
             LayoutParams(-1, -2),
         )
+        card.addView(
+            MemoryHubWidgets.label(
+                context, palette,
+                SpaceBoardPolicy.formatProgressLabel(callbacks.progressForWorkstream(state.workstreamId)),
+                12f,
+            ).apply {
+                fontFeatureSettings = MarsType.TABULAR_NUMS
+                setPadding(0, MemoryHubWidgets.dp(context, 2), 0, MemoryHubWidgets.dp(context, 2))
+            },
+            LayoutParams(-1, -2),
+        )
         val actionGap = MemoryHubWidgets.dp(context, 6)
+        val minTouchPx = MemoryHubWidgets.dp(context, 48)
         val primaryActions = LinearLayout(context).apply { orientation = HORIZONTAL }
         primaryActions.addView(
-            MemoryHubWidgets.button(context, palette, "新对话续接") {
+            MemoryHubWidgets.button(context, palette, "继续对话") {
                 callbacks.onResumeWorkstream(state)
+            }.apply {
+                minHeight = minTouchPx
+                minimumHeight = minTouchPx
             },
             LayoutParams(0, -2, 1f).apply { marginEnd = actionGap },
         )
         primaryActions.addView(
             MemoryHubWidgets.button(context, palette, if (state.pinned) "取消置顶" else "置顶") {
                 callbacks.onTogglePinWorkstream(state)
+            }.apply {
+                minHeight = minTouchPx
+                minimumHeight = minTouchPx
             },
             LayoutParams(0, -2, 1f).apply { marginEnd = actionGap },
         )
         primaryActions.addView(
-            MemoryHubWidgets.button(context, palette, "转嫁") {
+            MemoryHubWidgets.button(context, palette, "导出交接") {
                 callbacks.onHandoffWorkstream(state)
+            }.apply {
+                minHeight = minTouchPx
+                minimumHeight = minTouchPx
             },
             LayoutParams(0, -2, 1f),
         )
@@ -270,12 +335,27 @@ internal class MemoryHubWorkstreamPane(
             LayoutParams(0, -2, 1f),
         )
         card.addView(primaryActions, LayoutParams(-1, -2).apply { topMargin = MemoryHubWidgets.dp(context, 6) })
+        card.addView(
+            MemoryHubWidgets.button(context, palette, "打开空间看板") {
+                callbacks.onOpenSpaceBoard(state)
+            },
+            LayoutParams(-1, -2).apply { topMargin = actionGap },
+        )
         card.addView(secondaryActions, LayoutParams(-1, -2).apply { topMargin = actionGap })
         return card
     }
 
     private fun openEditor(state: WorkstreamState?) {
         editing = state
+        val creating = state == null
+        templateHost.visibility = if (creating) View.VISIBLE else View.GONE
+        if (creating) {
+            selectedTemplate = SpaceTemplate.CUSTOM
+            titleInput.hint = selectedTemplate.defaultTitleHint
+            updateTemplateButtons()
+        } else {
+            titleInput.hint = "标题（必填）"
+        }
         titleInput.setText(state?.title.orEmpty())
         checkpointInput.setText(state?.currentCheckpoint.orEmpty())
         nextInput.setText(state?.nextAction.orEmpty())
@@ -284,6 +364,15 @@ internal class MemoryHubWorkstreamPane(
         namespaceInput.setText(state?.memoryNamespace ?: WorkstreamDraft.DEFAULT_MEMORY_NAMESPACE)
         advancedHost.visibility = View.GONE
         editorHost.visibility = View.VISIBLE
+    }
+
+    private fun updateTemplateButtons() {
+        templateButtons.forEach { (template, button) ->
+            val selected = template == selectedTemplate
+            button.setTextColor(if (selected) palette.inkPrimary else palette.textPrimary)
+            val fill = if (selected) palette.primaryActionFill else palette.surfaceContainer
+            button.background = MarsDrawables.matteCapsule(context, fill, palette.border, 0.85f)
+        }
     }
 
     private fun submitEditor() {
@@ -300,9 +389,42 @@ internal class MemoryHubWorkstreamPane(
             memoryNamespace = namespaceInput.text?.toString()?.trim().orEmpty()
                 .ifBlank { WorkstreamDraft.DEFAULT_MEMORY_NAMESPACE },
         )
-        callbacks.onSaveWorkstream(draft)
+        callbacks.onSaveWorkstream(draft, if (existing == null) selectedTemplate else null)
         editorHost.visibility = View.GONE
     }
+}
+
+/**
+ * Plain-language prefix for a lesson card: "12 月 26 日学到" or "最近学到" when the timestamp
+ * is missing. Pure JVM helper so the contract tests can verify it without Android.
+ */
+internal fun formatLessonDatePrefix(
+    updatedAtMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String {
+    if (updatedAtMs <= 0L) return "最近学到"
+    val date = Instant.ofEpochMilli(updatedAtMs).atZone(zoneId)
+    return "${date.monthValue} 月 ${date.dayOfMonth} 日学到"
+}
+
+/**
+ * Caption for a lesson card. Normal mode only exposes the friendly date prefix; hit counts,
+ * confidence scores, scope labels and raw package names are developer-only telemetry.
+ */
+internal fun formatLessonCardMeta(
+    lesson: AgentLesson,
+    developerMode: Boolean,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String {
+    val datePrefix = formatLessonDatePrefix(lesson.updatedAtMs, zoneId)
+    if (!developerMode) return datePrefix
+    val scopeLabel = when (lesson.scope) {
+        LessonScope.CHAT -> "对话"
+        LessonScope.WORKSTATION -> "工作站"
+        LessonScope.GUI -> "控机"
+    }
+    return "$scopeLabel · ${lesson.appPackage.ifBlank { "通用" }} · $datePrefix" +
+        " · 命中 ${lesson.hitCount} · 置信度 ${"%.2f".format(lesson.confidenceScore)}"
 }
 
 internal class MemoryHubLessonsPane(
@@ -310,13 +432,14 @@ internal class MemoryHubLessonsPane(
     private val palette: MarsPalette,
     private val elderCare: Boolean,
     private val callbacks: MemoryHubWorkstreamCallbacks,
+    private val developerMode: Boolean = false,
 ) : LinearLayout(context) {
     private val filterHost = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
     }
     private val bodyHost = LinearLayout(context).apply { orientation = VERTICAL }
-    private val notesToggle = MemoryHubWidgets.button(context, palette, "命名空间笔记摘要") {
+    private val notesToggle = MemoryHubWidgets.button(context, palette, "分组笔记摘要") {
         notesBody.visibility = if (notesBody.visibility == View.GONE) View.VISIBLE else View.GONE
     }
     private val notesBody = LinearLayout(context).apply {
@@ -341,7 +464,7 @@ internal class MemoryHubLessonsPane(
                 LayoutParams(0, -2, 1f),
             )
             if (!elderCare) {
-                addView(MemoryHubWidgets.button(context, palette, "清空") { callbacks.onClearLessons() })
+                addView(MemoryHubWidgets.button(context, palette, "清空经验") { callbacks.onClearLessons() })
             }
         }
         addView(header, LayoutParams(-1, -2))
@@ -397,41 +520,68 @@ internal class MemoryHubLessonsPane(
         }
         shown.forEach { lesson ->
             val row = LinearLayout(context).apply {
-                orientation = VERTICAL
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, MemoryHubWidgets.dp(context, 8), 0, MemoryHubWidgets.dp(context, 8))
             }
-            val scopeLabel = when (lesson.scope) {
-                LessonScope.CHAT -> "对话"
-                LessonScope.WORKSTATION -> "工作站"
-                LessonScope.GUI -> "控机"
+            val textColumn = LinearLayout(context).apply {
+                orientation = VERTICAL
+            }
+            if (developerMode) {
+                textColumn.addView(
+                    MemoryHubWidgets.label(
+                        context, palette,
+                        formatLessonCardMeta(lesson, developerMode = true),
+                        12f,
+                    ).apply {
+                        fontFeatureSettings = MarsType.TABULAR_NUMS
+                    },
+                )
+                textColumn.addView(
+                    MemoryHubWidgets.label(
+                        context, palette,
+                        "${lesson.triggerPattern}：${lesson.pitfallSummary} → ${lesson.resolutionAdvice}",
+                        if (elderCare) 16f else 14f,
+                    ).apply {
+                        maxLines = if (elderCare) 3 else 4
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                )
+            } else {
+                textColumn.addView(
+                    MemoryHubWidgets.label(
+                        context, palette,
+                        "${formatLessonDatePrefix(lesson.updatedAtMs)}：${lesson.triggerPattern} → ${lesson.resolutionAdvice}",
+                        if (elderCare) 16f else 14f,
+                    ).apply {
+                        fontFeatureSettings = MarsType.TABULAR_NUMS
+                        maxLines = if (elderCare) 3 else 4
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                )
+            }
+            row.addView(textColumn, LayoutParams(0, -2, 1f))
+            val deleteButton = MemoryHubWidgets.button(context, palette, "删除") {
+                callbacks.onDeleteLesson(lesson.lessonId)
+            }.apply {
+                minWidth = MemoryHubWidgets.dp(context, 48)
+                minimumWidth = MemoryHubWidgets.dp(context, 48)
+                minHeight = MemoryHubWidgets.dp(context, 48)
+                minimumHeight = MemoryHubWidgets.dp(context, 48)
             }
             row.addView(
-                MemoryHubWidgets.label(
-                    context, palette,
-                    "$scopeLabel · ${lesson.appPackage.ifBlank { "通用" }} · 命中 ${lesson.hitCount} · 置信度 ${"%.2f".format(lesson.confidenceScore)}",
-                    12f,
-                ),
-            )
-            row.addView(
-                MemoryHubWidgets.label(
-                    context, palette,
-                    "${lesson.triggerPattern}：${lesson.pitfallSummary} → ${lesson.resolutionAdvice}",
-                    if (elderCare) 16f else 14f,
-                ).apply {
-                    maxLines = if (elderCare) 3 else 4
-                    ellipsize = TextUtils.TruncateAt.END
+                deleteButton,
+                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = MemoryHubWidgets.dp(context, 8)
                 },
             )
-            row.addView(MemoryHubWidgets.button(context, palette, "删除") {
-                callbacks.onDeleteLesson(lesson.lessonId)
-            })
             bodyHost.addView(row, LayoutParams(-1, -2))
         }
     }
 
     private fun renderNotes() {
         notesBody.removeAllViews()
-        notesToggle.text = "命名空间笔记摘要（${lastNotes.size}）"
+        notesToggle.text = "分组笔记摘要（${lastNotes.size}）"
         if (lastNotes.isEmpty()) {
             notesToggle.visibility = View.GONE
             notesBody.visibility = View.GONE

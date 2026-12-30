@@ -141,6 +141,53 @@ class PostActionSurfaceWaiterTest {
         assertEquals(400L, now)
     }
 
+    @Test
+    fun `67-node GlobalSearchActivity shimmer skeleton waits for real labeled results`() {
+        val searchHeader = listOf(
+            PrunedNode("back", contentDescription = "返回", clickable = true, bounds = RectPx(0, 128, 111, 220)),
+            PrunedNode("input", text = "美式咖啡", editable = true, bounds = RectPx(153, 132, 844, 216)),
+            PrunedNode("search", text = "搜索", clickable = true, bounds = RectPx(844, 126, 940, 222)),
+            PrunedNode("icon1", bounds = RectPx(982, 135, 1044, 213), clickable = true),
+            PrunedNode("icon2", bounds = RectPx(982, 135, 1044, 174)),
+            PrunedNode("icon3", bounds = RectPx(982, 174, 1044, 213)),
+        )
+        val scroller = PrunedNode("list", scrollable = true, bounds = RectPx(0, 246, 1080, 2340))
+        val shimmerBlocks = List(60) { i ->
+            val top = 276 + (i % 15) * 130
+            PrunedNode("shimmer-$i", className = "android.widget.TextView", bounds = RectPx(36, top, 838, top + 60))
+        }
+        val shimmerSurface = before.copy(
+            packageName = "com.sankuai.meituan",
+            viewportHeightPx = 2340,
+            surfaceFingerprint = "shimmer-67",
+            nodes = searchHeader + scroller + shimmerBlocks,
+        )
+        assertTrue(PostActionSurfaceWaiter.isBodyPlaceholderSkeleton(shimmerSurface))
+        assertTrue(PostActionSurfaceWaiter.isSkeleton(before, shimmerSurface))
+
+        val loadedResults = shimmerSurface.copy(
+            surfaceFingerprint = "results-loaded",
+            nodes = searchHeader + scroller + List(6) { i ->
+                PrunedNode("store-$i", text = "瑞幸咖啡（店$i）", clickable = true, bounds = RectPx(36, 520 + i * 160, 980, 650 + i * 160))
+            },
+        )
+        assertFalse(PostActionSurfaceWaiter.isBodyPlaceholderSkeleton(loadedResults))
+        assertTrue(await(initial = populated(36, "typed-query")) { if (now <= 500L) shimmerSurface else loadedResults })
+        assertEquals(900L, now)
+
+        val emptyResultsPage = shimmerSurface.copy(
+            surfaceFingerprint = "empty-results",
+            nodes = searchHeader + scroller + List(6) { i ->
+                PrunedNode(
+                    "empty-$i",
+                    text = if (i == 0) "暂无相关商家" else null,
+                    bounds = RectPx(36, 600 + i * 90, 800, 660 + i * 90),
+                )
+            },
+        )
+        assertFalse(PostActionSurfaceWaiter.isBodyPlaceholderSkeleton(emptyResultsPage))
+    }
+
     private fun populated(size: Int, fingerprint: String) = before.copy(
         surfaceFingerprint = fingerprint,
         nodes = List(size) { i ->

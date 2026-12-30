@@ -10,7 +10,7 @@ import java.util.ArrayDeque
 import java.util.Locale
 
 internal enum class ProtocolChannel(val wireName: String) {
-    SEMANTIC("semantic"), MODE1("mode1"), WORKSTATION("workstation"), WEB_RESEARCH("web_research"),
+    SEMANTIC("semantic"), MODE1("mode1"), WORKSTATION("workstation"), WEB_RESEARCH("web_research"), CHAT("chat"),
 }
 
 internal enum class ProtocolLayer { TRANSPORT, HTTP, UTF8, OUTER_JSON, USAGE, INNER_JSON, SCHEMA_FIELD }
@@ -62,7 +62,7 @@ internal object MarsDiagLog {
     private val volatileDiagFieldPattern = Regex("""\b(?:duration_ms|durationMs|total_ms|ttft_ms|elapsed_ms|elapsedMs|epoch_ms|timestamp|bytesRead|attempt)=\S+""")
     private val errorSignalPattern = Regex("""(?:^|[^A-Za-z0-9])(?:ERROR|FAIL|FAILED|FAILURE|FATAL|EXCEPTION|CRASH|ABORT|ABORTED|FALLBACK|TIMEOUT|502|401|403)(?:$|[^A-Za-z0-9])""")
     /** Per-call telemetry rows that must always be emitted even when numeric fields repeat. */
-    private val alwaysRecordEvents = setOf("LLM_STREAM_METRICS")
+    private val alwaysRecordEvents = setOf("LLM_STREAM_METRICS", "MODEL_PROBE")
 
     /** Test seam controlling the suppression window and clock; production uses 60s and wall time. */
     internal var dedupeWindowMillis: Long = HIGH_FREQUENCY_WINDOW_MS
@@ -107,6 +107,24 @@ internal object MarsDiagLog {
         emit("AgentHooks", "event=AGENT_HOOK hookEvent=$safeEvent summary=$safeSummary")
     }
 
+    fun modelProbe(
+        op: String,
+        slot: String,
+        ok: Boolean,
+        latencyMs: Long,
+        httpCode: Int? = null,
+        errorClass: String? = null,
+    ) {
+        val statusPart = httpCode?.let { " http_code=$it" }.orEmpty()
+        val errorPart = errorClass?.filter { it.isLetterOrDigit() || it == '_' }?.take(48)?.ifBlank { "UNKNOWN" }
+            ?.let { " error_class=$it" }.orEmpty()
+        emit(
+            "ModelProbe",
+            "event=MODEL_PROBE op=${safeDiagValue(op)} slot=${safeDiagValue(slot)} ok=$ok " +
+                "latency_ms=${latencyMs.coerceAtLeast(0L)}$statusPart$errorPart",
+        )
+    }
+
     fun screenRisk(
         tier: String,
         finding: ScreenRiskInspector.Finding,
@@ -147,7 +165,11 @@ internal object MarsDiagLog {
 
     fun accessibilityLifecycleFailure(stage: String, errorType: String) {
         val safeStage = stage.takeIf {
-            it in setOf("CONNECTED", "UNBIND", "CONNECTION_LISTENER")
+            it in setOf(
+                "CONNECTED", "UNBIND", "CONNECTION_LISTENER", "BINDING_LISTENER", "SETTINGS_OBSERVER",
+                "PREFS_LISTENER", "TASK_PAUSE", "PAUSE_RECEIVER", "SCREEN_RECEIVER", "EMERGENCY_LISTENER",
+                "THEME_LISTENER", "EXPERIENCE_LISTENER", "TEACHING_OVERLAY", "PAGE_SAFETY", "TASK_OVERLAY", "CAPSULE_HOSTS",
+            )
         } ?: "UNKNOWN"
         val safeError = errorType.filter { it.isLetterOrDigit() || it == '_' }.take(48).ifBlank { "UNKNOWN" }
         emitWarn("Accessibility", "event=LIFECYCLE_FAILURE stage=$safeStage errorType=$safeError")
@@ -170,7 +192,9 @@ internal object MarsDiagLog {
     }
 
     fun accessibilityCaptureOutcome(outcome: String, durationMs: Long, errorType: String? = null) {
-        val safeOutcome = outcome.takeIf { it in setOf("FRAME_FAILURE", "FRAME_SLOW", "TREE_DEGRADED") } ?: "UNKNOWN"
+        val safeOutcome = outcome.takeIf {
+            it in setOf("FRAME_FAILURE", "FRAME_SLOW", "TREE_DEGRADED", "TREE_CAPTURE_TIMEOUT")
+        } ?: "UNKNOWN"
         val safeError = errorType?.filter { it.isLetterOrDigit() || it == '_' }?.take(48)
             ?.ifBlank { "UNKNOWN" }
         val errorPart = safeError?.let { " errorType=$it" }.orEmpty()
@@ -390,12 +414,14 @@ internal object MarsDiagLog {
         streamed: Boolean,
         fallbackNonStream: Boolean,
         effectiveEffort: ReasoningEffort? = null,
+        cacheDiag: String? = null,
     ) {
         val ratio = if (promptTokens > 0) cachedTokens.toDouble() / promptTokens else 0.0
         val effort = effectiveEffort?.let { " effective_effort=${it.diagnosticLabel}" }.orEmpty()
+        val diag = cacheDiag?.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
         emit("V2Mode1Task", "event=LLM_STREAM_METRICS channel=${channel.wireName} ttft_ms=${ttftMs ?: -1L} " +
             "total_ms=$totalMs prompt_tokens=$promptTokens cached_tokens=$cachedTokens completion_tokens=$completionTokens " +
-            "cache_hit_ratio=${String.format(Locale.ROOT, "%.3f", ratio)} streamed=$streamed fallback_non_stream=$fallbackNonStream$effort")
+            "cache_hit_ratio=${String.format(Locale.ROOT, "%.3f", ratio)} streamed=$streamed fallback_non_stream=$fallbackNonStream$effort$diag")
     }
 
     fun llmEffortRoute(

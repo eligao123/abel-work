@@ -7,6 +7,17 @@ import java.security.MessageDigest
 import java.util.Locale
 
 class WorldTransitionCasStore(private val store: SqliteStore) {
+    /**
+     * Optional post-append listener invoked by [WorldTransitionRecorder] after a row is committed.
+     * Kept on the store so the runtime can feed the in-process micro world model without adding
+     * constructor parameters to the frozen orchestrator.
+     */
+    internal var onRecorded: ((WorldTransitionRecord) -> Unit)? = null
+
+    /** Returns a stateless view over the same SQLite database with [listener] attached. */
+    internal fun withOnRecorded(listener: ((WorldTransitionRecord) -> Unit)?): WorldTransitionCasStore =
+        WorldTransitionCasStore(store).also { it.onRecorded = listener }
+
     private val schema by lazy {
         store.transaction {
             execute(

@@ -2,8 +2,9 @@ package org.mobileagent.v2.app.remote.tunnel
 
 /** Presentation-only copy and redaction helpers for the Abel Work tunnel UI. */
 internal object AbelWorkTunnelCopy {
-    const val ENTRY_TITLE = "Abel Work 电脑直连"
-    const val DIALOG_TITLE = "Abel Work 电脑直连"
+    const val ENTRY_TITLE = "电脑工作台（Abel Work 直连）"
+    const val DIALOG_TITLE = "电脑工作台（Abel Work 直连）"
+    const val ENTRY_SUBTITLE = "电脑工作台（Abel Work 直连）"
     const val UNPAIRED_SUMMARY = "未配对电脑"
     const val PAIRED_SECTION_TITLE = "已配对电脑"
     const val PAIRING_SECTION_TITLE = "配对电脑"
@@ -34,6 +35,8 @@ internal object AbelWorkTunnelCopy {
     const val PENDING_NOTICE_DISMISS_ACTION = "知道了"
     const val PROBE_ACTION = "连通检查"
     const val REVOKE_ACTION = "解除配对"
+    const val SET_ACTIVE_ACTION = "设为当前"
+    const val ACTIVE_HOST_BADGE = "当前默认"
     const val CLOSE_ACTION = "关闭"
     const val PAIRING_GUIDE = "在电脑终端运行 abel-hostd up 后，扫描二维码或复制单独一行的配对链接粘贴到上方；也可运行 abel-hostd --pair --json 获取配对码。"
     const val EMPTY_HOST_HINT = "尚未配对电脑，可在下方粘贴电脑端生成的一次性配对码。"
@@ -68,6 +71,9 @@ internal object AbelWorkTunnelCopy {
     }
 
     fun hostTitle(host: PairedHostRecord): String = "已配对 · ${displayName(host)}"
+
+    fun hostSelectedMessage(host: PairedHostRecord): String =
+        "已切换当前电脑：${hostTitle(host)}"
 
     fun displayName(host: PairedHostRecord): String =
         sanitizeDisplayText(host.displayLabel, 32).ifBlank { "已配对电脑" }

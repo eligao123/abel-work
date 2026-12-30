@@ -7,6 +7,7 @@ import android.content.Context
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import org.mobileagent.v2.app.managed.ManagedPhoneNotificationBus
 import org.mobileagent.v2.app.ui.input.MarsControlPrefsStore
 
 /**
@@ -93,6 +94,7 @@ class DynamicIslandNotificationListenerService : NotificationListenerService() {
             deviceLocked = locked,
         ) ?: return
 
+        ManagedPhoneNotificationBus.dispatch(sanitized)
         Mode1AccessibilityService.current?.postIslandNotification(sanitized)
     }
 

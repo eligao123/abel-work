@@ -89,6 +89,35 @@ object VariantToolPolicy {
     const val TOOL_UPSERT_WORKSTREAM = "upsert_workstream"
     const val TOOL_RECORD_TACTICAL_LESSON = "record_tactical_lesson"
 
+    // v3.6 module tools: autonomous but Fail-Closed (read-only / proposal / locally gated safe writes).
+    const val TOOL_PROACTIVE_WATCHER_LIST = "proactive_watcher_list"
+    const val TOOL_PROACTIVE_WATCHER_CREATE = "proactive_watcher_create"
+    const val TOOL_SPACE_BOARD_READ = "space_board_read"
+    const val TOOL_SPACE_BOARD_ADD_ITEM = "space_board_add_item"
+    const val TOOL_SPACE_BOARD_ADD_CARD = "space_board_add_card"
+    const val TOOL_MANAGED_PHONE_STATUS = "managed_phone_status"
+    const val TOOL_MANAGED_PHONE_ENQUEUE_TASK = "managed_phone_enqueue_task"
+    const val TOOL_HOST_AGENT_LIST = "host_agent_list"
+    const val TOOL_HOST_AGENT_STATUS = "host_agent_status"
+    const val TOOL_HOST_AGENT_PROPOSE_RUN = "host_agent_propose_run"
+
+    // Hybrid text-model Video Studio tools (kept separate from V36_MODULE_TOOLS).
+    const val TOOL_VIDEO_STUDIO_DIRECTOR_GUIDE = "video_studio_director_guide"
+    const val TOOL_VIDEO_STUDIO_PREVIEW_CHECK = "video_studio_preview_check"
+    const val TOOL_VIDEO_STUDIO_LIST_ASSETS = "video_studio_list_assets"
+    const val TOOL_VIDEO_STUDIO_RENDER = "video_studio_render"
+    /** Partial rewrite of one storyboard slide / one-click reframe; safe-write like render. */
+    const val TOOL_VIDEO_STUDIO_EDIT_SLIDE = "video_studio_edit_slide"
+    const val TOOL_VIDEO_STUDIO_LIST = "video_studio_list"
+    const val TOOL_VIDEO_STUDIO_STATUS = "video_studio_status"
+
+    // Native phone capability discovery & safe direct-open tools (kept separate from V36_MODULE_TOOLS).
+    const val TOOL_PHONE_CAPABILITY_DISCOVER = "phone_capability_discover"
+    const val TOOL_PHONE_CAPABILITY_OPEN = "phone_capability_open"
+
+    // Chat media generation / photo editing (kept separate from ALL_KNOWN_TOOLS).
+    const val TOOL_GENERATE_IMAGE = "generate_image"
+
     val AUTONOMOUS_MEMORY_TOOLS: Set<String> = setOf(
         TOOL_RECALL_MEMORY,
         TOOL_UPSERT_WORKSTREAM,
@@ -110,15 +139,90 @@ object VariantToolPolicy {
         TOOL_RUN_AUDITED_NODE_COMMAND,
     )
 
+    /**
+     * Explicit safe set for the 4 v3.6 modules. Kept separate from [ALL_KNOWN_TOOLS] so the
+     * existing static catalog/contract tests stay exact while these tools remain discoverable
+     * via discover_tools and dispatchable after admission.
+     */
+    val V36_READ_ONLY_TOOLS: Set<String> = setOf(
+        TOOL_PROACTIVE_WATCHER_LIST,
+        TOOL_SPACE_BOARD_READ,
+        TOOL_MANAGED_PHONE_STATUS,
+        TOOL_HOST_AGENT_LIST,
+        TOOL_HOST_AGENT_STATUS,
+    )
+
+    /** Proposal-only tool: validates and returns a human-confirmation proposal, never executes. */
+    val V36_PROPOSAL_TOOLS: Set<String> = setOf(
+        TOOL_HOST_AGENT_PROPOSE_RUN,
+    )
+
+    /** Safe local writes that stay behind EmergencyStopBus / elder-care / ManagedPhoneGate checks. */
+    val V36_SAFE_WRITE_TOOLS: Set<String> = setOf(
+        TOOL_PROACTIVE_WATCHER_CREATE,
+        TOOL_SPACE_BOARD_ADD_ITEM,
+        TOOL_SPACE_BOARD_ADD_CARD,
+        TOOL_MANAGED_PHONE_ENQUEUE_TASK,
+    )
+
+    val V36_READ_ONLY_OR_PROPOSAL_TOOLS: Set<String> = V36_READ_ONLY_TOOLS + V36_PROPOSAL_TOOLS
+
+    val V36_MODULE_TOOLS: Set<String> =
+        V36_READ_ONLY_OR_PROPOSAL_TOOLS + V36_SAFE_WRITE_TOOLS
+
+    val VIDEO_STUDIO_READ_ONLY_TOOLS: Set<String> = setOf(
+        TOOL_VIDEO_STUDIO_DIRECTOR_GUIDE,
+        TOOL_VIDEO_STUDIO_PREVIEW_CHECK,
+        TOOL_VIDEO_STUDIO_LIST_ASSETS,
+        TOOL_VIDEO_STUDIO_LIST,
+        TOOL_VIDEO_STUDIO_STATUS,
+    )
+
+    val VIDEO_STUDIO_SAFE_WRITE_TOOLS: Set<String> = setOf(
+        TOOL_VIDEO_STUDIO_RENDER,
+        TOOL_VIDEO_STUDIO_EDIT_SLIDE,
+    )
+
+    val VIDEO_STUDIO_TOOLS: Set<String> =
+        VIDEO_STUDIO_READ_ONLY_TOOLS + VIDEO_STUDIO_SAFE_WRITE_TOOLS
+
+    val PHONE_CAPABILITY_READ_ONLY_TOOLS: Set<String> = setOf(
+        TOOL_PHONE_CAPABILITY_DISCOVER,
+    )
+
+    val PHONE_CAPABILITY_SAFE_OPEN_TOOLS: Set<String> = setOf(
+        TOOL_PHONE_CAPABILITY_OPEN,
+    )
+
+    val PHONE_CAPABILITY_TOOLS: Set<String> =
+        PHONE_CAPABILITY_READ_ONLY_TOOLS + PHONE_CAPABILITY_SAFE_OPEN_TOOLS
+
+    val CHAT_MEDIA_SAFE_WRITE_TOOLS: Set<String> = setOf(
+        TOOL_GENERATE_IMAGE,
+    )
+
     val ALL_KNOWN_TOOLS: Set<String> = READ_ONLY_TOOLS + AUDITED_EXTERNAL_TOOLS
 
-    fun isReadOnlyTool(toolName: String): Boolean = toolName in READ_ONLY_TOOLS
+    fun isReadOnlyTool(toolName: String): Boolean =
+        toolName in READ_ONLY_TOOLS || toolName in V36_READ_ONLY_OR_PROPOSAL_TOOLS ||
+            toolName in VIDEO_STUDIO_READ_ONLY_TOOLS || toolName in PHONE_CAPABILITY_READ_ONLY_TOOLS
 
-    fun isKnownTool(toolName: String): Boolean = toolName in ALL_KNOWN_TOOLS
+    fun isKnownTool(toolName: String): Boolean =
+        toolName in ALL_KNOWN_TOOLS || toolName in V36_MODULE_TOOLS ||
+            toolName in VIDEO_STUDIO_TOOLS || toolName in PHONE_CAPABILITY_TOOLS ||
+            toolName in CHAT_MEDIA_SAFE_WRITE_TOOLS
+
+    fun isV36ModuleTool(toolName: String): Boolean = toolName in V36_MODULE_TOOLS
 
     fun filterForRiskCap(tools: Set<String>, cap: VariantRiskCap): Set<String> = when (cap) {
-        VariantRiskCap.READ_ONLY -> tools.intersect(READ_ONLY_TOOLS)
-        VariantRiskCap.AUDITED_EXTERNAL -> tools.intersect(ALL_KNOWN_TOOLS)
+        VariantRiskCap.READ_ONLY -> tools.intersect(
+            READ_ONLY_TOOLS + V36_READ_ONLY_OR_PROPOSAL_TOOLS +
+                VIDEO_STUDIO_READ_ONLY_TOOLS + PHONE_CAPABILITY_READ_ONLY_TOOLS,
+        )
+        VariantRiskCap.AUDITED_EXTERNAL -> tools.intersect(
+            ALL_KNOWN_TOOLS + V36_MODULE_TOOLS + VIDEO_STUDIO_TOOLS + PHONE_CAPABILITY_TOOLS +
+                CHAT_MEDIA_SAFE_WRITE_TOOLS,
+        )
     }
 }
 

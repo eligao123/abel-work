@@ -43,8 +43,188 @@ pub struct SystemdUnitSpec {
     pub scope: SystemdScope,
     pub binary: String,
     pub state_dir: Option<String>,
+    pub workspace_dir: Option<String>,
     pub allow_dirs: Vec<String>,
     pub label: Option<String>,
+    pub wants_mars_ops: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployProfile {
+    Minimal,
+    Standard,
+    Full,
+}
+
+impl DeployProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployProfile::Minimal => "minimal",
+            DeployProfile::Standard => "standard",
+            DeployProfile::Full => "full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Ok(DeployProfile::Minimal),
+            "standard" => Ok(DeployProfile::Standard),
+            "full" => Ok(DeployProfile::Full),
+            _ => Err("invalid --profile value (expected minimal, standard, or full)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployPlanSpec {
+    pub profile: DeployProfile,
+    pub with_rag: bool,
+    pub with_ops: bool,
+    pub ops_port: u16,
+    pub scope: SystemdScope,
+    pub workspace_dir: Option<String>,
+    pub label: Option<String>,
+}
+
+impl Default for DeployPlanSpec {
+    fn default() -> Self {
+        Self {
+            profile: DeployProfile::Minimal,
+            with_rag: false,
+            with_ops: false,
+            ops_port: 9100,
+            scope: SystemdScope::User,
+            workspace_dir: None,
+            label: None,
+        }
+    }
+}
+
+pub fn resolve_modules(spec: &DeployPlanSpec) -> Result<Vec<&'static str>, String> {
+    if spec.ops_port < 1024 {
+        return Err("ops-port must be in 1024..=65535".to_string());
+    }
+    let mut modules = vec!["core"];
+    if matches!(spec.profile, DeployProfile::Standard | DeployProfile::Full) || spec.with_rag {
+        modules.push("rag");
+    }
+    if matches!(spec.profile, DeployProfile::Full) || spec.with_ops {
+        modules.push("ops");
+    }
+    Ok(modules)
+}
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Renders a read-only selective backend deployment plan (never emits tokens, keys, or tickets).
+pub fn render_deploy_plan(spec: &DeployPlanSpec, as_json: bool) -> Result<String, String> {
+    if let Some(ws) = &spec.workspace_dir {
+        reject_control(ws, "workspace-dir")?;
+        if !Path::new(ws).is_absolute() {
+            return Err("workspace-dir must be absolute".to_string());
+        }
+    }
+    if let Some(label) = &spec.label {
+        reject_control(label, "label")?;
+    }
+    let modules = resolve_modules(spec)?;
+    let with_ops = modules.contains(&"ops");
+    let modules_csv = modules.join(",");
+    let scope_flag = match spec.scope {
+        SystemdScope::User => "--user",
+        SystemdScope::System => "--system",
+    };
+    let mut script_cmd = format!(
+        "./scripts/deploy_abel_backend.sh --modules {modules_csv} --ops-port {} --pair",
+        spec.ops_port
+    );
+    let mut service_cmd = format!("abel-hostd service systemd {scope_flag}");
+    if let Some(ws) = &spec.workspace_dir {
+        script_cmd.push_str(&format!(" --workspace-dir {}", escape_systemd_arg(ws)));
+        service_cmd.push_str(&format!(" --workspace-dir {}", escape_systemd_arg(ws)));
+    }
+    if let Some(label) = &spec.label {
+        service_cmd.push_str(&format!(" --label {}", escape_systemd_arg(label)));
+    }
+    if with_ops {
+        service_cmd.push_str(" --with-ops");
+    }
+    let mut commands = vec![service_cmd, script_cmd];
+    if with_ops {
+        commands.push(format!(
+            "curl -sf http://127.0.0.1:{}/api/v1/health",
+            spec.ops_port
+        ));
+    }
+    let mut verify = vec!["abel-hostd --doctor".to_string()];
+    if with_ops {
+        verify.push("systemctl --user status mars-ops.service --no-pager".to_string());
+    }
+    if as_json {
+        let modules_json = modules
+            .iter()
+            .map(|m| json_escape(m))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let commands_json = commands
+            .iter()
+            .map(|c| json_escape(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let verify_json = verify
+            .iter()
+            .map(|v| json_escape(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok(format!(
+            "{{\n  \"profile\": {},\n  \"scope\": {},\n  \"modules\": [{}],\n  \"ops_port\": {},\n  \"wants_mars_ops\": {},\n  \"commands\": [{}],\n  \"verify\": [{}]\n}}\n",
+            json_escape(spec.profile.as_str()),
+            json_escape(match spec.scope {
+                SystemdScope::User => "user",
+                SystemdScope::System => "system",
+            }),
+            modules_json,
+            spec.ops_port,
+            with_ops,
+            commands_json,
+            verify_json
+        ));
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "部署方案：{}（模块：{}，作用域：{}）\n",
+        spec.profile.as_str(),
+        modules_csv,
+        match spec.scope {
+            SystemdScope::User => "user",
+            SystemdScope::System => "system",
+        }
+    ));
+    out.push_str("建议步骤：\n");
+    for (idx, cmd) in commands.iter().enumerate() {
+        out.push_str(&format!("  {}. {}\n", idx + 1, cmd));
+    }
+    out.push_str("健康检查：\n");
+    for cmd in &verify {
+        out.push_str(&format!("  - {}\n", cmd));
+    }
+    Ok(out)
 }
 
 fn reject_control(value: &str, field: &str) -> Result<(), String> {
@@ -95,6 +275,14 @@ pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> Result<String, String> {
         args.push("--state-dir".to_string());
         args.push(state_dir.clone());
     }
+    if let Some(workspace_dir) = &spec.workspace_dir {
+        reject_control(workspace_dir, "workspace-dir")?;
+        if !Path::new(workspace_dir).is_absolute() {
+            return Err("workspace-dir must be absolute".to_string());
+        }
+        args.push("--workspace-dir".to_string());
+        args.push(workspace_dir.clone());
+    }
     for dir in &spec.allow_dirs {
         reject_control(dir, "allow-dir")?;
         if !Path::new(dir).is_absolute() {
@@ -113,11 +301,22 @@ pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> Result<String, String> {
         .map(|arg| escape_systemd_arg(arg))
         .collect::<Vec<_>>()
         .join(" ");
+    let (wants_line, after_line) = if spec.wants_mars_ops {
+        (
+            "Wants=network-online.target mars-ops.service",
+            "After=network-online.target mars-ops.service",
+        )
+    } else {
+        (
+            "Wants=network-online.target",
+            "After=network-online.target",
+        )
+    };
     let unit = format!(
         "[Unit]\n\
 Description=Abel Work host daemon (abel-hostd)\n\
-Wants=network-online.target\n\
-After=network-online.target\n\
+{wants_line}\n\
+{after_line}\n\
 StartLimitIntervalSec=60\n\
 StartLimitBurst=5\n\
 \n\
@@ -133,6 +332,8 @@ StandardError=journal\n\
 \n\
 [Install]\n\
 WantedBy={wanted_by}\n",
+        wants_line = wants_line,
+        after_line = after_line,
         exec_start = exec_start,
         wanted_by = spec.scope.wanted_by(),
     );
@@ -167,8 +368,10 @@ mod tests {
             scope,
             binary: "/opt/Abel Work/abel-hostd".to_string(),
             state_dir: Some("/var/lib/Abel Host".to_string()),
+            workspace_dir: None,
             allow_dirs: vec!["/home/me/My Work".to_string(), "/srv/100%".to_string()],
             label: Some("客厅 主机".to_string()),
+            wants_mars_ops: false,
         }
     }
 
@@ -205,11 +408,32 @@ mod tests {
             scope: SystemdScope::System,
             binary: "/usr/local/bin/abel-hostd".to_string(),
             state_dir: None,
+            workspace_dir: None,
             allow_dirs: Vec::new(),
             label: None,
+            wants_mars_ops: false,
         };
         let unit = render_systemd_unit(&plain).unwrap();
         assert!(unit.contains("ExecStart=/usr/local/bin/abel-hostd up --daemon\n"));
+        assert!(!unit.contains("--workspace-dir"));
+    }
+
+    #[test]
+    fn emits_and_escapes_workspace_dir_when_set() {
+        let mut with_ws = spec(SystemdScope::User);
+        with_ws.workspace_dir = Some("/srv/My Repo 100%".to_string());
+        let unit = render_systemd_unit(&with_ws).unwrap();
+        assert!(unit.contains(
+            "--state-dir \"/var/lib/Abel Host\" --workspace-dir \"/srv/My Repo 100%%\" --allow-dir"
+        ));
+
+        let mut bad_rel = spec(SystemdScope::User);
+        bad_rel.workspace_dir = Some("relative/repo".to_string());
+        assert!(render_systemd_unit(&bad_rel).is_err());
+
+        let mut bad_ctrl = spec(SystemdScope::User);
+        bad_ctrl.workspace_dir = Some("/srv/bad\nrepo".to_string());
+        assert!(render_systemd_unit(&bad_ctrl).is_err());
     }
 
     #[test]
@@ -249,5 +473,66 @@ mod tests {
         assert!(system.contains("/etc/systemd/system/abel-hostd.service"));
         assert!(system.contains("systemctl daemon-reload"));
         assert!(!system.contains("systemctl --user"));
+    }
+
+    #[test]
+    fn renders_mars_ops_unit_dependency_only_when_enabled() {
+        let base = render_systemd_unit(&spec(SystemdScope::User)).unwrap();
+        assert!(!base.contains("mars-ops.service"));
+        let mut with_ops = spec(SystemdScope::User);
+        with_ops.wants_mars_ops = true;
+        let rendered = render_systemd_unit(&with_ops).unwrap();
+        assert!(rendered.contains("Wants=network-online.target mars-ops.service\n"));
+        assert!(rendered.contains("After=network-online.target mars-ops.service\n"));
+    }
+
+    #[test]
+    fn deploy_plan_resolves_profiles_flags_and_validates_port() {
+        let minimal = DeployPlanSpec {
+            profile: DeployProfile::Minimal,
+            ..DeployPlanSpec::default()
+        };
+        assert_eq!(resolve_modules(&minimal).unwrap(), vec!["core"]);
+
+        let standard = DeployPlanSpec {
+            profile: DeployProfile::Standard,
+            ..DeployPlanSpec::default()
+        };
+        assert_eq!(resolve_modules(&standard).unwrap(), vec!["core", "rag"]);
+
+        let full = DeployPlanSpec {
+            profile: DeployProfile::Full,
+            ..DeployPlanSpec::default()
+        };
+        assert_eq!(resolve_modules(&full).unwrap(), vec!["core", "rag", "ops"]);
+
+        let custom = DeployPlanSpec {
+            profile: DeployProfile::Minimal,
+            with_rag: false,
+            with_ops: true,
+            ops_port: 9200,
+            workspace_dir: Some("/srv/My Repo".to_string()),
+            label: Some("workstation".to_string()),
+            scope: SystemdScope::User,
+        };
+        assert_eq!(resolve_modules(&custom).unwrap(), vec!["core", "ops"]);
+        let json = render_deploy_plan(&custom, true).unwrap();
+        assert!(json.contains("\"modules\": [\"core\", \"ops\"]"));
+        assert!(json.contains("\"ops_port\": 9200"));
+        assert!(json.contains("\"wants_mars_ops\": true"));
+        assert!(json.contains("--with-ops"));
+        assert!(!json.contains("token"));
+        assert!(!json.contains("pair_"));
+
+        let text = render_deploy_plan(&custom, false).unwrap();
+        assert!(text.contains("--modules core,ops"));
+        assert!(text.contains("http://127.0.0.1:9200/api/v1/health"));
+
+        let bad_port = DeployPlanSpec {
+            ops_port: 80,
+            ..DeployPlanSpec::default()
+        };
+        assert!(resolve_modules(&bad_port).is_err());
+        assert!(render_deploy_plan(&bad_port, true).is_err());
     }
 }

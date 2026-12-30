@@ -62,6 +62,14 @@ import org.mobileagent.v2.spi.SqliteTransaction
 import org.mobileagent.v2.spi.TokenSignatureVerifier
 import org.mobileagent.v2.spi.TokenUsage
 import org.mobileagent.v2.spi.WindowSecurityState
+import org.mobileagent.v2.app.variant.MarsSeedVariants
+import org.mobileagent.v2.app.variant.ResolvedVariant
+import org.mobileagent.v2.app.variant.VariantPromotionSuggestion
+import org.mobileagent.v2.app.variant.VariantResolutionReason
+import org.mobileagent.v2.app.variant.VariantRoutingContext
+import org.mobileagent.v2.app.variant.VariantSessionController
+import org.mobileagent.v2.app.variant.VariantTurnOutcome
+import org.mobileagent.v2.app.variant.VariantUiSnapshot
 import org.mobileagent.v2.spi.voice.RealtimeVoiceEngine
 import org.mobileagent.v2.spi.voice.VoiceEngineEndpointConfig
 import org.mobileagent.v2.spi.voice.VoiceEngineKind
@@ -222,6 +230,54 @@ class MarsRootOrchestratorTest {
         assertTrue(task.runFastBrainFirstHop)
         assertTrue(result.canDispatch())
         assertTrue(fixture.executor.actions.isEmpty())
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = [
+        "帮我打开系统设置，查看这台手机的安卓版本和型号，然后告诉我",
+        "帮我打开时钟应用，新建一个明天早上7点半的闹钟",
+        "打开日历",
+        "定个7点半的闹钟",
+    ])
+    fun readOnlyOfficeSpecialistNeverCapturesDeviceControl(input: String) = withFixture { fixture ->
+        val office = ResolvedVariant(MarsSeedVariants.OFFICE_ASSISTANT, emptySet())
+        fixture.variantSessionController = fixedVariantSessionController(office)
+        var variantChatCalls = 0
+        fixture.variantChatConversation = { _, _, _, _, _ ->
+            variantChatCalls++
+            OrchestrationDecision.DirectReply("variant chat must not handle device control")
+        }
+        val root = fixture.root { _, _ -> error("explicit device request should skip semantic routing") }
+
+        val decision = root.routeWorkbenchInput(OrchestrationRequest(input, sessionId = "chat"))
+        val dispatch = decision as OrchestrationDecision.Dispatch
+        assertEquals(OrchestrationRoute.MODE1_GUI, dispatch.route)
+        assertTrue((dispatch.task as OrchestrationTask.Mode1).runFastBrainFirstHop)
+        assertEquals(0, variantChatCalls)
+        assertEquals(0, fixture.routerCalls)
+    }
+
+    @Test
+    fun readOnlyOfficeSpecialistLetsExplicitActionIntentReachSemanticRouting() = withFixture { fixture ->
+        val office = ResolvedVariant(MarsSeedVariants.OFFICE_ASSISTANT, emptySet())
+        fixture.variantSessionController = fixedVariantSessionController(office)
+        var variantChatCalls = 0
+        fixture.variantChatConversation = { _, _, _, _, _ ->
+            variantChatCalls++
+            OrchestrationDecision.DirectReply("variant chat must not handle explicit actions")
+        }
+        val root = fixture.root(object : SemanticIntentRouter {
+            override fun route(utterance: String, isCurrentTurn: () -> Boolean) =
+                SemanticRoutingOutcome.Routed(SemanticRouteResult(
+                    OrchestrationRoute.CHAT, "语义路由接管", usage = USAGE,
+                ))
+        })
+
+        val decision = root.routeWorkbenchInput(OrchestrationRequest("帮我开启蓝牙", sessionId = "chat"))
+            as OrchestrationDecision.DirectReply
+        assertEquals("语义路由接管", decision.reply)
+        assertEquals(0, variantChatCalls)
+        assertEquals(1, fixture.routerCalls)
     }
 
     @Test
@@ -1177,6 +1233,25 @@ class MarsRootOrchestratorTest {
         assertEquals(listOf(pc), seen)
     }
 
+    private fun fixedVariantSessionController(resolved: ResolvedVariant): VariantSessionController {
+        val snapshot = VariantUiSnapshot(active = resolved)
+        return object : VariantSessionController {
+            override fun currentSnapshot(): VariantUiSnapshot = snapshot
+            override fun addListener(listener: (VariantUiSnapshot) -> Unit): () -> Unit = {}
+            override fun routeTurn(userInput: String, context: VariantRoutingContext): ResolvedVariant = resolved
+            override fun setLocked(locked: Boolean, nowMs: Long): VariantUiSnapshot = snapshot
+            override fun resetToGeneral(reason: VariantResolutionReason, nowMs: Long): VariantUiSnapshot = snapshot
+            override fun selectVariant(variantId: String, lock: Boolean, nowMs: Long): VariantUiSnapshot = snapshot
+            override fun onNewSession(sessionId: String?, nowMs: Long): VariantUiSnapshot = snapshot
+            override fun recordTurnOutcome(variantId: String, outcome: VariantTurnOutcome, nowMs: Long): VariantUiSnapshot = snapshot
+            override fun confirmPromotion(suggestion: VariantPromotionSuggestion, nowMs: Long): VariantUiSnapshot = snapshot
+            override fun dismissPromotion(variantId: String): VariantUiSnapshot = snapshot
+            override fun rollbackPromotedVariant(variantId: String, nowMs: Long): VariantUiSnapshot = snapshot
+            override fun deletePromotedVariant(variantId: String): VariantUiSnapshot = snapshot
+            override fun refresh(nowMs: Long): VariantUiSnapshot = snapshot
+        }
+    }
+
     private fun withFixture(test: (Fixture) -> Unit) {
         test(Fixture(routeCatalog(
             LocalAppEntry("com.sankuai.meituan", "美团", listOf("美团")),
@@ -1195,6 +1270,8 @@ class MarsRootOrchestratorTest {
         var offer: (String, String) -> SteeringSubmission? = { _, _ -> null }
         var remember: (String) -> Boolean = { false }
         var chatConversation: ((String, () -> Boolean, (String) -> Unit, ChatAttachment?) -> OrchestrationDecision.DirectReply)? = null
+        var variantSessionController: VariantSessionController? = null
+        var variantChatConversation: ((String, ResolvedVariant, () -> Boolean, (String) -> Unit, ChatAttachment?) -> OrchestrationDecision.DirectReply)? = null
         var routeAsTextOnly: (String) -> Boolean = { false }
         var locationProvider = UserLocationProvider { null }
         var hasWebResearch: (String) -> Boolean = { false }
@@ -1227,6 +1304,8 @@ class MarsRootOrchestratorTest {
             priceComparisonEnabled = { true },
             routeAsTextOnly = routeAsTextOnly,
             chatConversation = chatConversation,
+            variantSessionController = variantSessionController,
+            variantChatConversation = variantChatConversation,
             userLocationProvider = locationProvider,
             hasWebResearch = hasWebResearch,
             hasRecentModuleActivity = hasRecentModuleActivity,

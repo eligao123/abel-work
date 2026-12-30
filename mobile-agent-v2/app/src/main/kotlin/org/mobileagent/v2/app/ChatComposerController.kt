@@ -133,6 +133,17 @@ internal object CompilationRoutePolicy {
     }
 }
 
+private val abelCodingAddress = Regex(
+    """^(?:请?\s*(?:让\s*电脑上的\s*Abel|(?:让|用)\s*Abel\s*在(?:已配对的)?电脑上)|(?:on\s+)?(?:my|the)\s+paired\s+computer\s+(?:please\s+)?use\s+Abel\s+to\b|(?:please\s+)?use\s+Abel\s+on\s+(?:my|the)\s+(?:paired\s+)?computer\s+to\b)\s*[：:,，]?\s*""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun abelCodingGoal(text: String): String? {
+    val message = text.trim()
+    val address = abelCodingAddress.find(message) ?: return null
+    return message.substring(address.range.last + 1).trim().takeIf(String::isNotBlank)
+}
+
 internal interface ChatComposerUiHost {
     fun isDestroyed(): Boolean
     fun activeTabIsChat(): Boolean
@@ -176,6 +187,7 @@ internal class ChatComposerController(
     private val host: ChatComposerUiHost,
     private val hasPairedHostProvider: () -> Boolean = { false },
     private val onHostPlanRequested: ((String) -> Unit)? = null,
+    private val onAbelCodingRequested: ((userText: String, goal: String) -> Unit)? = null,
 ) {
     @Volatile var composerThinkingEffort: ReasoningEffort? = null
         private set
@@ -258,6 +270,23 @@ internal class ChatComposerController(
         if (runtime.elderCare && SwarmTriggerGate.isExplicitCommand(trimmedSlash)) {
             host.showToast("关怀模式下已锁定多角色协同。")
             return false
+        }
+        val codingRequest = onAbelCodingRequested
+        if (manualComposer && runtime.activeTab == MainTab.CHAT && codingRequest != null) {
+            val goal = abelCodingGoal(text)
+            if (goal != null) {
+                val blocked = when {
+                    duringLiveCall -> "电脑编程任务请在普通文字对话中提交。"
+                    attachment != null -> "请移除附件后提交电脑编程任务。"
+                    runtime.elderCare -> "关怀模式下已锁定电脑编程入口。"
+                    EmergencyStopBus.GLOBAL.isKilled() -> "全局急停已触发，电脑任务未提交。"
+                    Gate1TaintScanner.containsTaint(text) -> "安全检查拦截了这个电脑任务。"
+                    !canSubmitConversation() -> "请先处理当前对话任务。"
+                    else -> null
+                }
+                if (blocked != null) host.showToast(blocked) else codingRequest(text, goal)
+                return true
+            }
         }
         if (manualComposer && runtime.activeTab == MainTab.CHAT &&
             RemoteAuditedCommandRoutePolicy.isRemoteDirective(trimmedSlash)

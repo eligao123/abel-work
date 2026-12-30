@@ -15,11 +15,16 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import org.mobileagent.v2.app.ui.widget.Ma60WatchlistCardView
+import org.mobileagent.v2.app.ui.widget.Ma60WatchlistEntry
+import org.mobileagent.v2.app.ui.widget.MarsCopyFeedback
 import org.mobileagent.v2.app.ui.widget.MarsDrawables
+import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler.Role
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
+import org.mobileagent.v2.app.ui.theme.MarsShape
 import org.mobileagent.v2.app.ui.theme.MarsThemeController
 import org.mobileagent.v2.app.ui.theme.MarsThemedSpinnerAdapter
 import java.util.Locale
@@ -139,7 +144,31 @@ class QuantPanelView(
             12f,
         ).apply { typeface = Typeface.MONOSPACE }
         parityCard.addView(parityHashes)
+        val copyHashesBtn = label("复制", 12f).apply {
+            setPadding(dp(MarsDimens.SPACE_SM), dp(MarsDimens.SPACE_XXS), dp(MarsDimens.SPACE_SM), dp(MarsDimens.SPACE_XXS))
+            minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            gravity = android.view.Gravity.CENTER
+            background = MarsDrawables.roundedRect(activity, palette.bgSurfaceAlt, palette.borderSubtle, MarsShape.CAPSULE_RADIUS_DP)
+        }
+        MarsCopyFeedback.bind(copyHashesBtn, "Golden Parity SHA-256", { parityHashes.text.toString() }, palette, idleLabel = "复制哈希")
+        parityCard.addView(copyHashesBtn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(MarsDimens.SPACE_XXS) })
         body.addView(parityCard)
+
+        val watchlistCard = Ma60WatchlistCardView(activity).apply {
+            applyPalette(palette)
+            submitEntries(
+                listOf(
+                    Ma60WatchlistEntry("510300.SH", "沪深300ETF", 3.942, 2.38, "多头排列"),
+                    Ma60WatchlistEntry("510500.SH", "中证500ETF", 5.716, -1.14, "回踩 MA60"),
+                    Ma60WatchlistEntry("159915.SZ", "创业板ETF", 2.185, 4.82, "强势偏离"),
+                ),
+                animate = false,
+            )
+            onSymbolClicked = { entry -> symbolInput.setText(entry.symbol) }
+        }
+        body.addView(watchlistCard, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(MarsDimens.SPACE_SM)
+        })
 
         // Card 2: Local .mkb Streaming Import & Dual Parity / Rhai Sandbox
         val localCard = card()
@@ -625,9 +654,9 @@ class QuantPanelView(
 
     private fun card(): LinearLayout = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(12), dp(10), dp(12), dp(12))
-        background = MarsDrawables.roundedRect(activity, palette.surfaceElevated, palette.borderSubtle, 8)
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+        setPadding(dp(MarsDimens.CARD_PADDING_H_DP), dp(MarsDimens.CARD_PADDING_V_DP), dp(MarsDimens.CARD_PADDING_H_DP), dp(MarsDimens.CARD_PADDING_V_DP))
+        background = MarsDrawables.roundedRect(activity, palette.surfaceElevated, palette.borderSubtle, MarsShape.CARD_RADIUS_DP)
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(MarsDimens.SPACE_SM) }
     }
 
     private fun heading(text: String) = label(text, 16f).apply {

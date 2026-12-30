@@ -395,6 +395,7 @@ internal object EmergencyStopCapsule {
             EdgeAction.EMERGENCY_STOP -> {
                 bus.triggerKill(EmergencyStopSource.FLOATING_PILL)
                 resetPanel()
+                showKilledReceiptToast(appContext)
             }
             EdgeAction.CANCEL_TASK -> {
                 val taskId = request.taskId ?: return
@@ -545,6 +546,22 @@ internal object EmergencyStopCapsule {
             density = density,
         )
     }
+}
+
+internal const val ESTOP_RECEIPT_TOAST = "已物理急停 · 所有控机与语音任务已中止"
+internal const val ESTOP_RECEIPT_THROTTLE_MS = 1_500L
+
+@Volatile
+private var lastEstopReceiptToastAtMs: Long = Long.MIN_VALUE
+
+internal fun estopReceiptToastDue(nowMs: Long, lastMs: Long): Boolean =
+    lastMs == Long.MIN_VALUE || nowMs - lastMs >= ESTOP_RECEIPT_THROTTLE_MS
+
+/** One clear receipt for the E-Stop tap; throttled so overlay + activity paths never double-toast. */
+internal fun showKilledReceiptToast(context: Context, nowMs: Long = SystemClock.elapsedRealtime()) {
+    if (!estopReceiptToastDue(nowMs, lastEstopReceiptToastAtMs)) return
+    lastEstopReceiptToastAtMs = nowMs
+    runCatching { Toast.makeText(context.applicationContext, ESTOP_RECEIPT_TOAST, Toast.LENGTH_LONG).show() }
 }
 
 internal object EmergencyStopTaskDispatchPolicy {

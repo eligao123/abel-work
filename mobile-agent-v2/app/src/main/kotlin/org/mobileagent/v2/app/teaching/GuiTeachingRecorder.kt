@@ -1,6 +1,7 @@
 package org.mobileagent.v2.app.teaching
 
 import org.mobileagent.v2.app.EmergencyStopBus
+import org.mobileagent.v2.app.MeituanSearchVerification
 
 /** Contains metadata only. In particular there is no event text, beforeText, or input value field. */
 internal data class GuiTeachingInteraction(
@@ -10,6 +11,7 @@ internal data class GuiTeachingInteraction(
     val contentDescription: String? = null,
     val textLabel: String? = null,
     val bounds: GuiTeachingBounds? = null,
+    val control: GuiTeachingControl? = null,
 )
 
 internal data class GuiTeachingFrame(
@@ -25,7 +27,13 @@ internal class GuiTeachingRecorder(
     private val eventClockMs: () -> Long = { 0L },
 ) {
     enum class Phase { IDLE, RECORDING, REVIEW_READY }
-    data class Status(val phase: Phase, val appPackage: String? = null, val steps: Int = 0, val block: GuiTeachingBlock? = null)
+    data class Status(
+        val phase: Phase,
+        val appPackage: String? = null,
+        val steps: Int = 0,
+        val block: GuiTeachingBlock? = null,
+        val reviewHint: String? = null,
+    )
 
     private sealed interface State {
         data class Idle(val block: GuiTeachingBlock? = null) : State
@@ -55,7 +63,10 @@ internal class GuiTeachingRecorder(
     fun status(): Status = when (val current = state) {
         is State.Idle -> Status(Phase.IDLE, block = current.block)
         is State.Recording -> Status(Phase.RECORDING, current.appPackage, current.steps.size)
-        is State.Review -> Status(Phase.REVIEW_READY, current.draft.appPackage, current.draft.steps.size, current.block)
+        is State.Review -> Status(
+            Phase.REVIEW_READY, current.draft.appPackage, current.draft.steps.size, current.block,
+            searchReviewHint(current.draft),
+        )
     }
 
     @Synchronized
@@ -99,12 +110,13 @@ internal class GuiTeachingRecorder(
             contentDescPattern = interaction.contentDescription,
             normalizedTextPattern = interaction.textLabel,
             relativeBoundsHint = interaction.bounds,
+            control = interaction.control,
         )
         GuiTeachingSafety.block(draft)?.let { return abort(it) }
         val step = GuiTeachingSafety.cleanStep(draft, current.steps.size + 1, current.sawInput)
         current.sawInput = current.sawInput || interaction.action == GuiTeachingAction.INPUT_SLOT
         if (step.actionType != GuiTeachingAction.BACK && step.resourceIdPattern == null &&
-            step.normalizedTextPattern == null && step.contentDescPattern == null &&
+            step.normalizedTextPattern == null && step.contentDescPattern == null && step.control == null &&
             (step.actionType != GuiTeachingAction.INPUT_SLOT || step.relativeBoundsHint == null)
         ) return
         current.appPackage = frame.appPackage
@@ -165,6 +177,16 @@ internal class GuiTeachingRecorder(
         if (state !is State.Idle || block == null) state = State.Idle(block)
     }
 
+    private fun searchReviewHint(draft: GuiTeachingDraft): String? {
+        if (!MeituanSearchVerification.isMeituan(draft.appPackage) || "搜索" !in draft.intentPattern) return null
+        val input = draft.steps.indexOfLast { it.actionType == GuiTeachingAction.INPUT_SLOT }
+        if (input < 0) return "没录到输入关键词。可取消后重新录制。"
+        if (draft.steps.drop(input + 1).none { it.control == GuiTeachingControl.SEARCH_BUTTON }) {
+            return "没录到输入后点击「搜索」。可取消后重新录制。"
+        }
+        return null
+    }
+
     /** Undoes the most recent recorded interaction step during active recording. */
     @Synchronized
     fun undoLastStep(): Boolean {
@@ -183,23 +205,23 @@ internal class GuiTeachingRecorder(
     /** Returns redacted, human-readable labels for the most recent recorded or staged steps. */
     @Synchronized
     fun recentStepSummaries(limit: Int = 3): List<String> {
-        val safeLimit = limit.coerceIn(1, 10)
+        val safeLimit = limit.coerceIn(1, GuiTeachingSafety.MAX_STEPS)
         val steps = when (val current = state) {
             is State.Recording -> current.steps
             is State.Review -> current.draft.steps
             is State.Idle -> return emptyList()
         }
         return steps.takeLast(safeLimit).map { step ->
-            val target = step.normalizedTextPattern
+            val target = "搜索".takeIf { step.control == GuiTeachingControl.SEARCH_BUTTON }
+                ?: step.normalizedTextPattern
                 ?: step.contentDescPattern
                 ?: step.resourceIdPattern?.substringAfter(":id/")
-                ?: step.relativeBoundsHint?.name?.lowercase()
             when (step.actionType) {
                 GuiTeachingAction.CLICK -> if (target != null) "点击「$target」" else "点击目标"
                 GuiTeachingAction.LONG_CLICK -> if (target != null) "长按「$target」" else "长按目标"
                 GuiTeachingAction.SCROLL -> "页面滚动"
                 GuiTeachingAction.BACK -> "系统返回"
-                GuiTeachingAction.INPUT_SLOT -> "输入${target ?: "槽位"}"
+                GuiTeachingAction.INPUT_SLOT -> "输入文本（按任务填入）"
             }
         }
     }
@@ -214,7 +236,7 @@ internal class GuiTeachingRecorder(
     private fun sameTarget(a: GuiTeachingStep, b: GuiTeachingStep): Boolean {
         if (a.actionType != b.actionType) return false
         if (a.resourceIdPattern != b.resourceIdPattern || a.normalizedTextPattern != b.normalizedTextPattern ||
-            a.contentDescPattern != b.contentDescPattern
+            a.contentDescPattern != b.contentDescPattern || a.control != b.control
         ) return false
         return a.resourceIdPattern != null || a.relativeBoundsHint == b.relativeBoundsHint
     }

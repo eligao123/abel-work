@@ -20,6 +20,7 @@ enum class TimelineCardKind {
     REMOTE_COMMAND_CONFIRMATION_CARD,
     WORKSTATION_PLAN_CARD,
     WORKSTATION_DELIVERY_CARD,
+    VIDEO_DELIVERY_CARD,
 }
 
 /** Lifecycle of a foreground device-control task card. */
@@ -138,7 +139,8 @@ object MarsTimelineCardSpec {
         TimelineCardKind.SOUL_DIFF_CARD -> card(CardSurface.SURFACE, MarsSemantic.ACCENT, false, null)
         TimelineCardKind.REMOTE_COMMAND_CONFIRMATION_CARD,
         TimelineCardKind.WORKSTATION_PLAN_CARD -> card(CardSurface.SURFACE, MarsSemantic.ACCENT, false, null)
-        TimelineCardKind.WORKSTATION_DELIVERY_CARD ->
+        TimelineCardKind.WORKSTATION_DELIVERY_CARD,
+        TimelineCardKind.VIDEO_DELIVERY_CARD ->
             card(CardSurface.SURFACE, MarsSemantic.SUCCESS, false, MarsFeedbackCue.TASK_COMPLETE)
         TimelineCardKind.GATE_BLOCK_CARD -> card(CardSurface.SURFACE, MarsSemantic.DANGER, false, MarsFeedbackCue.HARD_STOP)
     }

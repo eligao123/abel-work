@@ -19,13 +19,35 @@ class HybridRagStore(
         private set
 
     init {
+        // Base tables must commit independently: older SQLite builds without FTS5 reject the
+        // virtual-table DDL, and rolling the whole transaction back would leave RAG unusable.
         store.transaction {
             execute(CREATE_CHUNKS_TABLE)
             execute(CREATE_CHUNKS_SOURCE_INDEX)
             execute(CREATE_EMBEDDINGS_TABLE)
-            if (enableFts5) {
-                fts5Available = try {
-                    execute(CREATE_FTS_TABLE)
+        }
+        if (enableFts5) {
+            // Probe the SQLite compile options first so devices without FTS5 never execute the
+            // virtual-table DDL (which would emit "E SQLiteLog: no such module: fts5").
+            val compileOptionEnabled = try {
+                store.transaction {
+                    query(FTS5_COMPILE_OPTION_SQL)
+                        .firstOrNull()
+                        ?.values
+                        ?.firstOrNull()
+                        .asLongValue() == 1L
+                }
+            } catch (_: Exception) {
+                false
+            }
+            fts5Available = if (!compileOptionEnabled) {
+                false
+            } else {
+                try {
+                    store.transaction {
+                        execute(CREATE_FTS_TABLE)
+                        query("SELECT chunk_key FROM rag_chunks_fts LIMIT 0")
+                    }
                     true
                 } catch (_: Exception) {
                     false
@@ -294,24 +316,26 @@ class HybridRagStore(
         includeLocalOnly: Boolean = true,
         localPrivateOnly: Boolean = false,
     ): RagSearchResult {
-        val lexicalEngine = if (fts5Available) RagEngine.FTS5 else RagEngine.FALLBACK_LIKE
+        val initialEngine = if (fts5Available) RagEngine.FTS5 else RagEngine.FALLBACK_LIKE
         val trimmedQuery = query.trim()
         if (trimmedQuery.isEmpty() || topK <= 0) {
             return RagSearchResult(
                 hits = emptyList(),
-                engine = lexicalEngine,
+                engine = initialEngine,
                 degradedReason = if (provider == null) "no_provider" else null,
             )
         }
         val limit = topK.coerceAtMost(MAX_TOP_K)
-        val lexicalHits = searchLexical(
+        val outcome = searchLexical(
             query = trimmedQuery,
             topK = limit,
             sourceTypes = sourceTypes,
             includeLocalOnly = includeLocalOnly,
             localPrivateOnly = localPrivateOnly,
-            preferredEngine = lexicalEngine,
+            preferredEngine = initialEngine,
         )
+        val lexicalHits = outcome.hits
+        val lexicalEngine = outcome.engine
         if (provider == null) {
             return degradedResult(lexicalHits, limit, lexicalEngine, "no_provider")
         }
@@ -414,6 +438,11 @@ class HybridRagStore(
         }
     }
 
+    private data class LexicalSearchOutcome(
+        val hits: List<LexicalHit>,
+        val engine: RagEngine,
+    )
+
     private fun searchLexical(
         query: String,
         topK: Int,
@@ -421,19 +450,22 @@ class HybridRagStore(
         includeLocalOnly: Boolean,
         localPrivateOnly: Boolean,
         preferredEngine: RagEngine,
-    ): List<LexicalHit> {
+    ): LexicalSearchOutcome {
         if (preferredEngine != RagEngine.FTS5 || !fts5Available) {
-            return searchFallbackLike(query, topK, sourceTypes, includeLocalOnly, localPrivateOnly)
+            return LexicalSearchOutcome(
+                searchFallbackLike(query, topK, sourceTypes, includeLocalOnly, localPrivateOnly),
+                RagEngine.FALLBACK_LIKE,
+            )
         }
         val tokens = CjkTokenizer.tokenizeTokens(query, MAX_QUERY_TOKENS)
-        if (tokens.isEmpty()) return emptyList()
+        if (tokens.isEmpty()) return LexicalSearchOutcome(emptyList(), RagEngine.FTS5)
         val matchExpression = tokens.joinToString(" OR ") { token ->
             "\"" + token.replace("\"", "\"\"") + "\""
         }
         val args = ArrayList<Any?>()
         args.add(matchExpression)
         val sql = StringBuilder()
-        sql.append("SELECT c.chunk_key, c.source_type, c.source_id, c.title, c.redacted_text, c.local_only, ")
+        sql.append("SELECT c.chunk_key, c.source_type, c.source_id, c.title, c.redacted_text, c.local_only, c.updated_at, ")
         sql.append("bm25(rag_chunks_fts) AS lexical_score ")
         sql.append("FROM rag_chunks_fts JOIN rag_chunks c ON c.chunk_key = rag_chunks_fts.chunk_key ")
         sql.append("WHERE rag_chunks_fts MATCH ? ")
@@ -445,15 +477,19 @@ class HybridRagStore(
             store.transaction { query(sql.toString(), args) }
         } catch (_: Exception) {
             fts5Available = false
-            return searchFallbackLike(query, topK, sourceTypes, includeLocalOnly, localPrivateOnly)
+            return LexicalSearchOutcome(
+                searchFallbackLike(query, topK, sourceTypes, includeLocalOnly, localPrivateOnly),
+                RagEngine.FALLBACK_LIKE,
+            )
         }
-        return rows.mapNotNull { map ->
+        val hits = rows.mapNotNull { map ->
             val chunk = map.toStoredChunk() ?: return@mapNotNull null
             val bm25 = map["lexical_score"].asDoubleValue()
             val score = if (bm25.isFinite()) -bm25 else 0.0
             LexicalHit(chunk, score)
         }.sortedWith(compareByDescending<LexicalHit> { it.score }.thenBy { it.chunk.chunkKey })
             .take(candidateLimit)
+        return LexicalSearchOutcome(hits, RagEngine.FTS5)
     }
 
     private fun searchFallbackLike(
@@ -467,7 +503,7 @@ class HybridRagStore(
         if (tokens.isEmpty()) return emptyList()
         val args = ArrayList<Any?>()
         val sql = StringBuilder()
-        sql.append("SELECT c.chunk_key, c.source_type, c.source_id, c.title, c.redacted_text, c.local_only ")
+        sql.append("SELECT c.chunk_key, c.source_type, c.source_id, c.title, c.redacted_text, c.local_only, c.updated_at ")
         sql.append("FROM rag_chunks c WHERE 1 = 1 ")
         appendChunkFilters(sql, args, sourceTypes, includeLocalOnly, localPrivateOnly)
         sql.append("AND (")
@@ -510,7 +546,7 @@ class HybridRagStore(
         args.add(modelId)
         args.add(dim)
         val sql = StringBuilder()
-        sql.append("SELECT c.chunk_key, c.source_type, c.source_id, c.title, c.redacted_text, c.local_only, ")
+        sql.append("SELECT c.chunk_key, c.source_type, c.source_id, c.title, c.redacted_text, c.local_only, c.updated_at, ")
         sql.append("e.vec_blob, e.dim ")
         sql.append("FROM rag_embeddings e JOIN rag_chunks c ON c.chunk_key = e.chunk_key ")
         sql.append("WHERE e.model_id = ? AND e.dim = ? ")
@@ -574,6 +610,7 @@ class HybridRagStore(
         score = score,
         engine = engine,
         chunkKey = chunk.chunkKey,
+        updatedAtMs = chunk.updatedAt,
     )
 
     private fun snippetOf(text: String): String =
@@ -601,6 +638,7 @@ class HybridRagStore(
             title = this["title"] as? String ?: "",
             redactedText = this["redacted_text"] as? String ?: "",
             localOnly = this["local_only"].asBooleanValue(),
+            updatedAt = this["updated_at"].asLongValue(),
         )
     }
 
@@ -619,6 +657,7 @@ class HybridRagStore(
         val title: String,
         val redactedText: String,
         val localOnly: Boolean,
+        val updatedAt: Long = 0L,
     )
 
     private data class LexicalHit(val chunk: StoredChunk, val score: Double)
@@ -657,6 +696,8 @@ class HybridRagStore(
                 "updated_at INTEGER NOT NULL, " +
                 "PRIMARY KEY (chunk_key, model_id, dim))"
 
+        private const val FTS5_COMPILE_OPTION_SQL =
+            "SELECT sqlite_compileoption_used('ENABLE_FTS5') AS fts5_enabled"
         private const val CREATE_FTS_TABLE =
             "CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(" +
                 "chunk_key UNINDEXED, title, cjk_tokens)"

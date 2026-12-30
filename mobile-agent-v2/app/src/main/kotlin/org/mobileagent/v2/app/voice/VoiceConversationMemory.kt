@@ -5,6 +5,7 @@ import org.mobileagent.v2.kernel.SensitiveTextRedactor
 data class VoiceMemoryTurn(
     val role: String,
     val content: String,
+    val createdAtMs: Long = 0L,
 ) {
     init {
         require(role == ROLE_USER || role == ROLE_ASSISTANT) { "unsupported voice memory role: $role" }

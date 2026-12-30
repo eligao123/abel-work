@@ -119,4 +119,16 @@ class MarsMarkdownRendererTest {
         assertTrue(blocks[4] is MarkdownBlock.CodeBlock)
         assertTrue(blocks[5] is MarkdownBlock.Paragraph)
     }
+
+    @Test
+    fun hyphenBulletAndNumberedListsKeepOneItemPerLine() {
+        val bulletBlocks = MarsMarkdownParser.parse("- **晨间简报**: 先看邮件\n- **日程规划**: 十点评审")
+        val bullets = bulletBlocks.single() as MarkdownBlock.BulletList
+        assertEquals(listOf("**晨间简报**: 先看邮件", "**日程规划**: 十点评审"), bullets.items)
+
+        val numberedBlocks = MarsMarkdownParser.parse("1. 重点项目复盘\n2. 截止时间核对\n3. 今日行动排序")
+        val numbered = numberedBlocks.single() as MarkdownBlock.BulletList
+        assertEquals(3, numbered.items.size)
+        assertEquals("重点项目复盘", numbered.items[0])
+    }
 }

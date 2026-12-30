@@ -50,6 +50,11 @@ EMBEDDING_TIMEOUT_DEFAULT_MS = 2000
 EMBEDDING_TIMEOUT_MIN_MS = 200
 EMBEDDING_TIMEOUT_MAX_MS = 5000
 DB_FILE_NAME = "local_rag.db"
+INDEX_CACHE_FILE_NAME = "local_rag_index_cache.json"
+INDEX_CACHE_VERSION = 1
+INDEX_CACHE_MAX_ENTRIES = 2048
+INDEX_CACHE_MAX_BYTES = 1024 * 1024
+_INDEX_CACHE_MEMORY = {}
 PRIVACY_SCOPE_STANDARD = "standard"
 PRIVACY_SCOPE_LOCAL_ONLY = "local_only"
 PRIVACY_SCOPES = (PRIVACY_SCOPE_STANDARD, PRIVACY_SCOPE_LOCAL_ONLY)
@@ -1193,6 +1198,116 @@ def _resolve_data_dir(data_dir):
     return os.path.realpath(candidate)
 
 
+def _index_cache_path(db_path):
+    return os.path.join(os.path.dirname(db_path), INDEX_CACHE_FILE_NAME)
+
+
+def _index_cache_entry(
+    root_path, rel_path, mtime_ns, size_bytes, content_sha256, privacy_scope, now_ms
+):
+    return {
+        "root_path": root_path,
+        "rel_path": rel_path,
+        "mtime_ns": int(mtime_ns),
+        "size_bytes": int(size_bytes),
+        "content_sha256": content_sha256,
+        "privacy_scope": privacy_scope,
+        "updated_at": int(now_ms),
+    }
+
+
+def _valid_index_cache_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    root, rel = entry.get("root_path"), entry.get("rel_path")
+    digest, scope = entry.get("content_sha256"), entry.get("privacy_scope")
+    mtime, size, updated = entry.get("mtime_ns"), entry.get("size_bytes"), entry.get("updated_at")
+    return (
+        isinstance(root, str) and 0 < len(root) <= 4096 and os.path.isabs(root)
+        and isinstance(rel, str) and 0 < len(rel) <= 4096
+        and not rel.startswith("/") and ".." not in rel.split("/")
+        and isinstance(digest, str) and len(digest) == 64
+        and all(c in "0123456789abcdef" for c in digest)
+        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (mtime, size))
+        and scope in PRIVACY_SCOPES
+        and isinstance(updated, int) and not isinstance(updated, bool)
+    )
+
+
+def _load_index_cache(path):
+    entries = {}
+    read_failed = False
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(INDEX_CACHE_MAX_BYTES + 1)
+        if len(raw) <= INDEX_CACHE_MAX_BYTES:
+            payload = json.loads(raw.decode("utf-8"))
+            if (
+                isinstance(payload, dict)
+                and payload.get("version") == INDEX_CACHE_VERSION
+                and isinstance(payload.get("entries"), list)
+            ):
+                for entry in payload["entries"][:INDEX_CACHE_MAX_ENTRIES]:
+                    if _valid_index_cache_entry(entry):
+                        entries[(entry["root_path"], entry["rel_path"])] = dict(entry)
+    except OSError:
+        read_failed = True
+    except (ValueError, UnicodeDecodeError, TypeError):
+        entries = {}
+    if not entries and read_failed and path in _INDEX_CACHE_MEMORY:
+        entries = {key: dict(value) for key, value in _INDEX_CACHE_MEMORY[path].items()}
+    if entries:
+        _INDEX_CACHE_MEMORY[path] = {key: dict(value) for key, value in entries.items()}
+    return entries
+
+
+def _save_index_cache(path, entries):
+    ordered = sorted(entries.values(), key=lambda entry: entry["updated_at"], reverse=True)
+    ordered = [dict(entry) for entry in ordered[:INDEX_CACHE_MAX_ENTRIES]]
+    while ordered and len(
+        _serialize({"version": INDEX_CACHE_VERSION, "entries": ordered})
+    ) > INDEX_CACHE_MAX_BYTES:
+        ordered.pop()
+    _INDEX_CACHE_MEMORY[path] = {
+        (entry["root_path"], entry["rel_path"]): dict(entry) for entry in ordered
+    }
+    encoded = _serialize({"version": INDEX_CACHE_VERSION, "entries": ordered})
+    temp_path = "%s.%d.%d.tmp" % (path, os.getpid(), time.monotonic_ns())
+    try:
+        fd = os.open(
+            temp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except OSError:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+
+
+def _invalidate_index_cache(db_path, root_path=None):
+    path = _index_cache_path(db_path)
+    entries = _load_index_cache(path)
+    if root_path is None:
+        entries = {}
+    else:
+        entries = {
+            key: value for key, value in entries.items() if key[0] != root_path
+        }
+    _save_index_cache(path, entries)
+
+
+def _read_file_bounded(real_path, max_file_bytes):
+    with open(real_path, "rb") as handle:
+        return handle.read(max_file_bytes + 1)
+
+
 def _handle_index(conn, db_path, data, allow_fts5):
     requested_scope = data.get("privacy_scope")
     if requested_scope is None:
@@ -1222,6 +1337,9 @@ def _handle_index(conn, db_path, data, allow_fts5):
     events = _list_events(roots)
     if cursor_key is not None:
         events = [event for event in events if (event[1], event[2]) > cursor_key]
+    cache_path = _index_cache_path(db_path)
+    index_cache = _load_index_cache(cache_path)
+    cache_dirty = False
     processed_files = 0
     skipped_files = 0
     denied_files = 0
@@ -1265,24 +1383,12 @@ def _handle_index(conn, db_path, data, allow_fts5):
             skipped_files += 1
             continue
         if metadata.st_size > max_file_bytes:
-            skipped_files += 1
-            continue
-        try:
-            with open(real_path, "rb") as handle:
-                raw_bytes = handle.read(max_file_bytes + 1)
-        except OSError:
-            skipped_files += 1
-            continue
-        if len(raw_bytes) > max_file_bytes or b"\x00" in raw_bytes:
-            skipped_files += 1
-            continue
-        try:
-            text = raw_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
+            if index_cache.pop((root_path, rel_path), None) is not None:
+                cache_dirty = True
             skipped_files += 1
             continue
         mtime_ns = int(metadata.st_mtime_ns)
-        size_bytes = len(raw_bytes)
+        stat_size = int(metadata.st_size)
         effective_scope = requested_scope
         if _has_local_only_sentinel(root_path, rel_path):
             effective_scope = PRIVACY_SCOPE_LOCAL_ONLY
@@ -1293,16 +1399,57 @@ def _handle_index(conn, db_path, data, allow_fts5):
             "WHERE root_path = ? AND rel_path = ?",
             (root_path, rel_path),
         ).fetchone()
+        cache_key = (root_path, rel_path)
+        cached = index_cache.get(cache_key)
+        if (
+            existing is not None
+            and cached is not None
+            and cached["rel_path"] == rel_path
+            and cached["mtime_ns"] == mtime_ns
+            and cached["size_bytes"] == stat_size
+            and cached["content_sha256"] == existing["content_sha256"]
+            and cached["privacy_scope"] == effective_scope
+            and int(existing["mtime_ns"]) == mtime_ns
+            and int(existing["size_bytes"]) == stat_size
+            and (existing["privacy_scope"] or PRIVACY_SCOPE_STANDARD) == effective_scope
+        ):
+            skipped_files += 1
+            continue
+        try:
+            raw_bytes = _read_file_bounded(real_path, max_file_bytes)
+        except OSError:
+            if index_cache.pop(cache_key, None) is not None:
+                cache_dirty = True
+            skipped_files += 1
+            continue
+        if len(raw_bytes) > max_file_bytes or b"\x00" in raw_bytes:
+            if index_cache.pop(cache_key, None) is not None:
+                cache_dirty = True
+            skipped_files += 1
+            continue
+        try:
+            text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            if index_cache.pop(cache_key, None) is not None:
+                cache_dirty = True
+            skipped_files += 1
+            continue
+        size_bytes = len(raw_bytes)
+        now_ms = _now_ms()
         if (
             existing is not None
             and int(existing["mtime_ns"]) == mtime_ns
             and int(existing["size_bytes"]) == size_bytes
             and (existing["privacy_scope"] or PRIVACY_SCOPE_STANDARD) == effective_scope
         ):
+            index_cache[cache_key] = _index_cache_entry(
+                root_path, rel_path, mtime_ns, size_bytes,
+                existing["content_sha256"], effective_scope, now_ms,
+            )
+            cache_dirty = True
             skipped_files += 1
             continue
         file_hash = _sha256_bytes(raw_bytes)
-        now_ms = _now_ms()
         if existing is not None and existing["content_sha256"] == file_hash:
             conn.execute(
                 "UPDATE rag_files SET mtime_ns = ?, size_bytes = ?, privacy_scope = ?, "
@@ -1315,6 +1462,11 @@ def _handle_index(conn, db_path, data, allow_fts5):
                 (effective_scope, now_ms, root_path, rel_path),
             )
             conn.commit()
+            index_cache[cache_key] = _index_cache_entry(
+                root_path, rel_path, mtime_ns, size_bytes,
+                file_hash, effective_scope, now_ms,
+            )
+            cache_dirty = True
             if (existing["privacy_scope"] or PRIVACY_SCOPE_STANDARD) != effective_scope:
                 processed_files += 1
             else:
@@ -1392,6 +1544,11 @@ def _handle_index(conn, db_path, data, allow_fts5):
             ),
         )
         conn.commit()
+        index_cache[cache_key] = _index_cache_entry(
+            root_path, rel_path, mtime_ns, size_bytes,
+            file_hash, effective_scope, now_ms,
+        )
+        cache_dirty = True
         processed_files += 1
         indexed_chunks += len(new_chunks)
         if time.monotonic() >= deadline and len(events) > examined:
@@ -1428,6 +1585,14 @@ def _handle_index(conn, db_path, data, allow_fts5):
             )
             conn.commit()
             embedded_chunks = len(rows)
+    root_set = set(roots)
+    for cache_key in list(index_cache):
+        if cache_key[0] not in root_set:
+            continue
+        full_path = os.path.join(cache_key[0], *cache_key[1].split("/"))
+        if os.path.islink(full_path) or not os.path.isfile(full_path):
+            index_cache.pop(cache_key, None)
+            cache_dirty = True
     pruned_files = 0
     if prune_missing:
         for root_path in roots:
@@ -1439,8 +1604,12 @@ def _handle_index(conn, db_path, data, allow_fts5):
                 full_path = os.path.join(root_path, *rel_path.split("/"))
                 if os.path.islink(full_path) or not os.path.isfile(full_path):
                     _delete_file_rows(conn, root_path, rel_path, fts_available)
+                    if index_cache.pop((root_path, rel_path), None) is not None:
+                        cache_dirty = True
                     pruned_files += 1
         conn.commit()
+    if cache_dirty:
+        _save_index_cache(cache_path, index_cache)
     remaining = len(events) - examined
     has_more = bool(has_more or remaining > 0)
     next_cursor = _encode_cursor(last_key[0], last_key[1]) if has_more and last_key else None
@@ -1653,6 +1822,7 @@ def _handle_clear(conn, db_path, data, allow_fts5):
     conn.commit()
     remaining_files = conn.execute("SELECT COUNT(*) FROM rag_files").fetchone()[0]
     remaining_chunks = conn.execute("SELECT COUNT(*) FROM rag_chunks").fetchone()[0]
+    _invalidate_index_cache(db_path, target_root)
     db_bytes = os.path.getsize(db_path) if os.path.exists(db_path) else 0
     return {
         "status": "ok",

@@ -186,6 +186,12 @@ class AccessibilityTreePruner(
             isShoppingDeliveryHomepage(packageName, retained, viewportHeightPx, viewportWidthPx)
         ) {
             stripShoppingHomepageAds(retained, sources, viewportWidthPx, viewportHeightPx)
+        } else if (
+            shoppingHomepageAdStrip &&
+            packageName != null &&
+            packageName in SHOPPING_DELIVERY_HOMEPAGE_PACKAGES
+        ) {
+            stripShoppingSearchTopAdBanner(retained, sources, viewportWidthPx, viewportHeightPx)
         } else {
             Triple(retained.toList(), sources.toList(), emptyList())
         }
@@ -205,8 +211,27 @@ class AccessibilityTreePruner(
 
     private fun fingerprint(nodes: List<PrunedNode>, width: Int, height: Int): String {
         val filterTransient = nodes.size >= MIN_NODES_FOR_DYNAMIC_DEBOUNCE
+        val debounceMediaHeader = nodes.size >= MIN_NODES_FOR_MEDIA_HEADER_DEBOUNCE
+        val heroCarousels = if (debounceMediaHeader) {
+            nodes.filter { n ->
+                n.scrollable &&
+                    n.bounds.top <= (height * 2) / 100 &&
+                    n.bounds.width >= (width * 90) / 100 &&
+                    n.bounds.height in ((height * 18) / 100)..((height * 38) / 100)
+            }.map { it.bounds }
+        } else emptyList()
+        val horizontalMarquees = if (debounceMediaHeader) {
+            nodes.filter { n ->
+                n.scrollable &&
+                    n.bounds.top <= (height * 55) / 100 &&
+                    n.bounds.height in 1..((height * 6) / 100) &&
+                    n.bounds.width >= n.bounds.height * 3
+            }.map { it.bounds }
+        } else emptyList()
         val stableNodes = nodes.filterNot { node ->
-            isStorageTelemetryNode(node) || (filterTransient && isTransientDynamicBadgeNode(node))
+            isStorageTelemetryNode(node) ||
+                (filterTransient && isTransientDynamicBadgeNode(node)) ||
+                isHeroMediaOverlayControl(node, heroCarousels, height)
         }
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { output ->
@@ -218,14 +243,22 @@ class AccessibilityTreePruner(
                 val stableText = normalizeFingerprintField(node, node.text, width, height, nodes.size)
                 val stableDesc = normalizeFingerprintField(node, node.contentDescription, width, height, nodes.size)
                 val quantizeJitter = !storageTelemetry && shouldQuantizeDynamicCardBounds(node, width, height, nodes.size)
+                val marquee = if (!storageTelemetry && horizontalMarquees.isNotEmpty() && isNonInteractiveUnprotected(node)) {
+                    horizontalMarquees.firstOrNull { m ->
+                        node.bounds.top >= m.top - 8 &&
+                            node.bounds.bottom <= m.bottom + 8 &&
+                            node.bounds.left >= m.left - width / 2 &&
+                            node.bounds.right <= m.right + width / 2
+                    }
+                } else null
                 for (field in listOf(stableText, stableDesc, node.className, node.semanticRole)) {
                     val encoded = field?.encodeToByteArray()
                     output.writeInt(encoded?.size ?: -1)
                     if (encoded != null) output.write(encoded)
                 }
-                output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.left) else node.bounds.left)
+                output.writeInt(if (storageTelemetry) 0 else if (marquee != null) marquee.left else if (quantizeJitter) quantizePx(node.bounds.left) else node.bounds.left)
                 output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.top) else node.bounds.top)
-                output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.right) else node.bounds.right)
+                output.writeInt(if (storageTelemetry) 0 else if (marquee != null) marquee.right else if (quantizeJitter) quantizePx(node.bounds.right) else node.bounds.right)
                 output.writeInt(if (storageTelemetry) 0 else if (quantizeJitter) quantizePx(node.bounds.bottom) else node.bounds.bottom)
                 output.writeBoolean(node.clickable)
                 output.writeBoolean(node.editable)
@@ -243,6 +276,7 @@ class AccessibilityTreePruner(
         internal const val MAX_CAPTURE_NODES = 4_096
         internal const val MAX_RAW_TEXT_BYTES = 1_048_576
         private const val MIN_NODES_FOR_DYNAMIC_DEBOUNCE = 6
+        private const val MIN_NODES_FOR_MEDIA_HEADER_DEBOUNCE = 24
         private const val MAX_SEARCH_HOTWORD_LENGTH = 24
 
         private val PROTECTED_FINGERPRINT_TEXT = Regex(
@@ -319,13 +353,15 @@ class AccessibilityTreePruner(
             "me.ele",
         )
         private val HARD_NON_HOMEPAGE_MARKERS = Regex(
-            "(?:加入购物车|去结算|提交订单|确认订单|立即支付|选规格|店铺评价|品牌自营|商品详情)",
+            "(?:加入购物车|去结算|提交订单|确认订单|立即支付|选规格|店铺评价|商品详情)",
             RegexOption.IGNORE_CASE,
         )
+        private val BRAND_SELF_RUN_MARKER = Regex("品牌自营")
         private val SEARCH_SORT_MARKERS = Regex("^(?:综合排序|销量最高|评分最高)$")
-        private val HOMEPAGE_BOTTOM_NAV_LABELS = Regex(
-            "^(?:首页|外卖|超市|购物车|我的|消息|分类|闪购|秒送|团购|逛|新品|点餐|订单|会员)$",
+        internal val HOMEPAGE_BOTTOM_NAV_LABELS = Regex(
+            "^(?:首页|外卖|超市|购物车|我的|消息|分类|闪购|秒送|团购|逛|新品|点餐|订单|会员|神抢手|神券|拼好饭|特价团|精选|发现|美食)(?:\\s*\\d+\\+?)?$",
         )
+        private val SEARCH_ICON_LABEL = Regex("^(?:搜索框|搜索|search)$", RegexOption.IGNORE_CASE)
         private val HOMEPAGE_POPUP_DISMISS = Regex(
             "(?:^[×✕✖xX]$|关闭弹窗|关闭广告|跳过广告|^关闭$|^跳过$|^取消$|^暂不$|^以后再说$|^我知道了$|^不再提示$|^close$|^skip$|^dismiss$)",
             RegexOption.IGNORE_CASE,
@@ -338,6 +374,94 @@ class AccessibilityTreePruner(
             "(?:广告|推广|直播|秒杀|百亿补贴|领券|领京豆|新人礼|特价团|猜你喜欢|为你推荐|热抢|免单|补贴|Sponsored)",
             RegexOption.IGNORE_CASE,
         )
+        internal val HOMEPAGE_ADDRESS_NAV_EXCLUDE = Regex(
+            "^(?:外卖|首页|自取|到店|团购|闪购|秒送|买菜|超市|美食|推荐|关注|附近|发现|消息|通知|订单|购物车|我的|搜索|搜一搜|搜索框|返回|取消|关闭|切换|更多|全部|筛选|特价|神券|拼好饭|点菜|评价|商家|search)(?:\\s*\\d+\\+?)?$",
+            RegexOption.IGNORE_CASE,
+        )
+        internal val HOMEPAGE_ADDRESS_NOISE = Regex(
+            "^(?:\\d+\\+?|\\d{1,2}:\\d{2}|\\d+°[CF]?)$|[¥￥]\\s*\\d|满\\s*\\d+\\s*减\\s*\\d+|广告|推广|补贴|秒杀|领券|红包|免单|直播|年度报告|热搜|新人礼|特价团|百亿补贴|会员|签到|客服",
+            RegexOption.IGNORE_CASE,
+        )
+        internal val HOMEPAGE_ADDRESS_LOCATION_HINT = Regex(
+            "(?:省|市|区|路|街|大道|广场|大厦|小区|园|郡|湾|府|苑|里|村|号|楼|送至|定位|地址)",
+        )
+
+        internal fun isTopDeliveryAddressCandidate(
+            bounds: RectPx,
+            label: String,
+            viewportWidthPx: Int,
+            viewportHeightPx: Int,
+            addressMaxBottom: Int,
+        ): Boolean {
+            val topMinY = (viewportHeightPx * 3) / 100
+            val trimmed = label.trim()
+            return trimmed.length in 2..36 &&
+                bounds.top >= topMinY &&
+                bounds.bottom <= addressMaxBottom &&
+                bounds.left <= (viewportWidthPx * 35) / 100 &&
+                bounds.right <= (viewportWidthPx * 85) / 100 &&
+                bounds.width in ((viewportWidthPx * 6) / 100)..((viewportWidthPx * 80) / 100) &&
+                bounds.height in 1..((viewportHeightPx * 8) / 100) &&
+                !HOMEPAGE_ADDRESS_NAV_EXCLUDE.matches(trimmed) &&
+                !HOMEPAGE_ADDRESS_NOISE.containsMatchIn(trimmed) &&
+                !HOMEPAGE_AD_OR_FEED_NOISE.containsMatchIn(trimmed) &&
+                !SEARCH_ICON_LABEL.matches(trimmed)
+        }
+
+        internal fun findStructuralBottomNavTabIndices(
+            nodes: List<PrunedNode>,
+            viewportWidthPx: Int,
+            viewportHeightPx: Int,
+        ): Set<Int> {
+            val bottomCutoff = (viewportHeightPx * 82) / 100
+            val maxTabHeight = (viewportHeightPx * 12) / 100
+            val minTabWidth = (viewportWidthPx * 15) / 100
+            val maxTabWidth = (viewportWidthPx * 30) / 100
+            val rowTolY = (viewportHeightPx * 3) / 100
+            val colMinGapX = (viewportWidthPx * 12) / 100
+            val candidates = nodes.withIndex().filter { (_, n) ->
+                n.clickable &&
+                    n.bounds.top >= bottomCutoff &&
+                    n.bounds.height in 1..maxTabHeight &&
+                    n.bounds.width in minTabWidth..maxTabWidth
+            }
+            if (candidates.size < 3) return emptySet()
+            var bestRow: List<IndexedValue<PrunedNode>> = emptyList()
+            for (anchor in candidates) {
+                val anchorCy = anchor.value.bounds.top + anchor.value.bounds.height / 2
+                val row = candidates.filter { cand ->
+                    val cy = cand.value.bounds.top + cand.value.bounds.height / 2
+                    kotlin.math.abs(cy - anchorCy) <= rowTolY
+                }.sortedBy { it.value.bounds.left }
+                val distinctCols = mutableListOf<IndexedValue<PrunedNode>>()
+                for (item in row) {
+                    val cx = item.value.bounds.left + item.value.bounds.width / 2
+                    if (distinctCols.none { prev ->
+                            val pcx = prev.value.bounds.left + prev.value.bounds.width / 2
+                            kotlin.math.abs(cx - pcx) < colMinGapX
+                        }
+                    ) {
+                        distinctCols += item
+                    }
+                }
+                if (distinctCols.size in 3..5 && distinctCols.size > bestRow.size) {
+                    val widths = distinctCols.map { it.value.bounds.width }
+                    val heights = distinctCols.map { it.value.bounds.height }
+                    val firstLeft = distinctCols.first().value.bounds.left
+                    val lastRight = distinctCols.last().value.bounds.right
+                    val isFullWidthUniformBar =
+                        firstLeft <= (viewportWidthPx * 2) / 100 &&
+                            lastRight >= (viewportWidthPx * 95) / 100 &&
+                            widths.max() - widths.min() <= (viewportWidthPx * 6) / 100 &&
+                            heights.max() - heights.min() <= (viewportHeightPx * 2) / 100 &&
+                            widths.sum() >= (viewportWidthPx * 88) / 100
+                    if (isFullWidthUniformBar) {
+                        bestRow = distinctCols
+                    }
+                }
+            }
+            return bestRow.mapTo(HashSet()) { it.index }
+        }
 
         internal fun isShoppingDeliveryHomepage(
             packageName: String,
@@ -351,20 +475,25 @@ class AccessibilityTreePruner(
             val topMinY = (viewportHeightPx * 3) / 100
             val topCutoff = (viewportHeightPx * 28) / 100
             val searchBandMaxY = (viewportHeightPx * 24) / 100
+            val searchMaxH = (viewportHeightPx * 12) / 100
             val bottomCutoff = (viewportHeightPx * 82) / 100
-            var bottomNavHits = 0
+            var labeledBottomNavHits = 0
             var hasTopSearch = false
             var hasSearchSortMarker = false
+            var hasBrandSelfRun = false
             for (node in nodes) {
                 val label = sequenceOf(node.text, node.contentDescription).filterNotNull().joinToString(" ").trim()
                 if (label.isNotEmpty() && HARD_NON_HOMEPAGE_MARKERS.containsMatchIn(label)) {
                     return false
                 }
+                if (label.isNotEmpty() && BRAND_SELF_RUN_MARKER.containsMatchIn(label)) {
+                    hasBrandSelfRun = true
+                }
                 if (label.isNotEmpty() && SEARCH_SORT_MARKERS.matches(label)) {
                     hasSearchSortMarker = true
                 }
                 if (node.bounds.top >= bottomCutoff && label.isNotEmpty() && HOMEPAGE_BOTTOM_NAV_LABELS.matches(label)) {
-                    bottomNavHits++
+                    labeledBottomNavHits++
                 }
                 val isWideCapsule = node.clickable &&
                     node.bounds.top >= topMinY &&
@@ -372,15 +501,26 @@ class AccessibilityTreePruner(
                     node.bounds.height in 1..((viewportHeightPx * 10) / 100) &&
                     node.bounds.width >= (viewportWidthPx * 45) / 100 &&
                     !HOMEPAGE_AD_OR_FEED_NOISE.containsMatchIn(label)
-                if (isWideCapsule ||
+                val isSearchIcon = node.bounds.top >= topMinY &&
+                    node.bounds.bottom <= searchBandMaxY &&
+                    node.bounds.height in 1..searchMaxH &&
+                    (SEARCH_ICON_LABEL.matches(node.contentDescription?.trim().orEmpty()) ||
+                        SEARCH_ICON_LABEL.matches(node.text?.trim().orEmpty()))
+                if (node.bounds.bottom <= topCutoff && (node.editable || node.semanticRole == "edit_text")) {
+                    return false
+                }
+                if (isWideCapsule || isSearchIcon ||
                     (node.bounds.bottom <= topCutoff &&
-                        (node.editable || node.semanticRole == "edit_text" ||
-                            (label.isNotEmpty() && HOMEPAGE_TOP_SEARCH_OR_ENTRY.containsMatchIn(label) && !HOMEPAGE_AD_OR_FEED_NOISE.containsMatchIn(label))))
+                        label.isNotEmpty() && HOMEPAGE_TOP_SEARCH_OR_ENTRY.containsMatchIn(label) &&
+                        !HOMEPAGE_AD_OR_FEED_NOISE.containsMatchIn(label))
                 ) {
                     hasTopSearch = true
                 }
             }
-            if (hasSearchSortMarker && bottomNavHits < 2) return false
+            val structuralNavTabs = findStructuralBottomNavTabIndices(nodes, viewportWidthPx, viewportHeightPx)
+            val bottomNavHits = if (labeledBottomNavHits >= 1) maxOf(labeledBottomNavHits, structuralNavTabs.size) else 0
+            if (hasBrandSelfRun && bottomNavHits < 2) return false
+            if (hasSearchSortMarker && labeledBottomNavHits < 2) return false
             return bottomNavHits >= 2 && hasTopSearch
         }
 
@@ -399,6 +539,7 @@ class AccessibilityTreePruner(
             val wideSearchMinW = (viewportWidthPx * 32) / 100
             val searchMaxH = (viewportHeightPx * 12) / 100
             val rightSubmitMinX = (viewportWidthPx * 62) / 100
+            val structuralNavTabIndices = findStructuralBottomNavTabIndices(retained, viewportWidthPx, viewportHeightPx)
 
             // 1. Detect right-side narrow "搜索" submit button in top search band (e.g. Meituan [893,250,1039,334])
             val rightSubmitNodes = retained.filter { n ->
@@ -433,6 +574,75 @@ class AccessibilityTreePruner(
                 isWideSearchBarNode(n, lbl)
             }
 
+            val primarySearchBarTop: Int? = retained.asSequence()
+                .filter { n ->
+                    val lbl = sequenceOf(n.text, n.contentDescription).filterNotNull().joinToString(" ").trim()
+                    n.bounds.top >= topMinY && n.bounds.bottom <= searchBandMaxY &&
+                        n.bounds.height in 1..searchMaxH &&
+                        !HOMEPAGE_AD_OR_FEED_NOISE.containsMatchIn(lbl) &&
+                        (n.editable || n.semanticRole == "edit_text" ||
+                            (isWideSearchBarNode(n, lbl) &&
+                                (n.bounds.width >= (viewportWidthPx * 55) / 100 ||
+                                    HOMEPAGE_TOP_SEARCH_OR_ENTRY.containsMatchIn(lbl) ||
+                                    rightSubmitNodes.any { sub ->
+                                        minOf(n.bounds.bottom, sub.bounds.bottom) - maxOf(n.bounds.top, sub.bounds.top) > 0
+                                    })))
+                }
+                .maxWithOrNull(compareBy<PrunedNode> { it.bounds.width }.thenBy { it.bounds.top })
+                ?.bounds?.top
+                ?: retained.asSequence()
+                    .filter { n ->
+                        n.bounds.top >= topMinY && n.bounds.bottom <= searchBandMaxY &&
+                            n.bounds.height in 1..searchMaxH &&
+                            (n.contentDescription?.trim() == "搜索框" || n.text?.trim() == "搜索框")
+                    }
+                    .minOfOrNull { it.bounds.top }
+
+            val topDeliveryAddressIndices = HashSet<Int>()
+            if (primarySearchBarTop != null && primarySearchBarTop > (viewportHeightPx * 6) / 100) {
+                val addressMaxBottom = minOf(primarySearchBarTop + (viewportHeightPx * 1) / 100, (viewportHeightPx * 22) / 100)
+                val candidates = retained.withIndex().mapNotNull { (idx, node) ->
+                    val lbl = sequenceOf(node.text, node.contentDescription).filterNotNull().joinToString(" ").trim()
+                    if (isTopDeliveryAddressCandidate(node.bounds, lbl, viewportWidthPx, viewportHeightPx, addressMaxBottom)) {
+                        IndexedValue(idx, node to lbl)
+                    } else {
+                        null
+                    }
+                }
+                if (candidates.isNotEmpty()) {
+                    val hintMatches = candidates.filter { HOMEPAGE_ADDRESS_LOCATION_HINT.containsMatchIn(it.value.second) }
+                    val pool = hintMatches.ifEmpty { candidates }
+                    val maxBottom = pool.maxOf { it.value.first.bounds.bottom }
+                    val chosen = pool
+                        .filter { maxBottom - it.value.first.bounds.bottom <= (viewportHeightPx * 3) / 100 }
+                        .sortedBy { it.value.first.bounds.left }
+                        .take(2)
+                    for (item in chosen) {
+                        topDeliveryAddressIndices += item.index
+                        val addr = item.value.first
+                        if (!addr.clickable) {
+                            val wrapIdx = retained.withIndex()
+                                .filter { (_, wrap) ->
+                                    wrap.clickable &&
+                                        wrap.bounds.top >= topMinY &&
+                                        wrap.bounds.bottom <= addressMaxBottom &&
+                                        wrap.bounds.width <= (viewportWidthPx * 80) / 100 &&
+                                        wrap.bounds.height <= (viewportHeightPx * 8) / 100 &&
+                                        wrap.bounds.left <= addr.bounds.left &&
+                                        wrap.bounds.top <= addr.bounds.top &&
+                                        wrap.bounds.right >= addr.bounds.right &&
+                                        wrap.bounds.bottom >= addr.bounds.bottom
+                                }
+                                .minByOrNull { (_, wrap) -> wrap.bounds.width.toLong() * wrap.bounds.height.toLong() }
+                                ?.index
+                            if (wrapIdx != null) {
+                                topDeliveryAddressIndices += wrapIdx
+                            }
+                        }
+                    }
+                }
+            }
+
             val keptNodes = mutableListOf<PrunedNode>()
             val keptSources = mutableListOf<Node>()
             val droppedForRisk = mutableListOf<PrunedNode>()
@@ -451,18 +661,203 @@ class AccessibilityTreePruner(
                 // and no text has been typed yet, so the model ALWAYS taps the search input bar first!
                 val suppressEmptySubmit = isRightSubmitBtn && hasLeftWideSearchBar && !hasEditableSearch
                 val isWideSearch = isWideSearchBarNode(node, label)
+                val isSearchIconNode = node.bounds.top >= topMinY && node.bounds.bottom <= searchBandMaxY &&
+                    node.bounds.height in 1..searchMaxH &&
+                    (node.contentDescription?.trim() == "搜索框" || node.text?.trim() == "搜索框")
                 val isTopEntry = !suppressEmptySubmit && node.bounds.bottom <= topCutoff &&
                     !HOMEPAGE_AD_OR_FEED_NOISE.containsMatchIn(label) &&
-                    (isWideSearch || (node.clickable && label.isNotEmpty() && HOMEPAGE_TOP_SEARCH_OR_ENTRY.containsMatchIn(label)))
-                val isBottomNav = node.bounds.top >= bottomCutoff &&
-                    label.isNotEmpty() && HOMEPAGE_BOTTOM_NAV_LABELS.matches(label)
+                    (isWideSearch || isSearchIconNode || (node.clickable && label.isNotEmpty() && HOMEPAGE_TOP_SEARCH_OR_ENTRY.containsMatchIn(label)))
+                val isTopDeliveryAddress = idx in topDeliveryAddressIndices
+                val isBottomNav = idx in structuralNavTabIndices ||
+                    (node.bounds.top >= bottomCutoff && label.isNotEmpty() && HOMEPAGE_BOTTOM_NAV_LABELS.matches(label))
 
-                if (isSafety || isPopupDismiss || isWideSearch || isTopEntry || isBottomNav) {
+                if (isSafety || isPopupDismiss || isWideSearch || isSearchIconNode || isTopEntry || isTopDeliveryAddress || isBottomNav) {
                     val reindexed = node.copy(nodeId = "n${keptNodes.size}")
                     keptNodes += reindexed
                     keptSources += source
                 } else {
                     droppedForRisk += node.copy(nodeId = "ad_stripped#$idx")
+                }
+            }
+            if (keptNodes.isEmpty()) {
+                return Triple(retained.toList(), sources.toList(), emptyList())
+            }
+            return Triple(keptNodes, keptSources, droppedForRisk)
+        }
+
+        private val SEARCH_AD_BADGE_EXACT = Regex(
+            """^(?:广告|推广|赞助|Sponsored|AD)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SEARCH_STORE_CARD_STRONG_CUE = Regex("""起送|配送费|月售|\d\.\d\s*分""")
+
+        private fun stripShoppingSearchTopAdBanner(
+            retained: List<PrunedNode>,
+            sources: List<Node>,
+            viewportWidthPx: Int,
+            viewportHeightPx: Int,
+        ): Triple<List<PrunedNode>, List<Node>, List<PrunedNode>> {
+            if (retained.size < 12 || viewportWidthPx <= 0 || viewportHeightPx <= 0) {
+                return Triple(retained.toList(), sources.toList(), emptyList())
+            }
+            for (node in retained) {
+                val label = sequenceOf(node.text, node.contentDescription).filterNotNull().joinToString(" ").trim()
+                if (label.isNotEmpty() && HARD_NON_HOMEPAGE_MARKERS.containsMatchIn(label)) {
+                    return Triple(retained.toList(), sources.toList(), emptyList())
+                }
+            }
+
+            fun nodeLabel(n: PrunedNode): String =
+                sequenceOf(n.text, n.contentDescription).filterNotNull().joinToString(" ").trim()
+
+            fun isContainedWithin(inner: RectPx, outer: RectPx, tol: Int): Boolean =
+                inner.left >= outer.left - tol &&
+                    inner.top >= outer.top - tol &&
+                    inner.right <= outer.right + tol &&
+                    inner.bottom <= outer.bottom + tol
+
+            fun hasFullWidthCardBelow(bandBottom: Int): Boolean = retained.any { n ->
+                n.clickable &&
+                    !n.scrollable &&
+                    !n.editable &&
+                    n.bounds.top >= bandBottom &&
+                    n.bounds.width >= (viewportWidthPx * 75) / 100 &&
+                    n.bounds.height >= (viewportHeightPx * 12) / 100
+            }
+
+            fun bandHasStoreCue(rect: RectPx): Boolean {
+                var hasMinOrder = false
+                var hasRatingOrSales = false
+                for (n in retained) {
+                    if (!isContainedWithin(n.bounds, rect, 16)) continue
+                    val label = nodeLabel(n)
+                    if (label.isEmpty()) continue
+                    if (label.contains("起送")) hasMinOrder = true
+                    if (label.contains("月售") || Regex("""\d\.\d\s*分""").containsMatchIn(label)) {
+                        hasRatingOrSales = true
+                    }
+                    if (hasMinOrder && hasRatingOrSales) return true
+                }
+                return false
+            }
+
+            var adRect: RectPx? = null
+
+            // 1. Structural 3-to-4-column top brand-ad carousel (invariant even when the "广告" badge disappears on alternate frames).
+            val tileMinTop = (viewportHeightPx * 12) / 100
+            val tileMaxTop = (viewportHeightPx * 28) / 100
+            val tileMaxBottom = (viewportHeightPx * 52) / 100
+            val tileMinH = (viewportHeightPx * 14) / 100
+            val tileMaxH = (viewportHeightPx * 34) / 100
+            val tileMinW = (viewportWidthPx * 20) / 100
+            val tileMaxW = (viewportWidthPx * 42) / 100
+            val rowTolY = (viewportHeightPx * 2) / 100
+            val colMinGapX = (viewportWidthPx * 15) / 100
+
+            val tileCandidates = retained.filter { n ->
+                n.clickable &&
+                    !n.editable &&
+                    !n.scrollable &&
+                    n.bounds.top in tileMinTop..tileMaxTop &&
+                    n.bounds.bottom <= tileMaxBottom &&
+                    n.bounds.height in tileMinH..tileMaxH &&
+                    n.bounds.width in tileMinW..tileMaxW
+            }
+            if (tileCandidates.size >= 3) {
+                for (anchor in tileCandidates) {
+                    val row = tileCandidates.filter { cand ->
+                        kotlin.math.abs(cand.bounds.top - anchor.bounds.top) <= rowTolY &&
+                            kotlin.math.abs(cand.bounds.bottom - anchor.bounds.bottom) <= rowTolY
+                    }.sortedBy { it.bounds.left }
+                    val distinctTiles = mutableListOf<PrunedNode>()
+                    for (item in row) {
+                        val cx = item.bounds.left + item.bounds.width / 2
+                        if (distinctTiles.none { prev ->
+                                val pcx = prev.bounds.left + prev.bounds.width / 2
+                                kotlin.math.abs(cx - pcx) < colMinGapX
+                            }
+                        ) {
+                            distinctTiles += item
+                        }
+                    }
+                    if (distinctTiles.size in 3..4) {
+                        val widths = distinctTiles.map { it.bounds.width }
+                        val union = RectPx(
+                            left = distinctTiles.first().bounds.left,
+                            top = distinctTiles.minOf { it.bounds.top },
+                            right = distinctTiles.last().bounds.right,
+                            bottom = distinctTiles.maxOf { it.bounds.bottom },
+                        )
+                        if (widths.max() - widths.min() <= (viewportWidthPx * 6) / 100 &&
+                            union.width >= (viewportWidthPx * 85) / 100 &&
+                            hasFullWidthCardBelow(union.bottom) &&
+                            !bandHasStoreCue(union)
+                        ) {
+                            adRect = union
+                            break
+                        }
+                    }
+                }
+            }
+
+            // 2. Single-column explicit top "广告" hero banner fallback.
+            if (adRect == null) {
+                val adMinTop = (viewportHeightPx * 12) / 100
+                val adMaxTop = (viewportHeightPx * 45) / 100
+                val adMaxBottom = (viewportHeightPx * 52) / 100
+                val bannerMinH = (viewportHeightPx * 10) / 100
+                val bannerMaxH = (viewportHeightPx * 36) / 100
+                val bannerMinW = (viewportWidthPx * 70) / 100
+
+                val badges = retained.filter { n ->
+                    val label = nodeLabel(n)
+                    label.isNotEmpty() &&
+                        n.bounds.top in adMinTop..adMaxTop &&
+                        SEARCH_AD_BADGE_EXACT.matches(label)
+                }
+                for (badge in badges) {
+                    val container = retained.filter { c ->
+                        !c.scrollable &&
+                            c.bounds.top >= adMinTop &&
+                            c.bounds.bottom <= adMaxBottom &&
+                            c.bounds.height in bannerMinH..bannerMaxH &&
+                            c.bounds.width >= bannerMinW &&
+                            isContainedWithin(badge.bounds, c.bounds, 8)
+                    }.minByOrNull { c -> c.bounds.width.toLong() * c.bounds.height.toLong() }
+                        ?: continue
+                    val containsStoreCue = retained.any { n ->
+                        isContainedWithin(n.bounds, container.bounds, 16) &&
+                            SEARCH_STORE_CARD_STRONG_CUE.containsMatchIn(nodeLabel(n))
+                    }
+                    if (!containsStoreCue && hasFullWidthCardBelow(container.bounds.bottom)) {
+                        adRect = container.bounds
+                        break
+                    }
+                }
+            }
+
+            val stripBounds = adRect ?: return Triple(retained.toList(), sources.toList(), emptyList())
+            val keptNodes = mutableListOf<PrunedNode>()
+            val keptSources = mutableListOf<Node>()
+            val droppedForRisk = mutableListOf<PrunedNode>()
+
+            for (idx in retained.indices) {
+                val node = retained[idx]
+                val source = sources[idx]
+                val label = nodeLabel(node)
+                val isSafety = node.sensitive || node.editable || DeceptiveBillingGuard.retainForBilling(source)
+                val isPopupDismiss = sequenceOf(node.text, node.contentDescription, label)
+                    .filterNotNull()
+                    .map { it.trim() }
+                    .any { it.isNotEmpty() && it.length <= 16 && HOMEPAGE_POPUP_DISMISS.containsMatchIn(it) }
+                val isLargerContainer = node.bounds.width > stripBounds.width + 32 ||
+                    node.bounds.height > stripBounds.height + 32
+                val insideBanner = !isLargerContainer && isContainedWithin(node.bounds, stripBounds, 16)
+                if (insideBanner && !isSafety && !isPopupDismiss) {
+                    droppedForRisk += node.copy(nodeId = "search_ad_stripped#$idx")
+                } else {
+                    keptNodes += node.copy(nodeId = "n${keptNodes.size}")
+                    keptSources += source
                 }
             }
             if (keptNodes.isEmpty()) {
@@ -550,6 +945,51 @@ class AccessibilityTreePruner(
          * decoration nodes (e.g., JD homepage 108<->109 live/carousel badge churn) for
          * fingerprint stabilization ONLY.
          */
+        private val HERO_MEDIA_OVERLAY_LABEL = Regex(
+            "^(?:静音|取消静音|关闭声音|开启声音|声音|暂停|播放|重播|点赞|喜欢|关注|直播|直播中|进入直播间|点击进入直播间|全屏|退出全屏|mute|unmute|pause|play|like|live)$",
+            RegexOption.IGNORE_CASE,
+        )
+
+        internal fun isHeroMediaOverlayControl(
+            node: PrunedNode,
+            heroCarousels: List<RectPx>,
+            viewportHeight: Int,
+        ): Boolean {
+            if (heroCarousels.isEmpty()) return false
+            if (node.editable || node.checkable || node.checked || node.sensitive || node.scrollable) {
+                return false
+            }
+            val insideHero = heroCarousels.any { h ->
+                node.bounds.left >= h.left - 8 &&
+                    node.bounds.top >= h.top - 8 &&
+                    node.bounds.right <= h.right + 8 &&
+                    node.bounds.bottom <= h.bottom + 8
+            }
+            if (!insideHero) return false
+            if (isNonInteractiveUnprotected(node)) return true
+            if (!node.clickable) return false
+            // Preserve top navigation bar controls (Back/Search/Star at y <= 11% of viewport).
+            if (node.bounds.bottom <= (viewportHeight * 11) / 100) return false
+            val combined = sequenceOf(node.text, node.contentDescription)
+                .filterNotNull()
+                .joinToString(" ")
+                .trim()
+            if (combined.isEmpty()) return true
+            if (Gate1TaintScanner.containsTaint(combined) || PROTECTED_FINGERPRINT_TEXT.containsMatchIn(combined)) {
+                return false
+            }
+            return HERO_MEDIA_OVERLAY_LABEL.matches(combined)
+        }
+
+        internal fun isNonInteractiveUnprotected(node: PrunedNode): Boolean {
+            if (node.clickable || node.editable || node.checkable || node.checked || node.sensitive || node.scrollable) {
+                return false
+            }
+            val combined = sequenceOf(node.text, node.contentDescription).filterNotNull().joinToString(" ").trim()
+            if (combined.isEmpty()) return true
+            return !Gate1TaintScanner.containsTaint(combined) && !PROTECTED_FINGERPRINT_TEXT.containsMatchIn(combined)
+        }
+
         internal fun isTransientDynamicBadgeNode(node: PrunedNode): Boolean {
             if (node.clickable || node.editable || node.checkable || node.checked || node.sensitive || node.scrollable) {
                 return false
@@ -680,8 +1120,7 @@ class AccessibilityTreePruner(
             if (node.children.size != 1) return false
             val onlyChild = node.children[0]
             if (node.clickable) {
-                val childHasLabel = !onlyChild.text.isNullOrBlank() || !onlyChild.contentDescription.isNullOrBlank()
-                return !childHasLabel || onlyChild.clickable
+                return onlyChild.clickable || onlyChild.editable
             }
             return true
         }

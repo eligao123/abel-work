@@ -77,6 +77,7 @@ class EncryptedConfigStore internal constructor(
         val webSearchProvider: String = "",
         val webSearchBaseUrl: String = "",
         val webSearchApiKey: String? = null,
+        val preferNativeModelWebSearch: Boolean = false,
         val remoteNodeBaseUrl: String = "",
         val remoteNodeToken: String? = null,
         val auditedNodeEnabled: Boolean = false,
@@ -97,6 +98,14 @@ class EncryptedConfigStore internal constructor(
         val embeddingMaxBatchSize: Int = EmbeddingConfig.DEFAULT_MAX_BATCH_SIZE,
         val embeddingReusePrimaryAuth: Boolean = true,
         val embeddingProviderMode: EmbeddingProviderMode = if (embeddingEnabled) EmbeddingProviderMode.REMOTE_BYOK else EmbeddingProviderMode.DISABLED,
+        /** BYOK cloud video studio settings; defaults stay strictly local-only with zero network I/O. */
+        val videoCloudPreset: String = "local_only",
+        val videoCloudBaseUrl: String = "",
+        val videoCloudApiKey: String? = null,
+        val videoCloudModel: String = "",
+        val videoCloudReuseMainKey: Boolean = true,
+        val videoDefaultLook: String = "abel_warm_film",
+        val videoDefaultOverlayFx: String = "none",
     ) {
         val perTaskTokenBudget: Int get() = taskTokenBudgetTier.tokenLimit
 
@@ -126,7 +135,7 @@ class EncryptedConfigStore internal constructor(
         override fun toString() =
             "CloudSettings(keyPresent=${!apiKey.isNullOrEmpty()}, flashKeyPresent=${!flashApiKey.isNullOrEmpty()}, " +
                 "searchKeyPresent=${!webSearchApiKey.isNullOrEmpty()}, remoteTokenPresent=${!remoteNodeToken.isNullOrEmpty()}, " +
-                "embeddingKeyPresent=${embeddingApiKey.isNotBlank()}, " +
+                "embeddingKeyPresent=${embeddingApiKey.isNotBlank()}, videoCloudKeyPresent=${!videoCloudApiKey.isNullOrEmpty()}, " +
                 "otaSource=${otaSource.wire}, githubTokenPresent=${!githubOtaToken.isNullOrEmpty()})"
     }
 
@@ -361,6 +370,27 @@ class EncryptedConfigStore internal constructor(
             ?: existing.active.remoteNodeToken?.takeIf {
                 settings.remoteNodeToken == null && cleanRemoteNodeUrl == existing.active.remoteNodeBaseUrl.trim()
             }
+        val cleanVideoPreset = settings.videoCloudPreset.trim().lowercase().ifEmpty { "local_only" }
+        val cleanVideoBaseUrl = settings.videoCloudBaseUrl.trim()
+        val cleanVideoModel = settings.videoCloudModel.trim()
+        require(cleanVideoPreset.length <= 40 && cleanVideoPreset.none(Char::isISOControl)) { "invalid video cloud preset" }
+        require(cleanVideoBaseUrl.length <= 300 && cleanVideoBaseUrl.none(Char::isISOControl)) { "invalid video cloud endpoint" }
+        require(cleanVideoModel.length <= 120 && cleanVideoModel.none(Char::isISOControl)) { "invalid video cloud model" }
+        val resolvedVideoCloudKey = settings.videoCloudApiKey?.trim()?.takeIf { it.isNotEmpty() }
+            ?: existing.active.videoCloudApiKey?.takeIf {
+                settings.videoCloudApiKey == null &&
+                    cleanVideoPreset == existing.active.videoCloudPreset.trim().lowercase() &&
+                    cleanVideoBaseUrl == existing.active.videoCloudBaseUrl.trim()
+            }
+        if (resolvedVideoCloudKey != null) {
+            require(resolvedVideoCloudKey.length <= 512 && resolvedVideoCloudKey.none { Character.isISOControl(it) || it.isWhitespace() }) {
+                "invalid video cloud API Key"
+            }
+        }
+        val cleanVideoLook = settings.videoDefaultLook.trim().lowercase().ifEmpty { "abel_warm_film" }
+        val cleanVideoOverlayFx = settings.videoDefaultOverlayFx.trim().lowercase().ifEmpty { "none" }
+        require(cleanVideoLook.length <= 40 && cleanVideoLook.none(Char::isISOControl)) { "invalid video look" }
+        require(cleanVideoOverlayFx.length <= 40 && cleanVideoOverlayFx.none(Char::isISOControl)) { "invalid video overlay effect" }
         val normalized = settings.copy(
             apiKey = key,
             flashBaseUrl = cleanFlashUrl,
@@ -372,8 +402,16 @@ class EncryptedConfigStore internal constructor(
             webSearchProvider = cleanSearchProvider,
             webSearchBaseUrl = cleanSearchBaseUrl,
             webSearchApiKey = resolvedSearchKey,
+            preferNativeModelWebSearch = settings.preferNativeModelWebSearch,
             remoteNodeBaseUrl = cleanRemoteNodeUrl,
             remoteNodeToken = resolvedRemoteNodeToken,
+            videoCloudPreset = cleanVideoPreset,
+            videoCloudBaseUrl = cleanVideoBaseUrl,
+            videoCloudApiKey = resolvedVideoCloudKey,
+            videoCloudModel = cleanVideoModel,
+            videoCloudReuseMainKey = settings.videoCloudReuseMainKey,
+            videoDefaultLook = cleanVideoLook,
+            videoDefaultOverlayFx = cleanVideoOverlayFx,
         )
         val profiles = existing.profiles + (existing.active.provider to existing.active.providerSettings()) +
             (settings.provider to normalized.providerSettings())
@@ -522,6 +560,7 @@ class EncryptedConfigStore internal constructor(
             webSearchBaseUrl = values["webSearchBaseUrl"]?.takeIf { it.isNotEmpty() }?.let(::decodeField)
                 ?.let(::normalizeMarsOpsBaseUrl).orEmpty(),
             webSearchApiKey = values["webSearchApiKey"]?.takeIf { it.isNotEmpty() }?.let(::decodeField),
+            preferNativeModelWebSearch = values["preferNativeModelWebSearch"] == "true",
             remoteNodeBaseUrl = values["remoteNodeBaseUrl"]?.takeIf { it.isNotEmpty() }?.let(::decodeField)
                 ?.let(::normalizeMarsOpsBaseUrl).orEmpty(),
             remoteNodeToken = values["remoteNodeToken"]?.takeIf { it.isNotEmpty() }?.let(::decodeField),
@@ -550,6 +589,23 @@ class EncryptedConfigStore internal constructor(
                 ?: EmbeddingConfig.DEFAULT_MAX_BATCH_SIZE,
             embeddingReusePrimaryAuth = decodedEmbeddingReusePrimaryAuth,
             embeddingProviderMode = decodedEmbeddingProviderMode,
+            // Legacy encrypted files predate these keys: every field falls back to its safe default.
+            videoCloudPreset = values["videoCloudPreset"]?.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { decodeField(it) }.getOrNull() }?.trim()?.lowercase()
+                ?.takeIf { it.isNotEmpty() } ?: "local_only",
+            videoCloudBaseUrl = values["videoCloudBaseUrl"]?.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { decodeField(it) }.getOrNull() }?.trim().orEmpty(),
+            videoCloudApiKey = values["videoCloudApiKey"]?.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { decodeField(it) }.getOrNull() }?.trim()?.takeIf { it.isNotEmpty() },
+            videoCloudModel = values["videoCloudModel"]?.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { decodeField(it) }.getOrNull() }?.trim().orEmpty(),
+            videoCloudReuseMainKey = values["videoCloudReuseMainKey"] != "false",
+            videoDefaultLook = values["videoDefaultLook"]?.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { decodeField(it) }.getOrNull() }?.trim()?.lowercase()
+                ?.takeIf { it.isNotEmpty() } ?: "abel_warm_film",
+            videoDefaultOverlayFx = values["videoDefaultOverlayFx"]?.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { decodeField(it) }.getOrNull() }?.trim()?.lowercase()
+                ?.takeIf { it.isNotEmpty() } ?: "none",
         )
         val profiles = ModelProviderPreset.entries.mapNotNull { provider ->
             val fields = values["profile.${provider.id}"]?.split(',') ?: return@mapNotNull null
@@ -595,6 +651,7 @@ class EncryptedConfigStore internal constructor(
         "webSearchProvider=${if (webSearchProvider.isBlank()) "" else encodeField(webSearchProvider)}",
         "webSearchBaseUrl=${if (webSearchBaseUrl.isBlank()) "" else encodeField(webSearchBaseUrl)}",
         "webSearchApiKey=${webSearchApiKey?.let(::encodeField).orEmpty()}",
+        "preferNativeModelWebSearch=$preferNativeModelWebSearch",
         "remoteNodeBaseUrl=${if (remoteNodeBaseUrl.isBlank()) "" else encodeField(remoteNodeBaseUrl)}",
         "remoteNodeToken=${remoteNodeToken?.let(::encodeField).orEmpty()}",
         "auditedNodeEnabled=$auditedNodeEnabled",
@@ -614,6 +671,13 @@ class EncryptedConfigStore internal constructor(
         "embeddingApiKey=${encodeField(embeddingApiKey.trim())}",
         "embeddingTimeoutMs=${embeddingTimeoutMs.coerceIn(EmbeddingConfig.MIN_TIMEOUT_MS, EmbeddingConfig.MAX_TIMEOUT_MS)}",
         "embeddingMaxBatchSize=${embeddingMaxBatchSize.coerceIn(EmbeddingConfig.MIN_BATCH_SIZE, EmbeddingConfig.MAX_BATCH_SIZE)}",
+        "videoCloudPreset=${encodeField(videoCloudPreset)}",
+        "videoCloudBaseUrl=${if (videoCloudBaseUrl.isBlank()) "" else encodeField(videoCloudBaseUrl)}",
+        "videoCloudApiKey=${videoCloudApiKey?.let(::encodeField).orEmpty()}",
+        "videoCloudModel=${if (videoCloudModel.isBlank()) "" else encodeField(videoCloudModel)}",
+        "videoCloudReuseMainKey=$videoCloudReuseMainKey",
+        "videoDefaultLook=${encodeField(videoDefaultLook)}",
+        "videoDefaultOverlayFx=${encodeField(videoDefaultOverlayFx)}",
         "agyAcpBaseUrl=${encodeField(stored.agyAcp.baseUrl)}",
         "agyAcpToken=${encodeField(stored.agyAcp.token)}",
         "agyAcpEnabled=${stored.agyAcp.enabled}",

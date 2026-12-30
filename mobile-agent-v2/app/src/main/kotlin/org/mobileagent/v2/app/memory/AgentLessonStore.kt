@@ -329,8 +329,11 @@ class AgentLessonStore(
         execute("DELETE FROM agent_lessons$where", args)
     }
 
-    fun rendered(lesson: AgentLesson): String =
-        "- ${lesson.pitfallSummary.take(MAX_PITFALL_CHARS)} → ${lesson.resolutionAdvice.take(MAX_ADVICE_CHARS)}"
+    fun rendered(lesson: AgentLesson): String {
+        val dateTag = PromptTimelineFormatter.formatDateTag(lesson.updatedAtMs)
+        val prefix = if (dateTag.isNotEmpty()) "- [$dateTag] " else "- "
+        return "$prefix${lesson.pitfallSummary.take(MAX_PITFALL_CHARS)} → ${lesson.resolutionAdvice.take(MAX_ADVICE_CHARS)}"
+    }
 
     private fun rejection(draft: AgentLessonDraft): LessonWriteResult {
         val raw = listOf(draft.appPackage, draft.triggerPattern, draft.pitfallSummary, draft.resolutionAdvice)

@@ -9,6 +9,8 @@ import org.mobileagent.v2.app.PaymentAuthSurfaceDetector
 import org.mobileagent.v2.app.agent.contracts.CasDecisionTriple
 import org.mobileagent.v2.app.agent.contracts.ScreenDecisionAdvisor
 import org.mobileagent.v2.app.agent.contracts.ScreenDecisionProposal
+import org.mobileagent.v2.app.agent.contracts.TransitionRisk
+import org.mobileagent.v2.app.agent.contracts.WorldModelAdvice
 import org.mobileagent.v2.app.agent.contracts.WorldModelHook
 import org.mobileagent.v2.kernel.DehydrationFirewall
 import org.mobileagent.v2.kernel.Gate1TaintScanner
@@ -21,6 +23,8 @@ internal class ScreenDecisionInteraction(
 ) {
     private val firewall = DehydrationFirewall()
     private val gate1 = Gate1TaintScanner()
+    @Volatile private var lastStateHash: String? = null
+    @Volatile private var lastAction: String? = null
 
     fun prepare(
         request: Mode1InterventionRequest.Clarification,
@@ -40,7 +44,9 @@ internal class ScreenDecisionInteraction(
         val dehydrated = firewall.dehydrate(surface.copy(nodes = candidates))
         val labels = dehydrated.nodes.mapNotNull { it.text?.takeIf(String::isNotBlank) ?: it.contentDescription }
         val stateHash = surface.surfaceFingerprint
-        val advice = runCatching { worldModel.advise(stateHash, labels) }.getOrNull()
+        val advice = runCatching {
+            worldModel.advise(stateHash, labels, lastStateHash, lastAction)
+        }.getOrNull()
         val proposal = advisor.propose(dehydrated.payload, habitHints(), advice) ?: return null
         val optionLabels = proposal.options.map { it.label }
         val normalizedOptions = optionLabels.map(::normalize)
@@ -48,13 +54,14 @@ internal class ScreenDecisionInteraction(
         if (normalizedOptions.distinct().size != optionLabels.size ||
             (requestedLabels.isNotEmpty() && normalizedOptions.toSet() != requestedLabels)
         ) return null
-        return Pending(request.copy(options = optionLabels), proposal, stateHash)
+        return Pending(request.copy(options = optionLabels), proposal, stateHash, advice)
     }
 
     inner class Pending(
         val request: Mode1InterventionRequest.Clarification,
         val proposal: ScreenDecisionProposal,
         private val stateHash: String,
+        private val advice: WorldModelAdvice? = null,
     ) {
         fun voiceAnswer(text: String): Mode1InterventionDecision.ClarificationAnswer? {
             val normalized = normalize(text)
@@ -74,9 +81,36 @@ internal class ScreenDecisionInteraction(
             val option = proposal.options.singleOrNull { normalize(it.label) == normalize(answer) } ?: return null
             val timestampMs = nowMs()
             return { next ->
-                val nextHash = next?.takeIf(::canUse)?.surface?.surfaceFingerprint.orEmpty()
+                val nextSurface = next?.surface
+                val nextProtected = nextSurface != null && (
+                    nextSurface.effectiveWindowSecurityState == WindowSecurityState.SUSPECTED_PROTECTED ||
+                        PaymentAuthSurfaceDetector.detectAuthSurface(nextSurface, inPaymentFlow = false) != null
+                    )
+                val nextUsable = next != null && !nextProtected && canUse(next)
+                val nextHash = if (nextUsable) nextSurface!!.surfaceFingerprint else ""
+                // Unknown next screens are never labelled NO_CHANGE.
+                val surfaceChanged = when {
+                    next == null || nextProtected || !nextUsable -> true
+                    else -> nextSurface!!.surfaceFingerprint != stateHash
+                }
+                val riskTag = if (nextProtected) {
+                    TransitionRisk.HIGH_RISK_GATE2
+                } else {
+                    advice?.predictedRisk ?: TransitionRisk.LOW
+                }
+                lastStateHash = stateHash
+                lastAction = option.label
                 runCatching {
-                    worldModel.recordDecision(CasDecisionTriple(stateHash, option.label, nextHash, timestampMs))
+                    worldModel.recordDecision(
+                        CasDecisionTriple(
+                            stateHash = stateHash,
+                            userAction = option.label,
+                            deltaNextStateHash = nextHash,
+                            timestampMs = timestampMs,
+                            riskTag = riskTag,
+                            surfaceChanged = surfaceChanged,
+                        ),
+                    )
                 }
             }
         }

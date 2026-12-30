@@ -26,6 +26,7 @@ import androidx.core.graphics.PathParser
 import org.mobileagent.v2.app.MainDialogHost
 import org.mobileagent.v2.app.R
 import org.mobileagent.v2.app.capability.HorizonTool
+import org.mobileagent.v2.app.ui.motion.MarsMotionKit
 import org.mobileagent.v2.app.ui.theme.MarsColorMath
 import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsEasing
@@ -373,12 +374,11 @@ internal class HorizonToolSheet(private val activity: Activity, private val pale
         if (root.motionEnabled()) {
             root.alpha = 0f
             root.translationY = dp(28).toFloat()
-            val easing = MarsEasing.EMPHASIZED_DECELERATE
             root.animate()
                 .alpha(1f)
                 .translationY(0f)
-                .setDuration(MarsMotion.CARD_ENTER_MS)
-                .setInterpolator(PathInterpolator(easing.x1, easing.y1, easing.x2, easing.y2))
+                .setDuration(MarsMotionKit.DURATION_MAIN_MS)
+                .setInterpolator(MarsMotionKit.primaryDecelInterpolator())
                 .start()
         }
         close.setOnClickListener { dialog.dismiss() }

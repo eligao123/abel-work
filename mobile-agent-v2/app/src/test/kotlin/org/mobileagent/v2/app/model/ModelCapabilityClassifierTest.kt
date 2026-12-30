@@ -3,11 +3,13 @@ package org.mobileagent.v2.app.model
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.mobileagent.v2.app.EncryptedConfigStore.CloudSettings
+import org.mobileagent.v2.app.MarsDiagLog
 import org.mobileagent.v2.app.voice.VoiceHandshakeProbeResult
 import org.mobileagent.v2.app.voice.VoiceUserSettings
 import org.mobileagent.v2.spi.voice.VoiceEngineKind
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.cert.Certificate
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -159,7 +161,7 @@ class ModelCapabilityClassifierTest {
         assertEquals(false, health.getValue(ModelSlot.CASCADE).validContent)
         assertEquals("WSS 握手失败 HTTP 401", health.getValue(ModelSlot.REALTIME).status)
         assertEquals(42L, health.getValue(ModelSlot.REALTIME).firstPacketMillis)
-        assertEquals(1_000, wsTimeout)
+        assertEquals(8_000, wsTimeout)
         assertEquals("wss://api.openai.com/v1/realtime?model=gpt-realtime", wsUrl)
         assertEquals(mapOf("Authorization" to "Bearer $API_KEY"), wsHeaders)
         assertEquals(2, connections.size)
@@ -235,6 +237,168 @@ class ModelCapabilityClassifierTest {
         assertEquals(VoiceUserSettings.PRESET_OPENAI_REALTIME_GA, effective.openAiPresetId)
         assertEquals(listOf(VoiceEngineKind.OPENAI_REALTIME_COMPAT, VoiceEngineKind.CASCADE_FALLBACK), effective.priorityOrder)
         assertEquals(90, effective.silenceTimeoutSeconds)
+    }
+
+    @Test
+    fun `model discovery logs sanitized MODEL_PROBE outcomes without leaking credentials or exception messages`() {
+        MarsDiagLog.clearBufferForTesting()
+        val baseSettings = ProviderModelSettings(ModelProviderPreset.CUSTOM, "https://relay.test/v1", apiKey = API_KEY)
+
+        var marker = MarsDiagLog.recentEntries().lastOrNull()
+        val success = ModelDiscoveryService(connectionFactory = { url ->
+            Reply(url, 200, """{"data":[{"id":"gpt-4.1"}]}""")
+        }).discover(baseSettings)
+        assertEquals("已找到 1 个候选模型", success.hint)
+        val successProbes = probeEntriesAfter(marker)
+        assertEquals(1, successProbes.size)
+        assertTrue(successProbes.single().message.contains("op=discover slot=models ok=true"))
+        assertTrue(successProbes.single().message.contains("http_code=200"))
+        assertFalse(successProbes.single().message.contains(API_KEY))
+
+        marker = MarsDiagLog.recentEntries().lastOrNull()
+        val httpFailure = ModelDiscoveryService(connectionFactory = { url ->
+            Reply(url, 500, "upstream $API_KEY")
+        }).discover(baseSettings)
+        assertEquals("模型探查失败 · HTTP 500", httpFailure.hint)
+        val httpProbes = probeEntriesAfter(marker)
+        assertEquals(1, httpProbes.size)
+        assertTrue(httpProbes.single().message.contains("ok=false"))
+        assertTrue(httpProbes.single().message.contains("http_code=500"))
+        assertFalse(httpProbes.single().message.contains(API_KEY))
+        assertFalse(httpFailure.toString().contains(API_KEY))
+
+        marker = MarsDiagLog.recentEntries().lastOrNull()
+        val ioFailure = ModelDiscoveryService(connectionFactory = {
+            throw IOException("provider error $API_KEY secret-response-body")
+        }).discover(baseSettings)
+        assertEquals("模型探查失败（IOException），请检查地址或连接", ioFailure.hint)
+        val ioProbes = probeEntriesAfter(marker)
+        assertEquals(1, ioProbes.size)
+        assertTrue(ioProbes.single().message.contains("ok=false"))
+        assertTrue(ioProbes.single().message.contains("error_class=IOException"))
+        assertFalse(ioProbes.single().message.contains(API_KEY))
+        assertFalse(ioProbes.single().message.contains("secret-response-body"))
+        assertFalse(ioFailure.toString().contains(API_KEY))
+        assertFalse(ioFailure.toString().contains("secret-response-body"))
+
+        marker = MarsDiagLog.recentEntries().lastOrNull()
+        val timeoutFailure = ModelDiscoveryService(connectionFactory = {
+            throw SocketTimeoutException("read timed out $API_KEY secret-timeout-detail")
+        }).discover(baseSettings)
+        assertEquals("模型探查超时（8 秒）", timeoutFailure.hint)
+        val timeoutProbes = probeEntriesAfter(marker)
+        assertEquals(1, timeoutProbes.size)
+        assertTrue(timeoutProbes.single().message.contains("ok=false"))
+        assertTrue(timeoutProbes.single().message.contains("error_class=SocketTimeoutException"))
+        assertFalse(timeoutProbes.single().message.contains(API_KEY))
+        assertFalse(timeoutProbes.single().message.contains("secret-timeout-detail"))
+        assertFalse(timeoutFailure.toString().contains(API_KEY))
+    }
+
+    @Test
+    fun `custom relay without realtime websocket logs NO_REALTIME_ENDPOINT error class`() {
+        MarsDiagLog.clearBufferForTesting()
+        val settings = ProviderModelSettings(
+            ModelProviderPreset.CUSTOM,
+            baseUrl = "https://relay.test/v1",
+            slowModel = "relay-slow",
+            cascadeModel = "relay-cascade",
+            apiKey = API_KEY,
+        )
+        val service = ModelDiscoveryService(
+            connectionFactory = { url ->
+                Reply(
+                    url,
+                    200,
+                    """{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}""",
+                )
+            },
+        )
+        val marker = MarsDiagLog.recentEntries().lastOrNull()
+
+        val health = service.check(settings).associateBy { it.slot }
+
+        assertEquals(
+            ModelProviderPreset.NO_REALTIME_ENDPOINT_HINT,
+            health.getValue(ModelSlot.REALTIME).status,
+        )
+        val realtimeProbe = probeEntriesAfter(marker).single { it.message.contains("slot=REALTIME") }
+        assertTrue(realtimeProbe.message.contains("op=health slot=REALTIME ok=false"), realtimeProbe.message)
+        assertTrue(realtimeProbe.message.contains("error_class=NO_REALTIME_ENDPOINT"), realtimeProbe.message)
+        assertFalse(realtimeProbe.message.contains(API_KEY))
+    }
+
+    @Test
+    fun `health probe logs sanitized MODEL_PROBE outcomes and eight second timeout wording`() {
+        MarsDiagLog.clearBufferForTesting()
+        val settings = ProviderModelSettings(
+            ModelProviderPreset.OPENAI,
+            slowModel = "gpt-slow",
+            cascadeModel = "gpt-cascade",
+            apiKey = API_KEY,
+        )
+        val realtimeOk = VoiceHandshakeProbeResult(true, 101, 12, "")
+
+        var marker = MarsDiagLog.recentEntries().lastOrNull()
+        val httpHealth = ModelDiscoveryService(
+            connectionFactory = { url -> Reply(url, 503, "busy $API_KEY") },
+            probeHandshake = { _, _, _ -> realtimeOk },
+        ).check(settings).associateBy { it.slot }
+        assertEquals("HTTP 503", httpHealth.getValue(ModelSlot.SLOW_BRAIN).status)
+        assertEquals("HTTP 503", httpHealth.getValue(ModelSlot.CASCADE).status)
+        assertEquals("WSS 握手成功", httpHealth.getValue(ModelSlot.REALTIME).status)
+        val httpProbes = probeEntriesAfter(marker)
+        assertEquals(3, httpProbes.size)
+        val slowHttp = httpProbes.single { it.message.contains("slot=SLOW_BRAIN") }
+        assertTrue(slowHttp.message.contains("op=health"))
+        assertTrue(slowHttp.message.contains("ok=false"))
+        assertTrue(slowHttp.message.contains("http_code=503"))
+        val realtimeProbe = httpProbes.single { it.message.contains("slot=REALTIME") }
+        assertTrue(realtimeProbe.message.contains("ok=true"))
+        assertTrue(realtimeProbe.message.contains("http_code=101"))
+        assertTrue(httpProbes.none { it.message.contains(API_KEY) })
+        assertFalse(httpHealth.values.joinToString(transform = ModelHealthResult::label).contains(API_KEY))
+
+        marker = MarsDiagLog.recentEntries().lastOrNull()
+        val ioHealth = ModelDiscoveryService(
+            connectionFactory = { throw IOException("provider error $API_KEY secret-health-body") },
+            probeHandshake = { _, _, _ -> realtimeOk },
+        ).check(settings).associateBy { it.slot }
+        assertEquals("连接失败（IOException）", ioHealth.getValue(ModelSlot.SLOW_BRAIN).status)
+        assertEquals("连接失败（IOException）", ioHealth.getValue(ModelSlot.CASCADE).status)
+        val ioProbes = probeEntriesAfter(marker)
+        val slowIo = ioProbes.single { it.message.contains("slot=SLOW_BRAIN") }
+        assertTrue(slowIo.message.contains("ok=false"))
+        assertTrue(slowIo.message.contains("error_class=IOException"))
+        assertTrue(ioProbes.none { it.message.contains(API_KEY) })
+        assertTrue(ioProbes.none { it.message.contains("secret-health-body") })
+        val ioLabels = ioHealth.values.joinToString(transform = ModelHealthResult::label)
+        assertFalse(ioLabels.contains(API_KEY))
+        assertFalse(ioLabels.contains("secret-health-body"))
+
+        marker = MarsDiagLog.recentEntries().lastOrNull()
+        val timeoutHealth = ModelDiscoveryService(
+            connectionFactory = { throw SocketTimeoutException("read timed out $API_KEY secret-health-timeout") },
+            probeHandshake = { _, _, _ -> realtimeOk },
+        ).check(settings).associateBy { it.slot }
+        assertEquals("超时（8 秒）", timeoutHealth.getValue(ModelSlot.SLOW_BRAIN).status)
+        assertEquals("超时（8 秒）", timeoutHealth.getValue(ModelSlot.CASCADE).status)
+        val timeoutProbes = probeEntriesAfter(marker)
+        val slowTimeout = timeoutProbes.single { it.message.contains("slot=SLOW_BRAIN") }
+        assertTrue(slowTimeout.message.contains("ok=false"))
+        assertTrue(slowTimeout.message.contains("error_class=SocketTimeoutException"))
+        assertTrue(timeoutProbes.none { it.message.contains(API_KEY) })
+        assertTrue(timeoutProbes.none { it.message.contains("secret-health-timeout") })
+        assertFalse(timeoutHealth.values.joinToString(transform = ModelHealthResult::label).contains(API_KEY))
+    }
+
+    private fun probeEntriesAfter(previous: MarsDiagLog.DiagEntry?): List<MarsDiagLog.DiagEntry> {
+        val entries = MarsDiagLog.recentEntries()
+        val start = when {
+            previous == null -> 0
+            else -> entries.indexOfFirst { it === previous }.let { if (it >= 0) it + 1 else 0 }
+        }
+        return entries.drop(start).filter { it.tag == "ModelProbe" && it.event == "MODEL_PROBE" }
     }
 
     private class Reply(url: URL, private val status: Int, private val json: (String) -> String) : HttpsURLConnection(url) {

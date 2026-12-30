@@ -14,6 +14,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.mobileagent.v2.app.R
@@ -22,11 +23,14 @@ import org.mobileagent.v2.app.chat.ChatCopySanitizer
 import org.mobileagent.v2.app.swarm.SwarmRunSummary
 import org.mobileagent.v2.app.ui.theme.MarsColorMath
 import org.mobileagent.v2.app.ui.theme.MarsDimens
+import org.mobileagent.v2.app.ui.theme.MarsMatteSurfacePolicy
 import org.mobileagent.v2.app.ui.theme.MarsMotion
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
+import org.mobileagent.v2.app.ui.theme.MarsShape
 import org.mobileagent.v2.app.ui.theme.MarsType
+import org.mobileagent.v2.app.chat.UserWellnessProfileStore
 import org.mobileagent.v2.app.model.TokenUsageFormatter
 import org.mobileagent.v2.app.model.TokenUsageSnapshot
 import org.mobileagent.v2.app.progress.TaskProgressTracker
@@ -92,6 +96,40 @@ class MarsMessageBubbleView(context: Context) : FrameLayout(context) {
     private val attachmentBadge = MarsAttachmentBadge(context, large = true)
     private val swarmTraceCard = MarsSwarmTraceCardView(context)
     private val metadataRow = LinearLayout(context)
+    private val actionRow = LinearLayout(context)
+    private val actionScroll = HorizontalScrollView(context)
+    private val wellnessPromptRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = View.GONE
+    }
+    private val wellnessLabel = TextView(context).apply {
+        textSize = 12f
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val wellnessActionWrap = FrameLayout(context).apply {
+        minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+        visibility = View.GONE
+    }
+    private val wellnessActionPill = TextView(context).apply {
+        textSize = 12.5f
+        gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+    }
+    private val followUpRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+    private val followUpScroll = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        visibility = View.GONE
+    }
+    private var lastSuggestionsKey: Pair<List<String>, MarsPalette>? = null
+    private var lastWellnessKey: Pair<UserWellnessProfileStore.WellnessProposal?, MarsPalette>? = null
+    private var actionButtonsInScroll: Boolean? = null
     internal var onCopyFeedback: (() -> Unit)? = null
     private var lastElderCare = false
     private var availableWidthDp = 400f
@@ -139,13 +177,14 @@ class MarsMessageBubbleView(context: Context) : FrameLayout(context) {
         timestampText.apply {
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
+            fontFeatureSettings = MarsType.TABULAR_NUMS
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
         }
-        metadataRow.apply {
+        actionRow.apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(timestampText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
             addView(copyButton)
             addView(retryButton)
             addView(refillButton)
@@ -155,10 +194,57 @@ class MarsMessageBubbleView(context: Context) : FrameLayout(context) {
             addView(exportButton)
             addView(workspaceButton)
         }
+        actionScroll.apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            addView(actionRow, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        metadataRow.apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+            addView(timestampText, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(actionScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            actionButtonsInScroll = true
+        }
         bubbleBox.addView(metadataRow, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(6)
         })
+        wellnessActionWrap.addView(
+            wellnessActionPill,
+            FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL),
+        )
+        wellnessPromptRow.addView(
+            wellnessLabel,
+            LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+        )
+        wellnessPromptRow.addView(
+            wellnessActionWrap,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+        )
+        bubbleBox.addView(wellnessPromptRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(2)
+        })
+        followUpScroll.addView(followUpRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        bubbleBox.addView(followUpScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(2)
+        })
         addView(bubbleBox, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+    }
+
+    private fun arrangeMetadataChildren(inScroll: Boolean) {
+        if (actionButtonsInScroll == inScroll) return
+        metadataRow.removeAllViews()
+        if (inScroll) {
+            actionScroll.removeAllViews()
+            actionScroll.addView(actionRow, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            metadataRow.addView(timestampText, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            metadataRow.addView(actionScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        } else {
+            actionScroll.removeAllViews()
+            metadataRow.addView(timestampText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            metadataRow.addView(actionRow, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        actionButtonsInScroll = inScroll
     }
 
     fun bind(
@@ -187,6 +273,9 @@ class MarsMessageBubbleView(context: Context) : FrameLayout(context) {
             tsLp.width = LayoutParams.WRAP_CONTENT
             tsLp.weight = 0f
             tsLp.marginEnd = dp(6)
+            metadataRow.orientation = LinearLayout.HORIZONTAL
+            metadataRow.gravity = Gravity.CENTER_VERTICAL
+            arrangeMetadataChildren(inScroll = false)
         } else {
             // Open full-width document stream directly on bgCanvas (Codex / Antigravity style).
             bubbleBox.background = null
@@ -195,9 +284,12 @@ class MarsMessageBubbleView(context: Context) : FrameLayout(context) {
             bubbleLp.gravity = Gravity.START
             bodyLp.width = LayoutParams.MATCH_PARENT
             metaLp.width = LayoutParams.MATCH_PARENT
-            tsLp.width = 0
-            tsLp.weight = 1f
+            tsLp.width = LayoutParams.MATCH_PARENT
+            tsLp.weight = 0f
             tsLp.marginEnd = 0
+            metadataRow.orientation = LinearLayout.VERTICAL
+            metadataRow.gravity = Gravity.START
+            arrangeMetadataChildren(inScroll = true)
         }
         bubbleBox.layoutParams = bubbleLp
         bodyText.layoutParams = bodyLp
@@ -298,6 +390,132 @@ class MarsMessageBubbleView(context: Context) : FrameLayout(context) {
         refillButton.setTextColor(palette.textSecondary)
         refillButton.bindOptionalText("重填".takeIf { onRefill != null })
         refillButton.setOnClickListener(onRefill?.let { action -> OnClickListener { action() } })
+    }
+
+    internal fun bindWellnessProposal(
+        proposal: UserWellnessProfileStore.WellnessProposal?,
+        palette: MarsPalette,
+        elderCare: Boolean,
+        onAccept: ((UserWellnessProfileStore.WellnessProposal) -> Unit)?,
+    ) {
+        val key = proposal to palette
+        if (lastWellnessKey == key && proposal != null) {
+            wellnessActionWrap.setOnClickListener(
+                if (!proposal.accepted && onAccept != null) OnClickListener { onAccept(proposal) } else null,
+            )
+            return
+        }
+        lastWellnessKey = key
+        if (isUserTurn || proposal == null) {
+            wellnessPromptRow.visibility = View.GONE
+            wellnessActionWrap.setOnClickListener(null)
+            return
+        }
+        val reducedMotion = Settings.Global.getFloat(
+            context.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+        val matte = MarsMatteSurfacePolicy.resolve(palette, reducedMotion = reducedMotion, elderCare = elderCare)
+        wellnessPromptRow.visibility = View.VISIBLE
+        if (proposal.accepted) {
+            wellnessLabel.text = "已记住「${proposal.constraintText}」"
+            wellnessLabel.setTextColor(palette.textSecondary)
+            wellnessActionWrap.visibility = View.GONE
+            wellnessActionWrap.setOnClickListener(null)
+        } else {
+            val ttlHint = proposal.ttlDays?.let { "（${it}天）" }.orEmpty()
+            wellnessLabel.text = "记住「${proposal.constraintText}」$ttlHint？"
+            wellnessLabel.setTextColor(palette.textSecondary)
+            wellnessActionPill.text = "记住"
+            wellnessActionPill.textSize = if (elderCare) 14f else 12.5f
+            wellnessActionPill.setTextColor(palette.inkPrimary)
+            wellnessActionPill.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(MarsShape.CHIP_RADIUS_DP).toFloat()
+                setColor(MarsColorMath.compositeOver(MarsColorMath.withAlpha(palette.bgSurfaceAlt, 255), matte.surfaceColor))
+                setStroke(maxOf(1, dp(matte.strokeWidthDp.toInt().coerceAtLeast(1))), matte.borderColor)
+            }
+            wellnessActionWrap.visibility = if (onAccept != null) View.VISIBLE else View.GONE
+            wellnessActionWrap.setOnClickListener(onAccept?.let { cb -> OnClickListener { cb(proposal) } })
+        }
+    }
+
+    internal fun bindFollowUpSuggestions(
+        suggestions: List<String>,
+        palette: MarsPalette,
+        elderCare: Boolean,
+        onSelect: ((String) -> Unit)?,
+    ) {
+        if (isUserTurn || suggestions.isEmpty() || onSelect == null) {
+            lastSuggestionsKey = null
+            followUpScroll.animate().cancel()
+            followUpScroll.alpha = 1f
+            followUpScroll.visibility = View.GONE
+            if (followUpRow.childCount > 0) followUpRow.removeAllViews()
+            return
+        }
+        val key = suggestions to palette
+        if (lastSuggestionsKey == key && followUpScroll.visibility == View.VISIBLE && followUpRow.childCount == suggestions.size) {
+            return
+        }
+        val wasHidden = followUpScroll.visibility != View.VISIBLE
+        lastSuggestionsKey = key
+        val reducedMotion = Settings.Global.getFloat(
+            context.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+        val matte = MarsMatteSurfacePolicy.resolve(palette, reducedMotion = reducedMotion, elderCare = elderCare)
+        val strokePx = maxOf(1, dp(1))
+        followUpRow.removeAllViews()
+        suggestions.take(3).forEachIndexed { idx, label ->
+            val touchWrap = FrameLayout(context).apply {
+                minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+                isClickable = true
+                isFocusable = true
+                contentDescription = label
+                setOnClickListener { onSelect(label) }
+            }
+            val pill = TextView(context).apply {
+                text = label
+                textSize = if (elderCare) 15f else 13.5f
+                setTextColor(palette.textPrimary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = dp(240)
+                minHeight = dp(34)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = dp(MarsShape.CHIP_RADIUS_DP).toFloat()
+                    setColor(MarsColorMath.withAlpha(palette.bgSurfaceAlt, 255))
+                    setStroke(strokePx, matte.borderColor)
+                }
+            }
+            touchWrap.addView(
+                pill,
+                FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL),
+            )
+            followUpRow.addView(
+                touchWrap,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    if (idx < suggestions.lastIndex) marginEnd = dp(8)
+                },
+            )
+        }
+        followUpScroll.visibility = View.VISIBLE
+        if (wasHidden && !reducedMotion) {
+            followUpScroll.alpha = 0f
+            followUpScroll.animate()
+                .alpha(1f)
+                .setDuration(160L)
+                .setInterpolator(android.view.animation.PathInterpolator(0.05f, 0.70f, 0.10f, 1.00f))
+                .start()
+        } else {
+            followUpScroll.alpha = 1f
+        }
     }
 
     internal fun bindActionOverflow(palette: MarsPalette, elderCare: Boolean) {
@@ -524,7 +742,7 @@ class MarsTaskCardView(context: Context) : LinearLayout(context) {
     private val titleView = TextView(context)
     private val detailView = TextView(context)
     private val steeringBadge = TextView(context)
-    private val progressBar = CompactProgressBar(context)
+    private val progressBar = ShimmerProgressBarView(context)
     private val statusRow = LinearLayout(context)
     private val statusView = TextView(context)
     private val selfHealHint = TextView(context)
@@ -773,7 +991,8 @@ class MarsL2ApprovalCardView(context: Context) : LinearLayout(context) {
         }
         headerRow.addView(titleView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         riskBadge.apply {
-            text = "L2 · StrongBox"
+            text = "安全确认 · 硬件加密"
+            contentDescription = "L2 · StrongBox"
             textSize = MarsType.BADGE_SP
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(8), dp(2), dp(8), dp(2))
@@ -790,12 +1009,13 @@ class MarsL2ApprovalCardView(context: Context) : LinearLayout(context) {
         buttonRow.orientation = HORIZONTAL
         buttonRow.gravity = Gravity.END or Gravity.CENTER_VERTICAL
         rejectButton.apply {
-            text = "拒绝执行"
+            text = "不允许"
             textSize = MarsType.CAPTION_SP
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             setPadding(dp(14), dp(8), dp(14), dp(8))
+            pressFeedback()
             setOnClickListener { onReject?.invoke() }
         }
         approveButton.apply {
@@ -805,6 +1025,7 @@ class MarsL2ApprovalCardView(context: Context) : LinearLayout(context) {
             gravity = Gravity.CENTER
             minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             setPadding(dp(16), dp(8), dp(16), dp(8))
+            pressFeedback()
             setOnClickListener { onApproveWithBiometric?.invoke() }
         }
         buttonRow.addView(rejectButton, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
@@ -815,7 +1036,7 @@ class MarsL2ApprovalCardView(context: Context) : LinearLayout(context) {
     fun bind(actionSummary: String, packageName: String, palette: MarsPalette) {
         background = MarsDrawables.matteCard(context, palette, MarsTimelineCardSpec.forKind(TimelineCardKind.L2_APPROVAL_CARD))
         elevation = dp(1).toFloat()
-        titleView.text = "高风险动作审批"
+        titleView.text = "需要你确认这一步"
         titleView.setTextColor(palette.textPrimary)
         titleView.setCompoundDrawablesRelative(context.marsIcon(R.drawable.horizon_shield, palette.inkWarning, 18), null, null, null)
         titleView.compoundDrawablePadding = dp(6)
@@ -823,7 +1044,7 @@ class MarsL2ApprovalCardView(context: Context) : LinearLayout(context) {
         approveButton.compoundDrawablePadding = dp(6)
         riskBadge.setTextColor(palette.inkWarning)
         riskBadge.background = MarsDrawables.badge(context, palette, MarsSemantic.WARNING)
-        detailView.text = "动作：$actionSummary\n目标包名：$packageName"
+        detailView.text = "要做的事：$actionSummary\n相关应用：$packageName"
         detailView.setTextColor(palette.textSecondary)
         rejectButton.setTextColor(palette.inkDanger)
         rejectButton.background = MarsDrawables.badge(context, palette, MarsSemantic.DANGER)
@@ -927,9 +1148,9 @@ class MarsSoulDiffCardView(context: Context) : LinearLayout(context) {
     fun bind(previousRule: String?, proposedRule: String, palette: MarsPalette) {
         background = MarsDrawables.matteCard(context, palette, MarsTimelineCardSpec.forKind(TimelineCardKind.SOUL_DIFF_CARD))
         elevation = dp(1).toFloat()
-        titleView.text = "SOUL.md 偏好进化提案"
+        titleView.text = "记住这条新偏好？"
         ignoreButton.text = "忽略"
-        adoptButton.text = "采纳写入"
+        adoptButton.text = "记好了"
         titleView.setTextColor(palette.textPrimary)
         if (!previousRule.isNullOrBlank()) {
             removedLine.text = "- $previousRule"

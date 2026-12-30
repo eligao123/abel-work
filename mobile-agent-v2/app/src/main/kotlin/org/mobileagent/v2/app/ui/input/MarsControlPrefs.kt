@@ -81,6 +81,7 @@ data class OfflineAsrConfig(
     val remoteCatalogUrl: String = "",
     val allowUnsignedCustomCatalog: Boolean = false,
     val localChatFallbackMode: LocalChatFallbackMode = LocalChatFallbackMode.CLOUD_FIRST_LOCAL_FALLBACK,
+    val activeTtsModelId: String? = null,
 ) {
     val activeAsrModelId: String? get() = activePackId
 
@@ -92,6 +93,7 @@ data class OfflineAsrConfig(
         activeOfflineLlmModelId = activeOfflineLlmModelId?.trim()?.takeIf { it.isNotEmpty() },
         remoteCatalogUrl = remoteCatalogUrl.trim().take(1024),
         localChatFallbackMode = localChatFallbackMode,
+        activeTtsModelId = activeTtsModelId?.trim()?.takeIf { it.isNotEmpty() },
     )
 
     companion object {
@@ -127,13 +129,15 @@ data class MarsControlConfig(
     /** Prefers an installed & loaded on-device embedded model for L2 when available. */
     val preferLocalEmbeddedModel: Boolean = false,
     /** L1 CAS Symbolic Pathway execution mode (OFF / SHADOW / ACTIVE). */
-    val pathwayExecutionMode: PathwayExecutionMode = PathwayExecutionMode.SHADOW,
+    val pathwayExecutionMode: PathwayExecutionMode = PathwayExecutionMode.ACTIVE,
     /** Three-tier autonomy policy across GUI (Mode 1) and Workstation flows. */
     val autonomyLevel: MarsAutonomyLevel = MarsAutonomyLevel.SUPERVISED,
     /** Epoch millis when timed FULL_ACCESS expires, or -1L for session-only. */
     val fullAccessExpiresAtMs: Long = 0L,
     /** Persisted active voiceprint morph preset (spectrum / wave / sphere). */
     val voiceprintMorph: VoiceprintMorph = VoiceprintMorph.SPECTRUM,
+    /** Global degraded performance mode: zero blur, zero springs, static surfaces. */
+    val performanceDegradedMode: Boolean = false,
 ) {
     val canUsePriceComparison: Boolean get() = developerToolsEnabled && priceComparisonEnabled
 
@@ -193,6 +197,7 @@ object MarsControlPrefsStore {
     private const val KEY_ACTIVE_VOICEPRINT_MODEL_ID = "local_voiceprint_active_model_id"
     private const val KEY_MODEL_MIRROR_PREFIX = "local_model_mirror_prefix"
     private const val KEY_ACTIVE_OFFLINE_LLM_MODEL_ID = "local_offline_llm_active_model_id"
+    private const val KEY_ACTIVE_TTS_MODEL_ID = "active_tts_model_id"
     private const val KEY_REMOTE_CATALOG_URL = "local_model_remote_catalog_url"
     private const val KEY_ALLOW_UNSIGNED_CUSTOM_CATALOG = "local_model_allow_unsigned_custom_catalog"
     private const val KEY_LOCAL_CHAT_FALLBACK_MODE = "local_chat_fallback_mode"
@@ -202,6 +207,7 @@ object MarsControlPrefsStore {
     private const val KEY_AUTONOMY_LEVEL = "autonomy_level"
     private const val KEY_FULL_ACCESS_EXPIRES_AT_MS = "full_access_expires_at_ms"
     private const val KEY_VOICEPRINT_MORPH = "voiceprint_morph"
+    private const val KEY_PERFORMANCE_DEGRADED = "performance_degraded_mode"
 
     @Volatile
     private var sessionFullAccessGranted: Boolean = false
@@ -235,6 +241,7 @@ object MarsControlPrefsStore {
             localChatFallbackMode = OfflineAsrConfig.parseLocalChatFallbackMode(
                 prefs.getString(KEY_LOCAL_CHAT_FALLBACK_MODE, null),
             ),
+            activeTtsModelId = prefs.getString(KEY_ACTIVE_TTS_MODEL_ID, null),
         ).normalized()
         return MarsControlConfig(
             bindings = bindings,
@@ -247,11 +254,12 @@ object MarsControlPrefsStore {
             preferLocalEmbeddedModel = prefs.getBoolean(KEY_PREFER_LOCAL_EMBEDDED_MODEL, false),
             pathwayExecutionMode = PathwayExecutionMode.fromNameOrDefault(
                 prefs.getString(KEY_PATHWAY_EXECUTION_MODE, null),
-                PathwayExecutionMode.SHADOW,
+                PathwayExecutionMode.ACTIVE,
             ),
             autonomyLevel = MarsAutonomyLevel.fromWire(prefs.getString(KEY_AUTONOMY_LEVEL, null)),
             fullAccessExpiresAtMs = prefs.getLong(KEY_FULL_ACCESS_EXPIRES_AT_MS, 0L),
             voiceprintMorph = VoiceprintMorph.fromWire(prefs.getString(KEY_VOICEPRINT_MORPH, null)),
+            performanceDegradedMode = prefs.getBoolean(KEY_PERFORMANCE_DEGRADED, false),
         )
     }
 
@@ -318,12 +326,14 @@ object MarsControlPrefsStore {
             .putString(KEY_REMOTE_CATALOG_URL, offlineAsr.remoteCatalogUrl)
             .putBoolean(KEY_ALLOW_UNSIGNED_CUSTOM_CATALOG, offlineAsr.allowUnsignedCustomCatalog)
             .putString(KEY_LOCAL_CHAT_FALLBACK_MODE, offlineAsr.localChatFallbackMode.wireName)
+            .putString(KEY_ACTIVE_TTS_MODEL_ID, offlineAsr.activeTtsModelId)
             .putBoolean(KEY_FAST_ORCHESTRATOR_ENABLED, normalized.fastOrchestratorEnabled)
             .putBoolean(KEY_PREFER_LOCAL_EMBEDDED_MODEL, normalized.preferLocalEmbeddedModel)
             .putString(KEY_PATHWAY_EXECUTION_MODE, normalized.pathwayExecutionMode.name)
             .putString(KEY_AUTONOMY_LEVEL, normalized.autonomyLevel.wireName)
             .putLong(KEY_FULL_ACCESS_EXPIRES_AT_MS, normalized.fullAccessExpiresAtMs)
             .putString(KEY_VOICEPRINT_MORPH, normalized.voiceprintMorph.wireName)
+            .putBoolean(KEY_PERFORMANCE_DEGRADED, normalized.performanceDegradedMode)
             .apply()
         listeners.forEach { runCatching { it(normalized) } }
     }

@@ -3,6 +3,7 @@ package org.mobileagent.v2.app
 import android.app.Activity
 import android.os.Handler
 import android.os.SystemClock
+import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import org.mobileagent.v2.app.model.ModelDiscoveryResult
 import org.mobileagent.v2.app.model.ModelHealthResult
@@ -186,6 +187,7 @@ internal class TaskPanelData(
         baseUrl: String,
         newApiKey: String?,
         clearApiKey: Boolean,
+        preferNativeModelWebSearch: Boolean? = null,
         callback: (Result<EncryptedConfigStore.CloudSettings>) -> Unit,
     ) = runtime.runIo {
         val result = marsOpsResult {
@@ -198,11 +200,61 @@ internal class TaskPanelData(
             synchronized(runtime.config) {
                 val current = runtime.config.load()
                 val key = if (clearApiKey) null else enteredKey ?: current.webSearchApiKey
+                val nativeSearch = preferNativeModelWebSearch ?: current.preferNativeModelWebSearch
                 runtime.config.save(
                     current.copy(
                         webSearchProvider = cleanProvider,
                         webSearchBaseUrl = cleanBaseUrl,
                         webSearchApiKey = key,
+                        preferNativeModelWebSearch = nativeSearch,
+                    ),
+                )
+                runtime.config.load()
+            }
+        }
+        postMarsOps {
+            result.onSuccess { lastSettings = it }
+            callback(result)
+        }
+    }
+
+    /**
+     * Encrypted persistence for the BYOK cloud video studio settings (5 presets + optional custom
+     * service URL / model name / dedicated key / reuse-main-key flag + default look and overlay).
+     * Mirrors [saveWebSearchConfigAsync]: IO off the main thread, result posted back on main.
+     */
+    fun saveVideoCloudConfigAsync(
+        preset: String,
+        baseUrl: String,
+        model: String,
+        newApiKey: String?,
+        clearApiKey: Boolean,
+        reuseMainApiKey: Boolean,
+        defaultLook: String? = null,
+        defaultOverlayFx: String? = null,
+        callback: (Result<EncryptedConfigStore.CloudSettings>) -> Unit,
+    ) = runtime.runIo {
+        val result = marsOpsResult {
+            val cleanPreset = org.mobileagent.v2.app.video.CloudVideoPreset.parse(preset).wireName
+            val cleanBaseUrl = baseUrl.trim()
+            val cleanModel = model.trim()
+            require(cleanBaseUrl.length <= 300 && cleanBaseUrl.none(Char::isISOControl)) { "云端服务地址包含非法字符" }
+            require(cleanModel.length <= 120 && cleanModel.none(Char::isISOControl)) { "模型名称包含非法字符" }
+            val enteredKey = newApiKey?.trim()?.takeIf(String::isNotEmpty)
+            require(enteredKey?.none(Char::isISOControl) != false) { "视频服务密钥包含非法字符" }
+            synchronized(runtime.config) {
+                val current = runtime.config.load()
+                // Empty string (not null) tells EncryptedConfigStore.save() to clear the stored key.
+                val key = if (clearApiKey) "" else enteredKey ?: current.videoCloudApiKey.orEmpty()
+                runtime.config.save(
+                    current.copy(
+                        videoCloudPreset = cleanPreset,
+                        videoCloudBaseUrl = cleanBaseUrl,
+                        videoCloudApiKey = key,
+                        videoCloudModel = cleanModel,
+                        videoCloudReuseMainKey = reuseMainApiKey,
+                        videoDefaultLook = defaultLook?.trim()?.takeIf(String::isNotEmpty) ?: current.videoDefaultLook,
+                        videoDefaultOverlayFx = defaultOverlayFx?.trim()?.takeIf(String::isNotEmpty) ?: current.videoDefaultOverlayFx,
                     ),
                 )
                 runtime.config.load()
@@ -231,20 +283,21 @@ internal class TaskPanelData(
         callback: (Result<EncryptedConfigStore.CloudSettings>) -> Unit,
     ) = runtime.runIo {
         val result = marsOpsResult {
-            val cleanRepo = GithubOtaClient.normalizeRepoSlug(githubRepo)
-                ?: throw IllegalArgumentException("GitHub 仓库格式无效，应为 owner/repo")
+            val github = source == EncryptedConfigStore.OtaUpdateSource.GITHUB
             val enteredToken = newGithubToken?.trim()?.takeIf(String::isNotEmpty)
             require(enteredToken?.none(Char::isISOControl) != false)
             synchronized(runtime.config) {
                 val current = runtime.config.load()
-                val token = if (clearGithubToken) null else enteredToken ?: current.githubOtaToken
-                runtime.config.save(
+                val next = if (github) {
                     current.copy(
                         otaSource = source,
-                        githubOtaRepo = cleanRepo,
-                        githubOtaToken = token,
-                    ),
-                )
+                        githubOtaRepo = requireNotNull(GithubOtaClient.normalizeRepoSlug(githubRepo)),
+                        githubOtaToken = if (clearGithubToken) null else enteredToken ?: current.githubOtaToken,
+                    )
+                } else {
+                    current.copy(otaSource = source)
+                }
+                runtime.config.save(next)
                 runtime.config.load()
             }
         }
@@ -278,6 +331,7 @@ internal class TaskPanelData(
         release: MarsOpsOtaClient.OtaRelease,
         isCancelled: () -> Boolean,
         onProgress: (Long, Long) -> Unit,
+        downloadViaHost: ((File, (Long, Long) -> Unit) -> MarsOpsOtaClient.DownloadResult)? = null,
         callback: (Result<MarsOpsOtaClient.DownloadResult>) -> Unit,
     ) = runMarsOpsRequest(callback) {
         val settings = runtime.config.load()
@@ -290,7 +344,9 @@ internal class TaskPanelData(
                 postMarsOps { if (!isCancelled()) onProgress(downloaded, total) }
             }
         }
-        if (release.downloadPath.startsWith("https://", ignoreCase = true) ||
+        if (downloadViaHost != null) {
+            downloadViaHost(cacheDir, progressCb)
+        } else if (release.downloadPath.startsWith("https://", ignoreCase = true) ||
             settings.otaSource == EncryptedConfigStore.OtaUpdateSource.GITHUB
         ) {
             GithubOtaClient().downloadRelease(

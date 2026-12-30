@@ -31,6 +31,8 @@ import org.mobileagent.v2.app.chat.ChatSession
 import org.mobileagent.v2.app.chat.ChatTopicCategory
 import org.mobileagent.v2.app.ui.input.MarsControlConfig
 import org.mobileagent.v2.app.ui.input.DrawerSwipeGesturePolicy
+import org.mobileagent.v2.app.ui.motion.MarsMotionKit
+import org.mobileagent.v2.app.ui.motion.MarsPerformanceMode
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
 import org.mobileagent.v2.app.ui.theme.MarsEasing
 import org.mobileagent.v2.app.ui.theme.MarsMatteSurfacePolicy
@@ -251,6 +253,15 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         val sessionsHeader = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "历史会话，点击切换分组方式"
+            setPadding(dp(2), dp(4), dp(2), dp(4))
+            setOnClickListener {
+                groupByTopic = !groupByTopic
+                renderSessions(lastSessions, lastActiveSessionId)
+            }
         }
         sessionsTitle.apply {
             text = "历史会话"
@@ -264,17 +275,26 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
             maxLines = 1
             isSingleLine = true
             setPadding(dp(14), 0, dp(14), 0)
-            background = MarsDrawables.matteCapsule(context, palette.surfaceContainer, palette.borderSubtle, 0.85f)
+            background = MarsDrawables.matteCapsule(context, palette.surfaceContainer, palette.border, 0.85f)
             setOnClickListener {
                 groupByTopic = !groupByTopic
                 renderSessions(lastSessions, lastActiveSessionId)
             }
         }
         sessionsHeader.addView(sessionsTitle, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        sessionsHeader.addView(groupModeToggle, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        sessionsHeader.addView(
+            groupModeToggle,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+        )
         bodyContent.addView(
             sessionsHeader,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) },
+        )
+        bodyContent.addView(
+            View(context).apply {
+                setBackgroundColor(palette.borderSubtle)
+            },
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(3)).apply { topMargin = dp(8) },
         )
 
         topicFilterRow.orientation = LinearLayout.HORIZONTAL
@@ -380,10 +400,9 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
             if (!drawerOpen) visibility = View.GONE
             return
         }
-        val easing = if (drawerOpen) MarsEasing.EMPHASIZED_DECELERATE else MarsEasing.ACCELERATE_EXIT
         val animation = ValueAnimator.ofFloat(scrim.alpha, target).apply {
-            duration = if (drawerOpen) MarsMotion.THEME_CROSSFADE_MS else 140L
-            interpolator = PathInterpolator(easing.x1, easing.y1, easing.x2, easing.y2)
+            duration = if (drawerOpen) MarsMotionKit.DURATION_MAIN_MS else 160L
+            interpolator = if (drawerOpen) MarsMotionKit.primaryDecelInterpolator() else MarsMotionKit.quickSwitchInterpolator()
             addUpdateListener { setDrawerProgress(it.animatedValue as Float) }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -525,15 +544,22 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
                 val chip = TextView(context).apply {
                     text = label
                     setTouchTarget(11.5f)
+                    val minPx = maxOf(touchSize, dp(48))
+                    minimumWidth = minPx
+                    minimumHeight = minPx
+                    minWidth = minPx
+                    minHeight = minPx
+                    isClickable = true
+                    isFocusable = true
                     gravity = Gravity.CENTER
                     typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                     setTextColor(if (active) palette.textPrimary else palette.textSecondary)
                     background = MarsDrawables.matteCapsule(
                         context,
                         if (active) palette.primaryActionFill else palette.bgSurfaceAlt,
-                        if (active) palette.accentPrimary else palette.borderSubtle,
+                        if (active) palette.accentPrimary else palette.border,
                     )
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
                     setOnClickListener {
                         selectedTopicFilter = target
                         renderSessions(lastSessions, lastActiveSessionId)
@@ -740,10 +766,10 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         }
 
         val soulItem = dockButton(
-            label = "偏好档案",
-            description = "SOUL.md 偏好档案",
+            label = "记忆中枢",
+            description = "空间、任务与偏好档案",
             textColor = palette.textPrimary,
-            bg = MarsDrawables.matteCapsule(context, palette.surfaceContainer, palette.borderSubtle, 0.85f),
+            bg = MarsDrawables.matteCapsule(context, palette.surfaceContainer, palette.border, 0.85f),
         ) {
             onOpenSoulArchive?.invoke()
         }
@@ -751,7 +777,7 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
             label = "离线应急",
             description = "打开离线应急工具",
             textColor = palette.inkWarning,
-            bg = MarsDrawables.matteCapsule(context, palette.surfaceContainer, palette.borderSubtle, 0.85f),
+            bg = MarsDrawables.matteCapsule(context, palette.surfaceContainer, palette.border, 0.85f),
             bold = true,
         ) {
             close()
@@ -793,6 +819,8 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
     private fun TextView.setTouchTarget(baseSize: Float) {
         minHeight = touchSize
         minWidth = touchSize
+        minimumHeight = touchSize
+        minimumWidth = touchSize
         textSize = sizedText(baseSize)
     }
 

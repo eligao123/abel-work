@@ -36,6 +36,8 @@ internal class GuiTeachingPanel(
     onClear: () -> Unit,
 ) : LinearLayout(context) {
     private val statusLabel = label(MarsType.BODY_SP, Role.SECONDARY_TEXT).apply { minHeight = context.dp(64) }
+    private val reviewSteps = label(MarsType.BODY_SP, Role.PRIMARY_TEXT)
+    private val reviewHint = label(MarsType.CAPTION_SP, Role.SECONDARY_TEXT)
     private val goal = EditText(context).apply {
         hint = "任务名称，例如：打开应用里的收藏列表"
         setSingleLine()
@@ -81,6 +83,8 @@ internal class GuiTeachingPanel(
         }, 0)
         addView(statusLabel)
         addView(goal)
+        addView(reviewSteps, spacedRow())
+        addView(reviewHint, spacedRow())
         listOf(start, finish, save, cancel).forEach { addView(it, spacedRow()) }
         addView(label(MarsType.TITLE_SP, Role.PRIMARY_TEXT).apply {
             text = "已保存流程"
@@ -124,10 +128,19 @@ internal class GuiTeachingPanel(
             else -> palette.inkWarning
         })
         val phase = status.phase
+        val reviewing = phase == GuiTeachingRecorder.Phase.REVIEW_READY
+        reviewSteps.visibility = visible(reviewing)
+        reviewSteps.text = if (reviewing) {
+            recorder.recentStepSummaries(GuiTeachingSafety.MAX_STEPS)
+                .mapIndexed { index, step -> "${index + 1}. $step" }.joinToString("\n")
+        } else ""
+        reviewHint.visibility = visible(reviewing && status.reviewHint != null)
+        reviewHint.text = status.reviewHint.orEmpty()
+        reviewHint.setTextColor(palette.inkWarning)
         goal.visibility = visible(phase == GuiTeachingRecorder.Phase.IDLE)
         start.visibility = goal.visibility
         finish.visibility = visible(phase == GuiTeachingRecorder.Phase.RECORDING)
-        save.visibility = visible(phase == GuiTeachingRecorder.Phase.REVIEW_READY)
+        save.visibility = visible(reviewing)
         cancel.visibility = visible(phase != GuiTeachingRecorder.Phase.IDLE)
         listOf(goal, start, finish, save).forEach { it.isEnabled = !busy }
     }

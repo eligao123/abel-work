@@ -25,6 +25,17 @@ pub const SANDBOX_HOME: &str = "/home/abel-sandbox";
 pub const SANDBOX_PROXY_SOCKET: &str = "/run/abel/proxy.sock";
 pub const SANDBOX_BROKER_SOCKET: &str = "/run/abel/broker.sock";
 pub const SANDBOX_BRIDGE_BINARY: &str = "/run/abel/abel-hostd";
+/// Hidden subcommand that binds the in-sandbox loopback listener, validates
+/// the mounted proxy UDS, and supervises the wrapped agent CLI.
+pub const SANDBOX_BRIDGE_EXEC_SUBCOMMAND: &str = "__uds-http-bridge-exec";
+/// Environment variables consumed by managed CLIs as the local proxy API key.
+/// These are the only secret-named variables that may ever cross into the
+/// sandbox, and only when their value is an ephemeral Abel session token.
+pub const PROXY_SESSION_TOKEN_ENV_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+/// Prefixes reserved for ephemeral per-run Abel proxy session tokens.
+/// `abel-sess-` is emitted by `generate_session_token`; the `abel_sess_`
+/// spelling is accepted for compatibility with already-issued tokens.
+pub const EPHEMERAL_SESSION_TOKEN_PREFIXES: [&str; 2] = ["abel-sess-", "abel_sess_"];
 pub const BWRAP_REMEDIATION: &str = "Install bubblewrap and on Ubuntu 24.04+ run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (persist in /etc/sysctl.d/99-abel-userns.conf) or install an AppArmor profile allowing userns for abel-hostd; unsandboxed execution is forbidden.";
 const SENSITIVE_HOME_PATHS: [&str; 4] = [".ssh", ".aws", ".gnupg", ".git-credentials"];
 
@@ -86,18 +97,42 @@ impl BwrapSpec {
     }
 
     pub fn into_bridge_command(
-        mut self,
+        self,
         host_binary: &Path,
         listen: &str,
     ) -> Result<Self, SandboxError> {
-        let addr: SocketAddr = listen.parse().map_err(|_| {
-            SandboxError::InvalidInput(format!("invalid bridge listen address: {listen}"))
-        })?;
-        if !addr.ip().is_loopback() {
-            return Err(SandboxError::InvalidInput(
-                "bridge listen address must be loopback".to_string(),
-            ));
-        }
+        validate_bridge_listen_addr(listen, false)?;
+        self.with_bridge_binary(host_binary, bridge_args(listen))
+    }
+
+    /// Wraps the configured sandbox command behind the in-sandbox UDS↔HTTP
+    /// bridge supervisor. The sandbox entrypoint becomes
+    /// `/run/abel/abel-hostd __uds-http-bridge-exec --uds /run/abel/proxy.sock
+    /// --listen 127.0.0.1:<port> -- <original command> <original args...>`,
+    /// so the CLI inside `--unshare-net` reaches the host proxy over loopback
+    /// while preserving the original command untouched.
+    ///
+    /// The listen address must name a concrete loopback port (`1` and `0` are
+    /// rejected): the port is baked into the CLI environment
+    /// (`*_BASE_URL`), so a placeholder or ephemeral port would silently break
+    /// the bridge.
+    pub fn into_bridge_wrapped_command(
+        self,
+        host_binary: &Path,
+        listen: &str,
+    ) -> Result<Self, SandboxError> {
+        validate_bridge_listen_addr(listen, true)?;
+        let command = self.command.clone();
+        let args = self.args.clone();
+        let wrapped_args = bridge_wrap_args(listen, &command, &args);
+        self.with_bridge_binary(host_binary, wrapped_args)
+    }
+
+    fn with_bridge_binary(
+        mut self,
+        host_binary: &Path,
+        args: Vec<OsString>,
+    ) -> Result<Self, SandboxError> {
         let host_binary = fs::canonicalize(host_binary)?;
         if !host_binary.is_file() {
             return Err(SandboxError::InvalidInput(format!(
@@ -108,9 +143,60 @@ impl BwrapSpec {
         self.extra_ro_binds
             .push((host_binary, PathBuf::from(SANDBOX_BRIDGE_BINARY)));
         self.command = PathBuf::from(SANDBOX_BRIDGE_BINARY);
-        self.args = bridge_args(listen);
+        self.args = args;
         Ok(self)
     }
+}
+
+fn validate_bridge_listen_addr(
+    listen: &str,
+    require_concrete_port: bool,
+) -> Result<SocketAddr, SandboxError> {
+    let addr: SocketAddr = listen.parse().map_err(|_| {
+        SandboxError::InvalidInput(format!("invalid bridge listen address: {listen}"))
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(SandboxError::InvalidInput(
+            "bridge listen address must be loopback".to_string(),
+        ));
+    }
+    if addr.port() == 1 {
+        return Err(SandboxError::InvalidInput(
+            "bridge listen port 1 is a rejected placeholder".to_string(),
+        ));
+    }
+    if require_concrete_port && addr.port() == 0 {
+        return Err(SandboxError::InvalidInput(
+            "bridge listen address must use an allocated non-zero loopback port".to_string(),
+        ));
+    }
+    Ok(addr)
+}
+
+/// Formats and validates a concrete loopback bridge listen address for the
+/// given allocated port. Ports `0` and `1` are rejected fail-closed.
+pub fn loopback_bridge_listen_addr(port: u16) -> Result<String, SandboxError> {
+    if port == 0 || port == 1 {
+        return Err(SandboxError::InvalidInput(format!(
+            "bridge port {port} is not a valid allocated loopback port"
+        )));
+    }
+    Ok(format!("127.0.0.1:{port}"))
+}
+
+/// Argument vector for the bridge supervisor wrapper (`__uds-http-bridge-exec`).
+pub fn bridge_wrap_args(listen: &str, command: &Path, args: &[OsString]) -> Vec<OsString> {
+    let mut out = vec![
+        OsString::from(SANDBOX_BRIDGE_EXEC_SUBCOMMAND),
+        OsString::from("--uds"),
+        OsString::from(SANDBOX_PROXY_SOCKET),
+        OsString::from("--listen"),
+        OsString::from(listen),
+        OsString::from("--"),
+        command.as_os_str().to_os_string(),
+    ];
+    out.extend(args.iter().cloned());
+    out
 }
 
 pub fn default_host_home() -> Option<PathBuf> {
@@ -432,9 +518,69 @@ pub fn build_bwrap_args(spec: &BwrapSpec) -> Result<Vec<OsString>, SandboxError>
     Ok(args)
 }
 
-fn validate_session_env(session_env: &[(String, String)]) -> Result<(), SandboxError> {
+/// Returns true only for an ephemeral Abel proxy session token: a non-empty
+/// suffix after one of the reserved ephemeral prefixes, restricted to safe
+/// token characters. Real provider keys (`sk-ant-...`, `sk-proj-...`, ...) and
+/// arbitrary bearer values are rejected.
+pub fn is_ephemeral_session_token(value: &str) -> bool {
+    let Some(rest) = EPHEMERAL_SESSION_TOKEN_PREFIXES
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 256
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_proxy_session_token_env_var(key: &str) -> bool {
+    PROXY_SESSION_TOKEN_ENV_VARS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(key))
+}
+
+fn is_reserved_env_key(upper: &str) -> bool {
+    matches!(upper, "PATH" | "HOME" | "TMPDIR" | "LANG")
+}
+
+fn is_secret_named_env_key(upper: &str) -> bool {
+    const SENSITIVE_MARKERS: [&str; 9] = [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTH",
+    ];
+    SENSITIVE_MARKERS.iter().any(|marker| upper.contains(marker)) || upper.ends_with("_KEY")
+}
+
+/// Single source of truth shared by `filter_safe_bwrap_env` (agent_runner) and
+/// `validate_session_env` (bwrap). Only regular non-secret variables and the
+/// proxy session-token variables carrying an ephemeral token are allowed.
+pub fn session_env_entry_allowed(key: &str, value: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    if is_reserved_env_key(&upper) {
+        return false;
+    }
+    if is_proxy_session_token_env_var(&upper) {
+        return is_ephemeral_session_token(value);
+    }
+    !is_secret_named_env_key(&upper)
+}
+
+pub fn validate_session_env(session_env: &[(String, String)]) -> Result<(), SandboxError> {
     let mut seen = HashSet::new();
-    for (key, _value) in session_env {
+    for (key, value) in session_env {
         if key.is_empty()
             || !key
                 .chars()
@@ -446,24 +592,18 @@ fn validate_session_env(session_env: &[(String, String)]) -> Result<(), SandboxE
             )));
         }
         let upper = key.to_ascii_uppercase();
-        if matches!(upper.as_str(), "PATH" | "HOME" | "TMPDIR" | "LANG") {
+        if is_reserved_env_key(&upper) {
             return Err(SandboxError::InvalidInput(format!(
                 "session environment may not override {key}"
             )));
         }
-        const SENSITIVE_MARKERS: [&str; 9] = [
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "PASSWD",
-            "API_KEY",
-            "APIKEY",
-            "PRIVATE_KEY",
-            "CREDENTIAL",
-            "AUTH",
-        ];
-        if SENSITIVE_MARKERS.iter().any(|marker| upper.contains(marker)) || upper.ends_with("_KEY")
-        {
+        if is_proxy_session_token_env_var(&upper) {
+            if !is_ephemeral_session_token(value) {
+                return Err(SandboxError::InvalidInput(format!(
+                    "session environment variable {key} may only carry an ephemeral proxy session token"
+                )));
+            }
+        } else if is_secret_named_env_key(&upper) {
             return Err(SandboxError::InvalidInput(format!(
                 "session environment variable is not allowed in sandbox: {key}"
             )));

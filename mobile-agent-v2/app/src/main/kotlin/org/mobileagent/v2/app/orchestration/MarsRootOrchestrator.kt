@@ -463,6 +463,7 @@ class MarsRootOrchestrator(
         if (variant.maxRiskCap == VariantRiskCap.READ_ONLY &&
             variant.preferredCardType != TimelineCardKind.PRICE_TABLE_CARD &&
             !TextConversationIntent.requestsDeviceControl(goal) &&
+            !TextConversationIntent.hasExplicitActionIntent(goal) &&
             !PurchasePreparation.matches(goal) &&
             PurchaseIntentClassifier.classify(goal) == PurchaseIntentClassifier.Intent.NON_PURCHASE &&
             !PRICE_QUERY.containsMatchIn(goal) &&

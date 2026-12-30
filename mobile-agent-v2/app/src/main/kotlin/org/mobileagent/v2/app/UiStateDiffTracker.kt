@@ -15,6 +15,13 @@ import org.mobileagent.v2.spi.SlowBrainBackend
 import org.mobileagent.v2.spi.TokenUsage
 import java.util.Locale
 
+internal data class UiCardAnchor(
+    val cardId: String,
+    val key: String,
+    val bounds: RectPx,
+    val nodeIds: Set<String>,
+)
+
 internal data class UiSemanticSnapshot(
     val packageName: String,
     val layoutType: String,
@@ -28,6 +35,7 @@ internal data class UiSemanticSnapshot(
     val searchInput: Boolean,
     val businessState: OrderingSurfaceState?,
     val skuOverlay: UiSkuOverlaySummary?,
+    val visibleCardAnchors: List<UiCardAnchor> = emptyList(),
 )
 
 internal enum class UiActionDiffType {
@@ -126,6 +134,10 @@ internal class UiStateDiffTracker(
     private var reopenedStuckSurface: Boolean = false
     private var lastResultsCards: List<String> = emptyList()
     private var lastOpenedFromResultsPoint: Pair<Int, Int>? = null
+    private var lastOpenedFromResultsCardKey: String? = null
+    private val rejectedStoreCardKeys = LinkedHashSet<String>()
+    private var inStoreSearchCycles: Int = 0
+    private var lastInStoreSearchPoint: Pair<Int, Int>? = null
     private var lastTapWasUiBack: Boolean = false
     private var lastTapWasTopHeader: Boolean = false
     private var lastObservedViewportHeight: Int = 0
@@ -190,6 +202,19 @@ internal class UiStateDiffTracker(
         )
         val selectedCat = clustered.categories.firstOrNull { it.selected }?.name
         val cardKeys = clustered.cards.map { "${it.title}|${it.price ?: ""}" }
+        val cardAnchors = clustered.cards.map { card ->
+            val key = if (card.isStore && card.title.isNotBlank()) {
+                "store:${card.title.trim()}"
+            } else {
+                "${card.title}|${card.price ?: ""}"
+            }
+            UiCardAnchor(
+                cardId = card.id,
+                key = key,
+                bounds = card.bounds,
+                nodeIds = setOfNotNull(card.openNodeId, card.titleNodeId, card.action?.nodeId),
+            )
+        }
         val amt = clustered.footer?.parsedAmount
         val cnt = clustered.footer?.parsedItemCount
         val hasFooter = clustered.footer != null
@@ -213,6 +238,7 @@ internal class UiStateDiffTracker(
             },
             businessState = OrderingSurfaceState.from(surface),
             skuOverlay = clustered.skuOverlay,
+            visibleCardAnchors = cardAnchors,
         )
     }
 
@@ -271,15 +297,18 @@ internal class UiStateDiffTracker(
             recordVisibleCards(curr.visibleCardKeys)
             prevSnapshot = curr
             val guard = activeLoopGuard
-            return guard?.let { (status, rule) ->
-                UiStateReceipt(
-                    diffType = UiActionDiffType.PAGE_TRANSITION,
-                    detail = "retry=debounced",
-                    seenCardsCount = seenCardBuffer.size,
-                    loopGuardStatus = status,
-                    loopGuardRule = rule,
-                )
+            val checkedIds = checkedVisibleCardIds(curr)
+            if (guard == null && checkedIds.isEmpty()) return null
+            val checkedTag = checkedIds.takeIf { it.isNotEmpty() }?.let {
+                "checked_cards=${it.joinToString(",")};do_NOT_reopen_checked_cards"
             }
+            return UiStateReceipt(
+                diffType = UiActionDiffType.PAGE_TRANSITION,
+                detail = listOfNotNull("retry=debounced", checkedTag).joinToString(";"),
+                seenCardsCount = seenCardBuffer.size,
+                loopGuardStatus = guard?.first,
+                loopGuardRule = guard?.second,
+            )
         }
 
         turn++
@@ -291,15 +320,61 @@ internal class UiStateDiffTracker(
         }
 
         val sameApp = prev.packageName == curr.packageName
-        if (!sameApp || proposal.actionKind == ActionKind.TYPE_TEXT) {
+        if (!sameApp) {
             deadClicksBySurface.clear()
+            rejectedStoreCardKeys.clear()
             lastResultsCards = emptyList()
             lastOpenedFromResultsPoint = null
+            lastOpenedFromResultsCardKey = null
+            inStoreSearchCycles = 0
+            lastInStoreSearchPoint = null
+        } else if (proposal.actionKind == ActionKind.TYPE_TEXT) {
+            deadClicksBySurface.remove(surfaceMemoryKey(prev))
+            deadClicksBySurface.remove(surfaceMemoryKey(curr))
+            rejectedStoreCardKeys.clear()
+            if (lastOpenedFromResultsPoint == null ||
+                overlapRatio(prev.visibleCardKeys, lastResultsCards) >= 0.5
+            ) {
+                lastResultsCards = emptyList()
+                lastOpenedFromResultsPoint = null
+                lastOpenedFromResultsCardKey = null
+            }
+        } else if (
+            proposal.actionKind == ActionKind.TAP &&
+            prev.searchInput &&
+            prev.visibleCardAnchors.none { it.key.startsWith("store:") } &&
+            (!curr.searchInput || curr.visibleCardAnchors.any { it.key.startsWith("store:") })
+        ) {
+            val enteringStoreResults = curr.visibleCardAnchors.any { it.key.startsWith("store:") }
+            if (lastOpenedFromResultsPoint == null || enteringStoreResults ||
+                overlapRatio(prev.visibleCardKeys, lastResultsCards) >= 0.5
+            ) {
+                rejectedStoreCardKeys.clear()
+                lastResultsCards = emptyList()
+                lastOpenedFromResultsPoint = null
+                lastOpenedFromResultsCardKey = null
+                inStoreSearchCycles = 0
+                lastInStoreSearchPoint = null
+            }
         }
 
         val prevWasRich = prev.visibleCardKeys.size >= 2
         val currIsRich = curr.visibleCardKeys.size >= 2
         val returnDetail = resolveStoreReturnDetail(sameApp, currIsRich, curr, proposal)
+        fun withCheckedCards(receipt: UiStateReceipt): UiStateReceipt {
+            val checkedIds = checkedVisibleCardIds(curr)
+            if (checkedIds.isEmpty()) return receipt
+            val tag = "checked_cards=${checkedIds.joinToString(",")};do_NOT_reopen_checked_cards"
+            return receipt.copy(detail = listOfNotNull(receipt.detail, tag).joinToString(";"))
+        }
+        if (sameApp && lastOpenedFromResultsPoint != null && returnDetail == null) {
+            if (proposal.actionKind == ActionKind.TAP && !prev.searchInput && curr.searchInput) {
+                inStoreSearchCycles++
+                lastInStoreSearchPoint = lastProposalPoint
+            } else if (proposal.actionKind == ActionKind.BACK && prev.overlayDetected && !curr.overlayDetected) {
+                inStoreSearchCycles++
+            }
+        }
         val backToSearch = sameApp && proposal.actionKind == ActionKind.BACK &&
             prevWasRich && curr.searchInput && !currIsRich
         val revisitedResults = sameApp && proposal.actionKind != ActionKind.BACK && currIsRich &&
@@ -330,15 +405,17 @@ internal class UiStateDiffTracker(
             recordVisibleCards(curr.visibleCardKeys)
             prevSnapshot = curr
             if (revisitedResults || (backToSearch && backCountSinceProgress >= 2)) {
-                return UiStateReceipt(
-                    diffType = UiActionDiffType.BACK_REVISITED,
-                    detail = listOfNotNull(
-                        if (backToSearch) "backs=$backCountSinceProgress" else "reentered_after_back=$backCountSinceProgress",
-                        returnDetail,
-                    ).joinToString(";"),
-                    seenCardsCount = seenCardBuffer.size,
-                    loopGuardStatus = LoopGuardStatus.BACK_PING_PONG_DETECTED,
-                    loopGuardRule = RULE_NO_BACK_PING_PONG,
+                return withCheckedCards(
+                    UiStateReceipt(
+                        diffType = UiActionDiffType.BACK_REVISITED,
+                        detail = listOfNotNull(
+                            if (backToSearch) "backs=$backCountSinceProgress" else "reentered_after_back=$backCountSinceProgress",
+                            returnDetail,
+                        ).joinToString(";"),
+                        seenCardsCount = seenCardBuffer.size,
+                        loopGuardStatus = LoopGuardStatus.BACK_PING_PONG_DETECTED,
+                        loopGuardRule = RULE_NO_BACK_PING_PONG,
+                    ),
                 )
             }
             val diff = if ((!prev.overlayDetected && curr.overlayDetected) || prev.layoutType != curr.layoutType) {
@@ -346,19 +423,66 @@ internal class UiStateDiffTracker(
             } else {
                 UiActionDiffType.PAGE_TRANSITION
             }
-            return UiStateReceipt(
-                diffType = diff,
-                detail = listOfNotNull(if (!sameApp) "pkg_switched" else null, returnDetail).joinToString(";").ifEmpty { null },
-                seenCardsCount = seenCardBuffer.size,
-                loopGuardStatus = null,
-                loopGuardRule = null,
+            return withCheckedCards(
+                applyInStoreLoopGuard(
+                    sameApp = sameApp,
+                    curr = curr,
+                    returnDetail = returnDetail,
+                    receipt = UiStateReceipt(
+                        diffType = diff,
+                        detail = listOfNotNull(if (!sameApp) "pkg_switched" else null, returnDetail).joinToString(";").ifEmpty { null },
+                        seenCardsCount = seenCardBuffer.size,
+                        loopGuardStatus = null,
+                        loopGuardRule = null,
+                    ),
+                ),
             )
         }
 
-        val receipt = computeDiffAndUpdateCounters(prev, curr, proposal, sameApp, prevWasRich, currIsRich, returnDetail)
+        val receipt = withCheckedCards(
+            applyInStoreLoopGuard(
+                sameApp = sameApp,
+                curr = curr,
+                returnDetail = returnDetail,
+                receipt = computeDiffAndUpdateCounters(prev, curr, proposal, sameApp, prevWasRich, currIsRich, returnDetail),
+            ),
+        )
         recordVisibleCards(curr.visibleCardKeys)
         prevSnapshot = curr
         return receipt
+    }
+
+    private fun applyInStoreLoopGuard(
+        sameApp: Boolean,
+        curr: UiSemanticSnapshot,
+        returnDetail: String?,
+        receipt: UiStateReceipt,
+    ): UiStateReceipt {
+        if (!sameApp ||
+            lastOpenedFromResultsPoint == null ||
+            inStoreSearchCycles < MAX_IN_STORE_SEARCH_CYCLES ||
+            curr.searchInput ||
+            curr.overlayDetected ||
+            receipt.diffType == UiActionDiffType.CART_UPDATED ||
+            returnDetail != null
+        ) {
+            return receipt
+        }
+        lastInStoreSearchPoint?.let { pt ->
+            val entries = recordDeadClick(curr, nodeId = null, point = pt, businessTarget = null)
+            entries.firstOrNull { it.matches(candidateNodeId = null, point = pt, candidateBusinessTarget = null) }?.let {
+                it.failCount = maxOf(it.failCount, 2)
+            }
+        }
+        val tag = "in_store_no_match_cycles=$inStoreSearchCycles;do_NOT_repeat_in_store_search;execute_BACK_to_leave_store_and_try_next_store"
+        val updatedStatus = receipt.loopGuardStatus ?: LoopGuardStatus.CLICK_NO_EFFECT_LOOP
+        val updatedRule = receipt.loopGuardRule ?: RULE_LEAVE_UNSUITABLE_STORE
+        activeLoopGuard = updatedStatus to updatedRule
+        return receipt.copy(
+            detail = listOfNotNull(receipt.detail, tag).joinToString(";"),
+            loopGuardStatus = updatedStatus,
+            loopGuardRule = updatedRule,
+        )
     }
 
     private fun resolveStoreReturnDetail(
@@ -367,17 +491,43 @@ internal class UiStateDiffTracker(
         curr: UiSemanticSnapshot,
         proposal: ActionProposal,
     ): String? {
+        val openedKey = lastOpenedFromResultsCardKey
         val returned = sameApp &&
             (proposal.actionKind == ActionKind.BACK || (proposal.actionKind == ActionKind.TAP && lastTapWasUiBack)) &&
             currIsRich &&
-            lastResultsCards.isNotEmpty() &&
             lastOpenedFromResultsPoint != null &&
-            overlapRatio(curr.visibleCardKeys, lastResultsCards) >= 0.5
+            (overlapRatio(curr.visibleCardKeys, lastResultsCards) >= 0.5 ||
+                (openedKey != null && curr.visibleCardAnchors.any { it.key == openedKey }))
         if (!returned) return null
         val pt = checkNotNull(lastOpenedFromResultsPoint)
+        val entries = recordDeadClick(curr, nodeId = null, point = pt, businessTarget = null)
+        entries.firstOrNull { it.matches(candidateNodeId = null, point = pt, candidateBusinessTarget = null) }?.let {
+            it.failCount = maxOf(it.failCount, 2)
+        }
+        if (openedKey != null && openedKey.isNotBlank()) {
+            rejectedStoreCardKeys.remove(openedKey)
+            rejectedStoreCardKeys.add(openedKey)
+            while (rejectedStoreCardKeys.size > MAX_REJECTED_STORE_CARDS) {
+                val oldest = rejectedStoreCardKeys.firstOrNull() ?: break
+                rejectedStoreCardKeys.remove(oldest)
+            }
+        }
         lastOpenedFromResultsPoint = null
+        lastOpenedFromResultsCardKey = null
         lastResultsCards = emptyList()
+        inStoreSearchCycles = 0
+        lastInStoreSearchPoint = null
         return "returned_from_store_card=${pt.first},${pt.second};do_NOT_reopen_same_card"
+    }
+
+    private fun checkedVisibleCardIds(curr: UiSemanticSnapshot): List<String> {
+        if (curr.visibleCardAnchors.size < 2 || curr.overlayDetected || rejectedStoreCardKeys.isEmpty()) {
+            return emptyList()
+        }
+        return curr.visibleCardAnchors
+            .filter { it.key in rejectedStoreCardKeys }
+            .map { it.cardId }
+            .distinct()
     }
 
     private fun maybeRememberOpenedResultsCard(
@@ -388,7 +538,8 @@ internal class UiStateDiffTracker(
         curr: UiSemanticSnapshot,
         proposal: ActionProposal,
     ) {
-        if (!sameApp || lastOpenedFromResultsPoint != null || !prevWasRich || prev.overlayDetected || prev.searchInput) {
+        val prevIsSearchEntryPage = prev.searchInput && prev.visibleCardAnchors.none { it.key.startsWith("store:") }
+        if (!sameApp || !prevWasRich || prev.overlayDetected || prevIsSearchEntryPage) {
             return
         }
         if (proposal.actionKind == ActionKind.TAP &&
@@ -396,8 +547,20 @@ internal class UiStateDiffTracker(
             !curr.searchInput &&
             (!currIsRich || overlapRatio(curr.visibleCardKeys, prev.visibleCardKeys) < 0.5)
         ) {
+            val matchedAnchor = prev.visibleCardAnchors.firstOrNull { anchor ->
+                proposal.nodeId != null && proposal.nodeId in anchor.nodeIds
+            } ?: lastProposalPoint?.let { (x, y) ->
+                prev.visibleCardAnchors.firstOrNull { anchor -> anchor.bounds.contains(x, y) }
+            }
+            val isExplicitStoreCard = matchedAnchor != null && matchedAnchor.key.startsWith("store:")
+            if (lastOpenedFromResultsPoint != null && !isExplicitStoreCard) {
+                return
+            }
             lastResultsCards = prev.visibleCardKeys
             lastOpenedFromResultsPoint = lastProposalPoint
+            lastOpenedFromResultsCardKey = matchedAnchor?.key
+            inStoreSearchCycles = 0
+            lastInStoreSearchPoint = null
         }
     }
 
@@ -516,6 +679,8 @@ internal class UiStateDiffTracker(
 
         if (amountChanged || countChanged) {
             deadClicksBySurface.clear()
+            inStoreSearchCycles = 0
+            lastInStoreSearchPoint = null
             resetStallCounters()
             resetBackPingPongState()
             val detail = if (amountChanged) {
@@ -891,6 +1056,7 @@ internal class UiStateDiffTracker(
         val allDeadLabels: List<String>,
         val curr: UiSemanticSnapshot,
         val switchTarget: Boolean,
+        val checkedStoreCardId: String? = null,
     )
 
     private fun blockedDeadClickFor(
@@ -905,24 +1071,51 @@ internal class UiStateDiffTracker(
         }
         return synchronized(lock) {
             val key = surfaceMemoryKey(curr)
-            val entries = deadClicksBySurface[key] ?: return@synchronized null
-            val dead = entries.firstOrNull { it.matches(nodeId, point, businessTarget) } ?: return@synchronized null
-            val shouldBlock = dead.failCount >= 2 ||
-                (dead.failCount >= 1 && (switchTargetTurnActive || lastNormalizationWasSearchNoEffect || reopenedStuckSurface))
-            if (!shouldBlock) return@synchronized null
-            DeadTapBlockInfo(
-                dead = dead,
-                allDeadLabels = entries.map(DeadClick::label).distinct(),
-                curr = curr,
-                switchTarget = switchTargetTurnActive,
-            )
+            val entries = deadClicksBySurface[key]
+            val dead = entries?.firstOrNull { it.matches(nodeId, point, businessTarget) }
+            val shouldBlock = dead != null && (dead.failCount >= 2 ||
+                (dead.failCount >= 1 && (switchTargetTurnActive || lastNormalizationWasSearchNoEffect || reopenedStuckSurface)))
+            if (shouldBlock) {
+                return@synchronized DeadTapBlockInfo(
+                    dead = dead!!,
+                    allDeadLabels = entries!!.map(DeadClick::label).distinct(),
+                    curr = curr,
+                    switchTarget = switchTargetTurnActive,
+                )
+            }
+            if (curr.visibleCardAnchors.size >= 2 && !curr.overlayDetected && rejectedStoreCardKeys.isNotEmpty()) {
+                val checkedAnchor = curr.visibleCardAnchors.firstOrNull { anchor ->
+                    anchor.key in rejectedStoreCardKeys &&
+                        ((nodeId != null && nodeId in anchor.nodeIds) ||
+                            (point != null && anchor.bounds.contains(point.first, point.second)))
+                }
+                if (checkedAnchor != null) {
+                    val allCheckedIds = curr.visibleCardAnchors
+                        .filter { it.key in rejectedStoreCardKeys }
+                        .map { it.cardId }
+                        .distinct()
+                    return@synchronized DeadTapBlockInfo(
+                        dead = DeadClick(nodeId, point?.first, point?.second, checkedAnchor.cardId, failCount = 2),
+                        allDeadLabels = allCheckedIds,
+                        curr = curr,
+                        switchTarget = false,
+                        checkedStoreCardId = checkedAnchor.cardId,
+                    )
+                }
+            }
+            null
         }
     }
 
     private fun formatDeadTapBlockedLine(block: DeadTapBlockInfo): String {
+        val isEmptyEditableSearch = block.curr.searchInput && block.curr.visibleCardKeys.size < 2
         val guidance = when {
+            block.checkedStoreCardId != null ->
+                "card ${block.checkedStoreCardId} was already checked and rejected; choose a different unchecked store card or SWIPE down to browse more stores"
             block.switchTarget -> "execute BACK to leave current store and search/select another store or item"
-            block.curr.searchInput -> "editable search field is already visible; use TYPE_TEXT directly on the editable node"
+            lastOpenedFromResultsPoint != null && inStoreSearchCycles >= MAX_IN_STORE_SEARCH_CYCLES && !block.curr.searchInput ->
+                "execute BACK to leave current store and choose another store on search results; do NOT repeat in-store search"
+            isEmptyEditableSearch -> "editable search field is already visible; use TYPE_TEXT directly on the editable node"
             else -> "choose a different clickable control, scroll, or BACK; do NOT tap the blocked coordinate again"
         }
         return "DEAD_TAP_BLOCKED {\"blocked\":${StrictJsonCodec.quote(block.dead.label())}," +
@@ -989,8 +1182,9 @@ internal class UiStateDiffTracker(
                 val mayReplan = !block.switchTarget && block.dead.failCount < DEAD_CLICK_CLARIFICATION_THRESHOLD &&
                     remainingNanos > DEAD_TAP_REPLAN_SAFETY_MARGIN_NANOS
                 if (!mayReplan) {
+                    val isEmptyEditableSearch = block.curr.searchInput && block.curr.visibleCardKeys.size < 2
                     return Mode1StallPlanner.clarificationResponse(
-                        deadTapAskUser(block.switchTarget, block.curr.searchInput),
+                        deadTapAskUser(block.switchTarget, isEmptyEditableSearch),
                         surface,
                         deadlineNanos,
                     ).copy(usage = raw.usage)
@@ -1007,8 +1201,9 @@ internal class UiStateDiffTracker(
                     finalRaw = replanRaw
                     finalNormalized = replanNormalized.copy(usage = combinedUsage)
                 } else {
+                    val isEmptyEditableSearch = block.curr.searchInput && block.curr.visibleCardKeys.size < 2
                     return Mode1StallPlanner.clarificationResponse(
-                        deadTapAskUser(block.switchTarget, block.curr.searchInput),
+                        deadTapAskUser(block.switchTarget, isEmptyEditableSearch),
                         surface,
                         deadlineNanos,
                     ).copy(usage = combinedUsage)
@@ -1050,8 +1245,12 @@ internal class UiStateDiffTracker(
         private const val DEAD_CLICK_RADIUS_PX = 36
         private const val DEAD_CLICK_CLARIFICATION_THRESHOLD = 3
         private const val DEAD_TAP_REPLAN_SAFETY_MARGIN_NANOS = 15_000_000_000L
+        private const val MAX_IN_STORE_SEARCH_CYCLES = 2
         private const val MAX_DEAD_CLICK_SURFACES = 6
         private const val MAX_DEAD_CLICKS_PER_SURFACE = 8
+        private const val MAX_REJECTED_STORE_CARDS = 20
+        internal const val RULE_LEAVE_UNSUITABLE_STORE =
+            "当前门店已多次店内搜索或查看规格但仍未加购，禁止继续重搜或反复打开规格弹窗。请立刻执行 BACK 退出当前门店，返回外层搜索结果页选择下一家满足起送的门店。"
         internal const val RULE_NO_SCROLL =
             "禁止继续滚动。请立刻从当前 cards 中选择第一个符合预算的项执行点击，或改用 shortcuts.in_store_search / shortcuts.categories；若确无合适项，直接结束并说明原因。"
         internal const val RULE_CLICK_NO_EFFECT =

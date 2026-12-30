@@ -79,11 +79,14 @@ internal data class HorizonParticlePaletteSpec(
             val midColor = if (dark) darkMid else lightMid
             val crestColor = if (dark) darkCrest else lightCrest
             val accentColor = if (dark) darkAccent else lightAccent
+            val secondaryColor = if (dark) darkSecondary else lightSecondary
+            val warningColor = accentColor
+            val dangerColor = crestColor
             val semanticColors = listOf(
                 accentColor,
-                palette.accentSecondary,
-                palette.accentWarning,
-                palette.accentDanger,
+                secondaryColor,
+                warningColor,
+                dangerColor,
             )
             return HorizonParticlePaletteSpec(
                 isDark = palette.isDark,
@@ -92,9 +95,9 @@ internal data class HorizonParticlePaletteSpec(
                 midColor = midColor,
                 crestColor = crestColor,
                 accentColor = accentColor,
-                secondaryColor = if (dark) darkSecondary else lightSecondary,
-                warningColor = accentColor,
-                dangerColor = crestColor,
+                secondaryColor = secondaryColor,
+                warningColor = warningColor,
+                dangerColor = dangerColor,
                 farReadingCap = reading(farColor, readingLimit(0.36f, 0.38f, 0.14f)),
                 midReadingCap = reading(midColor, readingLimit(0.10f, 0.09f, 0.04f)),
                 crestReadingCap = reading(crestColor, readingLimit(0.09f, 0.07f, 0.035f)),

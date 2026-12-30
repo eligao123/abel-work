@@ -25,9 +25,9 @@ import org.mobileagent.v2.app.analyst.AnalystCommand
 import org.mobileagent.v2.app.agent.DefaultScreenDecisionAdvisor
 import org.mobileagent.v2.app.agent.DefaultSubagentCoordinator
 import org.mobileagent.v2.app.agent.ScreenDecisionInteraction
-import org.mobileagent.v2.app.agent.EmbeddedNodeWorldModelHook
 import org.mobileagent.v2.app.agent.contracts.NoOpWorldModelHook
 import org.mobileagent.v2.app.agent.contracts.WorldModelHook
+import org.mobileagent.v2.app.world.SqliteMicroWorldModel
 import org.mobileagent.v2.app.acp.AgyAcpBridgeSettings
 import org.mobileagent.v2.app.chat.ChatChannel
 import org.mobileagent.v2.app.chat.CapabilityCardCodec
@@ -187,9 +187,15 @@ internal class TaskRuntime private constructor(context: Context) {
     val subagentCoordinator = DefaultSubagentCoordinator(CoroutineScope(SupervisorJob() + Dispatchers.Default)) {
         taskHandler.post { mode1.activity?.refreshTopBarStatus() }
     }
+    /**
+     * Process-local micro world model on the shared kernel SQLite store. Preferred over the
+     * embedded node hook because the daemon library may not be packaged on every variant.
+     */
+    internal val microWorldModel: SqliteMicroWorldModel by lazy {
+        SqliteMicroWorldModel(serviceRegistry.store)
+    }
     private val screenDecisionWorldModel: WorldModelHook by lazy {
-        runCatching { EmbeddedNodeWorldModelHook(runtimeCore.embeddedNode.value) }
-            .getOrElse { NoOpWorldModelHook }
+        runCatching<WorldModelHook> { microWorldModel }.getOrElse { NoOpWorldModelHook }
     }
     val screenDecisions by lazy {
         ScreenDecisionInteraction(
@@ -330,8 +336,49 @@ internal class TaskRuntime private constructor(context: Context) {
         PrimaryChatRagRecallHelper(recall = { query, topK -> hybridMemoryRecall(query, topK) })
     }
 
-    private fun combinedRecallMemory(lessons: String?, query: String): String? =
-        primaryChatRagRecall.recallForChat(query, lessons).takeIf { it.isNotBlank() }
+    val wellnessProfile: org.mobileagent.v2.app.chat.UserWellnessProfileStore by lazy {
+        org.mobileagent.v2.app.chat.UserWellnessProfileStore(serviceRegistry.store)
+    }
+    private val followUpGenerations = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+
+    private fun invalidateFollowUpSuggestions(sessionId: String) {
+        followUpGenerations.computeIfAbsent(sessionId) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
+    }
+
+    fun acceptWellnessProposal(
+        sessionId: String,
+        messageId: String,
+        proposal: org.mobileagent.v2.app.chat.UserWellnessProfileStore.WellnessProposal,
+    ) {
+        runChatIo {
+            runCatching { wellnessProfile.save(proposal) }
+            val updated = runCatching {
+                chatHistory.updateMessageCardJson(sessionId, messageId) { old ->
+                    org.mobileagent.v2.app.chat.FollowUpSuggestionsCodec.markWellnessProposalAccepted(old)
+                }
+            }.getOrDefault(false)
+            if (updated) notifyTimelineChanged(sessionId)
+        }
+    }
+
+    private val sessionVisualCache get() = runtimeCore.sessionVisualCache
+
+    private fun combinedRecallMemory(
+        lessons: String?,
+        query: String,
+        hasRecentConversation: Boolean = false,
+        wellnessContext: String? = null,
+    ): String? {
+        val base = listOfNotNull(
+            lessons?.takeIf { it.isNotBlank() },
+            wellnessContext?.takeIf { it.isNotBlank() },
+        ).joinToString("\n").ifBlank { null }
+        return primaryChatRagRecall.recallForChat(
+            rawQuery = query,
+            existingLessonMemory = base,
+            hasRecentConversation = hasRecentConversation,
+        ).takeIf { it.isNotBlank() }
+    }
 
     fun distillLessonAsync(observation: LessonObservation) = memoryRuntime.distillLessonAsync(observation)
 
@@ -459,7 +506,10 @@ internal class TaskRuntime private constructor(context: Context) {
 
     fun chatSessionId(origin: ChatChannel = ChatChannel.TEXT): String = chatInputCoordinator.chatSessionId(origin)
 
-    fun selectChatSession(sessionId: String?) = chatInputCoordinator.selectChatSession(sessionId)
+    fun selectChatSession(sessionId: String?) {
+        sessionId?.let(::invalidateFollowUpSuggestions)
+        chatInputCoordinator.selectChatSession(sessionId)
+    }
 
     // State is owned by RuntimeServiceRegistry under its dedicated lock; the facade preserves the original API.
     internal fun loadAgyAcp(): AgyAcpBridgeSettings = serviceRegistry.loadAgyAcp()
@@ -573,6 +623,7 @@ internal class TaskRuntime private constructor(context: Context) {
         val progress: (org.mobileagent.v2.app.swarm.SwarmLiveProgress) -> Unit = { snapshot ->
             updateDraft { it.copy(swarmProgress = snapshot) }
         }
+        invalidateFollowUpSuggestions(sessionId)
         notifyTimelineChanged(sessionId)
         try {
             routeExecutor.execute routeInput@ {
@@ -580,9 +631,22 @@ internal class TaskRuntime private constructor(context: Context) {
                     if (!isCurrent()) return@routeInput
                     if (!analystInput) speechPreferences.observe(text, sessionId)
                     val chunks = StringBuilder()
-                    val history by lazy { chatHistory.conversationHistory(sessionId, 12, excludeMessageId = userMessageId) }
+                    val chatAttentionHistory by lazy {
+                        chatHistory.conversationHistoryForChat(sessionId, 12, excludeMessageId = userMessageId, currentUserText = text)
+                    }
+                    val history by lazy { chatAttentionHistory.turns }
                     val webResearch by lazy { webResearchSnapshot(sessionId) }
-                    val activity by lazy { activityBoard.promptData(sessionId, webResearch?.messageIds.orEmpty()) }
+                    val activity by lazy {
+                        activityBoard.promptData(
+                            sessionId = sessionId,
+                            coveredWebIds = webResearch?.messageIds.orEmpty(),
+                            maxFinishedMode1AgeMs = CrossModuleActivityBoard.DEFAULT_CHAT_MODE1_STALE_MS,
+                            suppressFinishedMode1 = CrossModuleActivityBoard.shouldSuppressStaleMode1ForChat(
+                                chatAttentionHistory.trailingNonTaskTextTurnsAfterTask,
+                                text,
+                            ),
+                        )
+                    }
                     val persona by lazy(::conversationPersona)
                     val navigationGuide by lazy {
                         val preferences = MarsControlPrefsStore.load(appContext)
@@ -623,10 +687,22 @@ internal class TaskRuntime private constructor(context: Context) {
                             val kbCtx = runCatching { knowledgeBase.buildPromptContext(goal) }.getOrNull()
                             val mergedResearch = listOfNotNull(webResearch?.text, kbCtx).joinToString("\n\n").ifBlank { null }
                             val lessons = lessonRecallContext(LessonScope.CHAT, queryText = goal, limit = 3, charBudget = 900)
-                            val combinedLessons = combinedRecallMemory(lessons, goal)
+                            val wellnessCtx = runCatching { wellnessProfile.formatPromptContext() }.getOrNull()
+                            val combinedLessons = combinedRecallMemory(
+                                lessons,
+                                goal,
+                                hasRecentConversation = history.isNotEmpty(),
+                                wellnessContext = wellnessCtx,
+                            )
+                            val effectiveAttachment = sessionVisualCache.resolveForTurn(
+                                sessionId = sessionId,
+                                currentAttachment = attached,
+                                userText = goal,
+                                nowMs = System.currentTimeMillis(),
+                            )
                             val reply = try {
                                 textConversation.reply(
-                                    id, goal, { current() && currentTextTurn() }, history, spokenReply = false, onTextDelta = onDelta, attachment = attached,
+                                    id, goal, { current() && currentTextTurn() }, history, spokenReply = false, onTextDelta = onDelta, attachment = effectiveAttachment,
                                     onSwarmProgress = progress,
                                     navigationGuide = navigationGuide,
                                     webResearch = mergedResearch, recentModuleActivity = activity, persona = persona,
@@ -690,6 +766,12 @@ internal class TaskRuntime private constructor(context: Context) {
                             val kbCtx = runCatching { knowledgeBase.buildPromptContext(goal) }.getOrNull()
                             val mergedResearch = listOfNotNull(webResearch?.text, kbCtx).joinToString("\n\n").ifBlank { null }
                             val mergedLessons = combinedRecallMemory(mergedVariantLessonMemory(goal, resolvedVariant), goal)
+                            val effectiveVariantAttachment = sessionVisualCache.resolveForTurn(
+                                sessionId = sessionId,
+                                currentAttachment = attached,
+                                userText = goal,
+                                nowMs = System.currentTimeMillis(),
+                            )
                             val reply = try {
                                 textConversation.reply(
                                     taskId = id,
@@ -700,7 +782,7 @@ internal class TaskRuntime private constructor(context: Context) {
                                     onTextDelta = onDelta,
                                     onSwarmProgress = progress,
                                     navigationGuide = navigationGuide,
-                                    attachment = attached,
+                                    attachment = effectiveVariantAttachment,
                                     webResearch = mergedResearch,
                                     recentModuleActivity = activity,
                                     persona = persona,
@@ -778,11 +860,77 @@ internal class TaskRuntime private constructor(context: Context) {
                             baseCardJson,
                             (decision as? OrchestrationDecision.DirectReply)?.swarmSummary,
                         )
+                        val wellnessProposal = if (!analystInput && decision is OrchestrationDecision.DirectReply && !decision.turnFailed) {
+                            runCatching {
+                                org.mobileagent.v2.app.chat.WellnessHintExtractor.extractProposal(
+                                    text,
+                                    wellnessProfile.listActive(),
+                                )
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        val finalCardJson = org.mobileagent.v2.app.chat.FollowUpSuggestionsCodec
+                            .encodeWellnessProposal(mergedCardJson, wellnessProposal)
+                        val savedText = capabilityCardSummary(sessionId, decision, reply)
                         chatHistory.appendMessage(
-                            sessionId, ChatRole.ASSISTANT, ChatMessageKind.TEXT, capabilityCardSummary(sessionId, decision, reply),
-                            cardJson = mergedCardJson,
+                            sessionId, ChatRole.ASSISTANT, ChatMessageKind.TEXT, savedText,
+                            cardJson = finalCardJson,
                             createdAtMs = draft.createdAtMs, usage = decision.displayUsage, messageId = id,
                         )
+                        if (org.mobileagent.v2.app.chat.FollowUpSuggestionGenerator.shouldGenerate(
+                                userText = text,
+                                assistantReply = savedText,
+                                turnFailed = (decision as? OrchestrationDecision.DirectReply)?.turnFailed == true,
+                                blocked = decision is OrchestrationDecision.Blocked,
+                                zeroToken = (decision as? OrchestrationDecision.DirectReply)?.zeroToken == true,
+                                emergencyKilled = EmergencyStopBus.GLOBAL.isKilled(),
+                            ) && decision is OrchestrationDecision.DirectReply
+                        ) {
+                            val followUpGen = followUpGenerations
+                                .computeIfAbsent(sessionId) { java.util.concurrent.atomic.AtomicLong(0L) }
+                                .incrementAndGet()
+                            val hasImage = attachment is ChatAttachment.Image
+                            val assistantMessageId = id
+                            runModelIo {
+                                fun stillLatest(): Boolean =
+                                    !EmergencyStopBus.GLOBAL.isKilled() &&
+                                        activeChatSessionId == sessionId &&
+                                        followUpGenerations[sessionId]?.get() == followUpGen
+                                if (!stillLatest()) return@runModelIo
+                                val suggestions = runCatching {
+                                    val pref = runCatching { wellnessProfile.formatPromptContext(120) }.getOrNull()
+                                    val (sys, data) = org.mobileagent.v2.app.chat.FollowUpSuggestionGenerator.buildRequest(
+                                        userText = text,
+                                        assistantReply = savedText,
+                                        hasImage = hasImage,
+                                        wellnessSummary = pref,
+                                    )
+                                    val completion = chatInputCoordinator.completeReadOnly(
+                                        system = sys,
+                                        data = data,
+                                        isCurrent = ::stillLatest,
+                                        maxTokensOverride = 128,
+                                        reasoningEffort = ReasoningEffort.LOW,
+                                        timeoutSeconds = 8L,
+                                    )
+                                    org.mobileagent.v2.app.chat.FollowUpSuggestionGenerator.parseAndSanitize(completion.text)
+                                }.getOrElse { emptyList() }
+                                if (suggestions.isNotEmpty() && stillLatest()) {
+                                    val updated = runCatching {
+                                        chatHistory.updateMessageCardJson(sessionId, assistantMessageId) { old ->
+                                            org.mobileagent.v2.app.chat.FollowUpSuggestionsCodec.encodeSuggestions(old, suggestions)
+                                        }
+                                    }.getOrDefault(false)
+                                    if (updated) {
+                                        runCatching {
+                                            android.util.Log.i("V2Chat", "event=CHAT_FOLLOWUP_SUGGESTIONS count=${suggestions.size}")
+                                        }
+                                        notifyTimelineChanged(sessionId)
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (reply != "") distillConversationCorrectionAsync(text, reply)
                     if (decision is OrchestrationDecision.Dispatch) {

@@ -1,5 +1,6 @@
 package org.mobileagent.v2.app.rag
 
+import org.mobileagent.v2.app.memory.PromptTimelineFormatter
 import org.mobileagent.v2.kernel.DehydrationFirewall
 
 /**
@@ -20,6 +21,8 @@ object RagPromptFormatter {
                 append(" sourceType=").append(hit.sourceType.name)
                 append(" docId=").append(safeDocId)
                 append(" engine=").append(hit.engine.name)
+                val dateTag = PromptTimelineFormatter.formatDateTag(hit.updatedAtMs)
+                if (dateTag.isNotEmpty()) append(" updated=").append(dateTag)
                 append("\n")
                 val wrapped = firewall.wrapUntrustedText(
                     "sourceType=${hit.sourceType.name}\n" +

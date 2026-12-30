@@ -28,6 +28,9 @@ pub mod jobs;
 pub mod rpc;
 
 #[cfg(feature = "iroh-transport")]
+pub mod scheduler;
+
+#[cfg(feature = "iroh-transport")]
 pub mod qr;
 
 #[cfg(feature = "iroh-transport")]
@@ -54,6 +57,10 @@ pub mod broker;
 #[cfg(feature = "agent-sandbox")]
 pub mod sandbox;
 
+#[cfg(feature = "agent-sandbox")]
+pub mod agent_runner;
+#[cfg(feature = "agent-sandbox")]
+mod native_agent;
 #[cfg(feature = "agent-sandbox")]
 pub mod planner;
 #[cfg(feature = "agent-sandbox")]

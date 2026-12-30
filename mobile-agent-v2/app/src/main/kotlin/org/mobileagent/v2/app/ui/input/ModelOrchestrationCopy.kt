@@ -44,7 +44,7 @@ internal object ModelOrchestrationCopy {
     fun pathwayModeLabel(modeName: String, developerLabel: String, developerMode: Boolean): String {
         if (developerMode) return developerLabel
         return when (modeName.uppercase()) {
-            "SHADOW" -> "智能辅助路由试运行"
+            "SHADOW" -> "自动匹配快慢思考"
             "ACTIVE" -> "智能辅助路由已启用"
             "OFF" -> "关闭"
             else -> "标准模式"

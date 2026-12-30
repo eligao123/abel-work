@@ -16,11 +16,13 @@ import android.graphics.drawable.GradientDrawable
 import android.view.View
 import org.mobileagent.v2.app.ui.theme.MarsColorMath
 import org.mobileagent.v2.app.ui.theme.MarsDimens
+import org.mobileagent.v2.app.ui.theme.MarsEstopTokens
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsMatteSurfacePolicy
 import org.mobileagent.v2.app.ui.theme.MarsMatteSurfaceSpec
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
 import org.mobileagent.v2.app.ui.theme.MarsShape
+import org.mobileagent.v2.app.ui.theme.MarsThemeTokens
 import org.mobileagent.v2.app.ui.timeline.CardSurface
 import org.mobileagent.v2.app.ui.timeline.CardVisualSpec
 import org.mobileagent.v2.app.ui.timeline.CornerRadii
@@ -110,7 +112,7 @@ class MarsCardDrawable(
         if (matteSpec != null && matteSpec.topBevelAlpha > 0) {
             val save = canvas.save()
             canvas.clipPath(path)
-            bevel.color = MarsColorMath.withAlpha(0xFFF2F2F2.toInt(), matteSpec.topBevelAlpha)
+            bevel.color = MarsColorMath.withAlpha(MarsThemeTokens.SOLID_FILL_TEXT, matteSpec.topBevelAlpha)
             val topRadius = corners.topStart * density
             canvas.drawLine(rect.left + topRadius, rect.top + 0.5f, rect.right - topRadius, rect.top + 0.5f, bevel)
             canvas.restoreToCount(save)
@@ -158,7 +160,7 @@ object MarsDrawables {
             CardSurface.TRANSPARENT -> 0
         }
         val rail = if (spec.showStatusBar && spec.semantic != MarsSemantic.NEUTRAL) palette.accent(spec.semantic) else null
-        val border = if (spec.showBorder) palette.borderSubtle else 0
+        val border = if (spec.showBorder) palette.border else 0
         return MarsCardDrawable(density, surface, border, rail, spec.corners)
     }
 
@@ -247,7 +249,8 @@ object MarsDrawables {
     fun badge(context: Context, palette: MarsPalette, semantic: MarsSemantic): GradientDrawable =
         capsule(context, palette.badgeContainer(semantic), MarsColorMath.withAlpha(palette.accent(semantic), 0x80))
 
-    fun estopCapsule(context: Context, palette: MarsPalette): GradientDrawable = capsule(context, palette.dangerFill)
+    fun estopCapsule(context: Context, palette: MarsPalette): GradientDrawable =
+        capsule(context, MarsEstopTokens.fill(palette))
 
     fun statusCapsule(context: Context, palette: MarsPalette): GradientDrawable =
         capsule(context, palette.bgSurfaceAlt, palette.borderSubtle)
@@ -258,7 +261,7 @@ object MarsDrawables {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = MarsShape.COMPOSER_RADIUS_DP * density
             setColor(palette.bgSurface)
-            setStroke((0.85f * density).toInt().coerceAtLeast(1), palette.borderSubtle)
+            setStroke((0.85f * density).toInt().coerceAtLeast(1), palette.border)
         }
     }
 }

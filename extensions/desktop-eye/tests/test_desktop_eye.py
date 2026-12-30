@@ -1,12 +1,15 @@
 import base64
 import hashlib
+import io
 import json
+import random
 import struct
 import subprocess
 import sys
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 EXT_DIR = Path(__file__).resolve().parents[1]
 SCRIPT = EXT_DIR / "desktop_eye.py"
@@ -61,6 +64,76 @@ class SensitiveClassifierTests(unittest.TestCase):
                 "Mozilla Firefox", "firefox", "Example Domain"
             )
         )
+
+
+class AdaptiveCaptureTests(unittest.TestCase):
+    def _large_png(self, noisy):
+        try:
+            from PIL import Image, ImageChops
+        except Exception:
+            self.skipTest("Pillow unavailable")
+        width, height = 1280, 720
+        if noisy:
+            pixels = random.Random(1337).randbytes(width * height * 3)
+            image = Image.frombytes("RGB", (width, height), pixels)
+        else:
+            base = Image.linear_gradient("L").resize(
+                (width, height), Image.Resampling.BILINEAR
+            )
+            noise = Image.effect_noise((width, height), 32)
+            image = Image.merge("RGB", (base, noise, ImageChops.invert(base)))
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def test_oversized_png_is_adaptively_compressed_under_cap(self):
+        raw = self._large_png(False)
+        self.assertGreater(len(raw), desktop_eye.MAX_RAW_IMAGE_BYTES)
+        result = desktop_eye._capture_success(
+            "mock", desktop_eye.MOCK_SCENES["normal"], raw, False
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertLessEqual(result["byte_len"], desktop_eye.MAX_RAW_IMAGE_BYTES)
+        decoded = base64.b64decode(result["image_base64"])
+        self.assertTrue(decoded.startswith(desktop_eye.PNG_SIGNATURE))
+        self.assertEqual(hashlib.sha256(decoded).hexdigest(), result["sha256"])
+        self.assertLess(result["width"], 1280)
+        self.assertLess(result["height"], 720)
+
+    def test_uncompressible_noise_fails_closed(self):
+        raw = self._large_png(True)
+        self.assertGreater(len(raw), desktop_eye.MAX_RAW_IMAGE_BYTES)
+        result = desktop_eye._capture_success(
+            "mock", desktop_eye.MOCK_SCENES["normal"], raw, False
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error_code"], "CAPTURE_TOO_LARGE")
+        self.assertEqual(result["actual_raw_bytes"], len(raw))
+        self.assertNotIn("image_base64", result)
+
+    def test_pillow_unavailable_and_sensitive_window_remain_safe(self):
+        raw = b"oversized-without-pillow" * 4096
+        with mock.patch.object(desktop_eye, "_load_pillow", return_value=None):
+            result = desktop_eye._capture_success(
+                "mock", desktop_eye.MOCK_SCENES["normal"], raw, False
+            )
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error_code"], "CAPTURE_TOO_LARGE")
+        with mock.patch.object(
+            desktop_eye,
+            "_encode_png_within_budget",
+            side_effect=AssertionError("resize before sensitive-window denial"),
+        ):
+            denied = desktop_eye._handle_request(
+                {
+                    "mode": "capture",
+                    "backend": "mock",
+                    "mock_scene": "password_manager",
+                }
+            )
+        self.assertEqual(denied["status"], "denied")
+        self.assertEqual(denied["error_code"], "SENSITIVE_WINDOW_DENIED")
+        self.assertTrue(denied["window"]["sensitive"])
 
 
 class DesktopEyeEntrypointTests(unittest.TestCase):

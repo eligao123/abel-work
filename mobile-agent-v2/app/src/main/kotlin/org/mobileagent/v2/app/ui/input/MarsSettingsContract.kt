@@ -9,16 +9,16 @@ internal enum class MarsSettingsSection(
     val description: String,
 ) {
     MODEL_ORCHESTRATION("模型与智能编排", "模型连接 · L3/L2 思考程度 · L1 通路 · 预算"),
-    VOICE_PERSONA("语音与交互风格", "交流风格 · 语言 · 音色 · 离线语音 · 实时引擎"),
-    APPEARANCE_ISLAND("外观与灵动岛", "护眼主题 · 触觉反馈 · 灵动岛与通知"),
-    SECURITY_STORAGE("安全、权限与存储", "权限状态 · 急停与支付 · 0-Token 存储清理"),
-    DEVELOPER_DIAGNOSTICS("开发者与诊断", "开发者工具 · 模型覆写 · 账本与硬件签发"),
+    VOICE_PERSONA("语音与交互风格", "说话风格 · 语言 · 音色 · 语音输入"),
+    APPEARANCE_ISLAND("外观与灵动岛", "护眼配色 · 手感反馈 · 灵动岛与通知"),
+    SECURITY_STORAGE("安全、权限与存储", "权限与安全 · 急停 · 存储清理"),
+    DEVELOPER_DIAGNOSTICS("开发者与诊断", "开发者工具 · 诊断与日志"),
 }
 
 internal object MarsSettingsPresentation {
     fun sectionDescription(section: MarsSettingsSection, developerMode: Boolean): String {
         if (section != MarsSettingsSection.MODEL_ORCHESTRATION || developerMode) return section.description
-        return "模型连接 · 自动路由与智能编排 · 预算"
+        return "连接模型 · 自动路由与智能编排 · 预算"
     }
 
     fun modelOrchestrationSummary(
@@ -35,7 +35,7 @@ internal object MarsSettingsPresentation {
         }
         val routing = if (fastOrchestratorEnabled) "自动编排已开启" else "自动编排已关闭"
         val pathway = when (pathwayModeName.uppercase()) {
-            "SHADOW" -> "智能辅助路由试运行"
+            "SHADOW" -> "自动匹配快慢思考"
             "ACTIVE" -> "智能辅助路由已启用"
             "OFF" -> "标准逐步执行"
             else -> "标准模式"

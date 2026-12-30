@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -11,6 +12,10 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import org.mobileagent.v2.app.EmergencyStopBus
+import org.mobileagent.v2.app.proactive.HostAlertSnapshot
+import org.mobileagent.v2.app.proactive.ProactiveWatcherEngine
+import org.mobileagent.v2.app.proactive.WatcherKind
 
 internal enum class AbelWorkTunnelBusyAction { IDLE, PAIRING, PROBING, REVOKING }
 
@@ -130,6 +135,19 @@ internal class AbelWorkTunnelController(
         nowMs = nowMs,
         requestIdPrefix = "abel-ext",
     )
+    val hostWatcherClient: AbelHostWatcherClient = AbelHostWatcherClient(
+        tunnelClient = client,
+        nowMs = nowMs,
+    )
+    val hostAgentClient: AbelHostAgentClient = AbelHostAgentClient(
+        tunnelClient = client,
+        nowMs = nowMs,
+    )
+    val hostOpsClient: AbelHostOpsClient = AbelHostOpsClient(
+        tunnelClient = client,
+        nowMs = nowMs,
+    )
+    private val lastWatcherAlertSeq = ConcurrentHashMap<String, Long>()
     val extensionClient: AbelHostExtensionClient get() = hostExtensionClient
     val desktopEyeController: AbelDesktopEyeController = injectedDesktopEyeController ?: AbelDesktopEyeController(
         extensionClient = hostExtensionClient,
@@ -166,6 +184,9 @@ internal class AbelWorkTunnelController(
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
 
+    @Volatile
+    private var preferredActiveHostId: String? = null
+
     private val initialEntrySummary: String =
         AbelWorkTunnelCopy.entrySummary(initialPairedHosts, developerMode())
     private val initialStatusMessage: String = statusWithPendingNotice(initialEntrySummary)
@@ -185,9 +206,183 @@ internal class AbelWorkTunnelController(
 
     init {
         AbelHostCapabilityBridge.install(chatHostJobCoordinator)
+        AbelHostWatcherBridge.install(this)
     }
 
     val state: AbelWorkTunnelUiState get() = stateValue
+
+    /**
+     * Fetches host watcher alerts for the active paired host and ingests them into matching
+     * local HOST_WATCHER items. Advances the per-host cursor only after a successful fetch.
+     */
+    fun syncHostWatcherAlerts(
+        engine: ProactiveWatcherEngine,
+        emergencyStopBus: EmergencyStopBus = EmergencyStopBus.GLOBAL,
+    ): Int {
+        if (closed || emergencyStopBus.isKilled()) return 0
+        val host = stateValue.activeHost ?: return 0
+        val hostNodeId = host.hostNodeId
+        val prevSeq = lastWatcherAlertSeq[hostNodeId] ?: 0L
+        val page = hostWatcherClient.fetchAlerts(hostNodeId, sinceSeq = prevSeq, limit = 50)
+        val localWatchers = engine.listWatchers().filter {
+            it.enabled && it.kind == WatcherKind.HOST_WATCHER
+        }
+        var ingested = 0
+        for (alert in page.alerts) {
+            for (watcher in localWatchers) {
+                val target = watcher.target.trim()
+                if (target.isEmpty() || target == alert.watcherId) {
+                    val stored = engine.ingestHostAlert(
+                        watcher.watcherId,
+                        HostAlertSnapshot(
+                            hostAlertId = "${alert.watcherId}:${alert.seq}",
+                            title = alert.title,
+                            summary = alert.summary,
+                            createdAtMs = alert.createdMs,
+                        ),
+                    )
+                    if (stored != null) ingested += 1
+                }
+            }
+        }
+        lastWatcherAlertSeq[hostNodeId] = maxOf(prevSeq, page.latestSeq)
+        return ingested
+    }
+
+    /**
+     * Starts a managed CLI agent run on the active paired host inside an isolated sandbox.
+     * Fails closed when closed, under ESTOP, or without an active paired host.
+     */
+    fun startHostAgentRun(
+        request: AbelHostAgentRunRequest,
+        emergencyStopBus: EmergencyStopBus = EmergencyStopBus.GLOBAL,
+        expectedHostNodeId: String? = null,
+        onResult: (Result<AbelHostAgentRunSnapshot>) -> Unit,
+    ): Boolean = runHostAgentAsync(emergencyStopBus, onResult) { hostNodeId ->
+        if (expectedHostNodeId != null && expectedHostNodeId != hostNodeId) {
+            throw AbelTunnelException(AbelTunnelErrors.PEER_UNAUTHORIZED, "已切换电脑，请重新发起任务。")
+        }
+        hostAgentClient.startRun(hostNodeId, request)
+    }
+
+    /**
+     * Fetches status for a managed CLI agent run on the active paired host.
+     * Fails closed when closed, under ESTOP, or without an active paired host.
+     */
+    fun fetchHostAgentStatus(
+        runId: String,
+        pairedHostNodeId: String? = null,
+        onResult: (Result<AbelHostAgentRunSnapshot>) -> Unit,
+    ): Boolean = runHostAgentAsync(EmergencyStopBus.GLOBAL, onResult, pairedHostNodeId) { hostNodeId ->
+        hostAgentClient.getStatus(hostNodeId, runId)
+    }
+
+    /**
+     * Lists managed CLI agent runs recorded on the active paired host.
+     * Fails closed when closed, under ESTOP, or without an active paired host.
+     */
+    fun listHostAgentRuns(
+        onResult: (Result<List<AbelHostAgentRunSnapshot>>) -> Unit,
+    ): Boolean = runHostAgentAsync(EmergencyStopBus.GLOBAL, onResult) { hostNodeId ->
+        hostAgentClient.listRuns(hostNodeId)
+    }
+
+    /**
+     * Cancels an active managed CLI agent run on the active paired host.
+     * Fails closed when closed, under ESTOP, or without an active paired host.
+     */
+    fun cancelHostAgentRun(
+        runId: String,
+        pairedHostNodeId: String? = null,
+        onResult: (Result<AbelHostAgentRunSnapshot>) -> Unit,
+    ): Boolean = runHostAgentAsync(EmergencyStopBus.GLOBAL, onResult, pairedHostNodeId) { hostNodeId ->
+        hostAgentClient.cancelRun(hostNodeId, runId)
+    }
+
+    private fun <T> runHostAgentAsync(
+        emergencyStopBus: EmergencyStopBus,
+        onResult: (Result<T>) -> Unit,
+        pairedHostNodeId: String? = null,
+        block: (hostNodeId: String) -> T,
+    ): Boolean {
+        if (closed) {
+            deliverAgentResult(
+                onResult,
+                Result.failure(AbelTunnelException(AbelTunnelErrors.CANCELLED, "连接控制器已关闭。")),
+            )
+            return false
+        }
+        if (emergencyStopBus.isKilled()) {
+            deliverAgentResult(
+                onResult,
+                Result.failure(
+                    AbelTunnelException(
+                        AbelTunnelErrors.ESTOP_TRIGGERED,
+                        agentFriendlyMessage(AbelTunnelErrors.ESTOP_TRIGGERED),
+                    ),
+                ),
+            )
+            return false
+        }
+        val hostNodeId = pairedHostNodeId ?: stateValue.activeHost?.hostNodeId?.takeIf { it.isNotBlank() }
+        if (hostNodeId == null) {
+            deliverAgentResult(
+                onResult,
+                Result.failure(
+                    AbelTunnelException(AbelTunnelErrors.PEER_UNAUTHORIZED, "请先配对并连接电脑主机。"),
+                ),
+            )
+            return false
+        }
+        return try {
+            executor.execute {
+                if (closed) {
+                    deliverAgentResult(
+                        onResult,
+                        Result.failure(AbelTunnelException(AbelTunnelErrors.CANCELLED, "连接控制器已关闭。")),
+                    )
+                    return@execute
+                }
+                if (emergencyStopBus.isKilled()) {
+                    deliverAgentResult(
+                        onResult,
+                        Result.failure(
+                            AbelTunnelException(
+                                AbelTunnelErrors.ESTOP_TRIGGERED,
+                                agentFriendlyMessage(AbelTunnelErrors.ESTOP_TRIGGERED),
+                            ),
+                        ),
+                    )
+                    return@execute
+                }
+                val result = runCatching { block(hostNodeId) }
+                deliverAgentResult(onResult, result)
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            deliverAgentResult(
+                onResult,
+                Result.failure(
+                    AbelTunnelException(
+                        AbelTunnelErrors.TRANSPORT_UNAVAILABLE,
+                        "托管任务请求暂时无法调度，请稍后重试。",
+                    ),
+                ),
+            )
+            false
+        }
+    }
+
+    private fun <T> deliverAgentResult(
+        onResult: (Result<T>) -> Unit,
+        result: Result<T>,
+    ) {
+        try {
+            dispatch { runCatching { onResult(result) } }
+        } catch (_: Exception) {
+            // UI listener dispatch must not break background executor threads.
+        }
+    }
 
     /** Monotonic host plan progress state; starts in card EMPTY state and is updated by `plan.event`. */
     val hostPlanState: HostPlanProgressUiState get() = planStateValue
@@ -229,6 +424,43 @@ internal class AbelWorkTunnelController(
                 refreshBackend = true,
             )
         }
+    }
+
+    fun selectActiveHost(hostNodeId: String): Boolean {
+        val targetId = hostNodeId.trim()
+        if (targetId.isEmpty()) return false
+        synchronized(lock) {
+            if (closed) return false
+        }
+        val record = runCatching { pairedHostStore.listAuthorized() }
+            .getOrDefault(emptyList())
+            .firstOrNull { it.hostNodeId == targetId && !it.revoked }
+            ?: return false
+        preferredActiveHostId = record.hostNodeId
+        val currentActiveId = client.activeHostNodeId()
+        if (!currentActiveId.isNullOrBlank() && currentActiveId != record.hostNodeId) {
+            // AbelTunnelClient has no standalone disconnect(); re-targeting through
+            // connectPairedHost is the only non-destructive switch available. Hop to the
+            // background executor so selecting a host never blocks the caller thread.
+            runCatching {
+                executor.execute {
+                    runCatching { client.connectPairedHost(record.hostNodeId) }
+                }
+            }
+        }
+        val updated: AbelWorkTunnelUiState
+        synchronized(lock) {
+            if (closed) return false
+            updated = stateValue.copy(
+                activeHost = record,
+                lastStatusMessage = AbelWorkTunnelCopy.hostSelectedMessage(record),
+                lastErrorMessage = null,
+            )
+            stateValue = updated
+        }
+        deliver(updated)
+        hostJobUiController.refreshJobs()
+        return true
     }
 
     fun dismissPendingStoreNotice(): Boolean {
@@ -331,12 +563,15 @@ internal class AbelWorkTunnelController(
             val dev = developerMode()
             val hosts = pairedHostStore.listAuthorized().sortedBy { it.pairedAtEpochMs }
             val requestedId = hostNodeId?.trim()?.takeIf { it.isNotEmpty() }
+            val preferredId = preferredActiveHostId
+                ?.takeIf { id -> hosts.any { it.hostNodeId == id } }
             val connectedId = client.activeHostNodeId()
                 ?.takeIf { id -> hosts.any { it.hostNodeId == id } }
             val selectedId = stateValue.activeHost
                 ?.hostNodeId
                 ?.takeIf { id -> hosts.any { it.hostNodeId == id } }
             val targetId = requestedId
+                ?: preferredId
                 ?: connectedId
                 ?: selectedId
                 ?: latestPairedHost(hosts)?.hostNodeId
@@ -423,6 +658,7 @@ internal class AbelWorkTunnelController(
             val message = AbelWorkTunnelCopy.probeSummary(unsuffixed, dev)
             val result = unsuffixed.copy(message = message)
             if (doctorReportOk) {
+                if (requestedId != null) preferredActiveHostId = record.hostNodeId
                 OperationOutcome(
                     operation = "probe",
                     statusMessage = message,
@@ -559,6 +795,7 @@ internal class AbelWorkTunnelController(
             chatHostJobCoordinator.onHostUnpaired()
             hostJobCapsuleController.onHostUnpaired()
             stickyPendingStoreNotice = null
+            if (preferredActiveHostId == targetId) preferredActiveHostId = null
             val status = if (existing != null) {
                 "已解除配对 · ${AbelWorkTunnelCopy.displayName(existing)}"
             } else {
@@ -594,6 +831,7 @@ internal class AbelWorkTunnelController(
             chatHostJobCoordinator.onHostUnpaired()
             hostJobCapsuleController.onHostUnpaired()
             stickyPendingStoreNotice = null
+            preferredActiveHostId = null
             val status = if (count > 0) {
                 "已解除全部配对"
             } else {
@@ -1046,6 +1284,7 @@ internal class AbelWorkTunnelController(
             stateValue = stateValue.copy(busyAction = AbelWorkTunnelBusyAction.IDLE)
         }
         AbelHostCapabilityBridge.uninstall(chatHostJobCoordinator)
+        AbelHostWatcherBridge.uninstall(this)
         listeners.clear()
         try {
             hostJobCapsuleController.close()
@@ -1183,6 +1422,10 @@ internal class AbelWorkTunnelController(
     }
 
     private fun resolveActiveHost(hosts: List<PairedHostRecord>): PairedHostRecord? {
+        val preferredId = preferredActiveHostId
+        if (preferredId != null) {
+            hosts.firstOrNull { it.hostNodeId == preferredId }?.let { return it }
+        }
         val activeId = client.activeHostNodeId()
         if (activeId != null) {
             hosts.firstOrNull { it.hostNodeId == activeId }?.let { return it }

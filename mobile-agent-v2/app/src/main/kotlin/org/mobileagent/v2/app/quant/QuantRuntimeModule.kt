@@ -187,11 +187,20 @@ internal class QuantRuntimeModule(
 
     val semanticPathwayStore: SemanticPathwayStore by lazy { SemanticPathwayStore(storeProvider()) }
 
-    val casExperienceDistiller: CasExperienceDistiller by lazy { CasExperienceDistiller(semanticPathwayStore) }
+    val casExperienceDistiller: CasExperienceDistiller by lazy {
+        CasExperienceDistiller(
+            semanticPathwayStore,
+            appVersionProvider = { packageName ->
+                runCatching {
+                    appContext.packageManager.getPackageInfo(packageName, 0).longVersionCode
+                }.getOrDefault(0L)
+            },
+        )
+    }
 
     fun pathwayExecutionMode(): PathwayExecutionMode =
         runCatching { loadControl().pathwayExecutionMode }
-            .getOrDefault(PathwayExecutionMode.SHADOW)
+            .getOrDefault(PathwayExecutionMode.ACTIVE)
 
     fun selfStatusSnapshot(): MarsSelfStatusSnapshot {
         val settings = runCatching { loadSettings() }.getOrDefault(EncryptedConfigStore.CloudSettings())

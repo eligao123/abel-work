@@ -84,7 +84,7 @@ internal class MemoryHubHandoffCoordinator(
                         )
                     }
                     showHandoffDialog(snapshot, target, uiStateProvider().handoffTemplate)
-                }.onFailure { host.showToast("暂时无法准备转嫁任务。") }
+                }.onFailure { host.showToast("暂时无法准备导出交接。") }
             }
         }
     }
@@ -142,7 +142,7 @@ internal class MemoryHubHandoffCoordinator(
     ): CompiledHandoff {
         if (target == null) {
             return CompiledHandoff(
-                null, template, null, "暂无可转嫁的任务，请先创建或置顶一个任务", 0,
+                null, template, null, "暂无可导出的空间，请先创建或置顶一个空间", 0,
             )
         }
         return when (
@@ -233,7 +233,7 @@ internal class MemoryHubHandoffCoordinator(
         val source = sourceLabel(initialTarget)
         val scroll = ScrollView(context).apply { addView(content.content) }
         val builder = dialogHost.panelDialog()
-            .setTitle("转嫁当前任务 · $source")
+            .setTitle("导出交接 · $source")
             .setView(scroll)
             .setPositiveButton("关闭", null)
         handoffDialog = dialogHost.showThemed(builder, onDismiss = {
@@ -244,7 +244,7 @@ internal class MemoryHubHandoffCoordinator(
     private fun copyCompiled(model: CompiledHandoff) {
         val markdown = model.markdown
         if (markdown.isNullOrBlank()) {
-            host.showToast(model.blockedReason ?: "当前任务暂不可转嫁")
+            host.showToast(model.blockedReason ?: "当前空间暂不可导出交接")
             return
         }
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -254,22 +254,22 @@ internal class MemoryHubHandoffCoordinator(
         }
         clipboard.setPrimaryClip(ClipData.newPlainText("HANDOFF.md", markdown))
         runCatching { runtime.submitLatestTrajectoryFeedback(TrajectoryFeedbackType.COPY_OR_HANDOFF) }
-        host.showToast("已复制转嫁文档，已静默记录反馈")
+        host.showToast("已复制交接文档，已静默记录反馈")
     }
 
     private fun shareCompiled(model: CompiledHandoff) {
         val markdown = model.markdown
         if (markdown.isNullOrBlank()) {
-            host.showToast(model.blockedReason ?: "当前任务暂不可转嫁")
+            host.showToast(model.blockedReason ?: "当前空间暂不可导出交接")
             return
         }
         val title = model.target?.title ?: "任务"
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "转嫁任务：$title")
+            putExtra(Intent.EXTRA_SUBJECT, "导出交接：$title")
             putExtra(Intent.EXTRA_TEXT, markdown)
         }
-        val chooser = Intent.createChooser(intent, "分享转嫁文档").apply {
+        val chooser = Intent.createChooser(intent, "分享交接文档").apply {
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { context.startActivity(chooser) }

@@ -30,6 +30,11 @@ internal data class UiCardAction(
     val nodeId: String,
 )
 
+internal data class UiCardPreviewItem(
+    val title: String?,
+    val price: Double?,
+)
+
 internal data class UiCard(
     val id: String,
     val title: String,
@@ -43,6 +48,7 @@ internal data class UiCard(
     val minimumOrder: Double? = null,
     val deliveryFee: Double? = null,
     val titleNodeId: String? = null,
+    val previews: List<UiCardPreviewItem> = emptyList(),
 )
 
 internal data class UiFooterSummary(
@@ -171,6 +177,9 @@ internal object UiCardClusterer {
         if (flat.size <= maxNodes) return null
 
         val clustered = analyzeFlatNodes(flat, viewportWidthPx, viewportHeightPx, collectContributing = true)
+        if (clustered.result.overlayDetected) {
+            return selectOverlayPriorityNodes(flat, maxNodes, viewportWidthPx, viewportHeightPx)
+        }
         if (!clustered.result.isEffectiveListPage) return null
 
         val selected = IdentityHashMap<AccessibilityTreePruner.Node, Boolean>()
@@ -199,8 +208,21 @@ internal object UiCardClusterer {
         clustered.topControlIndices.forEach(::tryAdd)
         clustered.extraControlIndices.forEach(::tryAdd)
 
-        // Priority 3: Bottom persistent cart / checkout footer.
+        // Priority 3: Bottom persistent cart / checkout footer or homepage bottom navigation bar.
         clustered.footerIndices.forEach(::tryAdd)
+        val bottomCutoff = (viewportHeightPx * 82) / 100
+        val structuralNavTabs = findStructuralBottomNavTabs(flat, viewportWidthPx, viewportHeightPx)
+        val structuralNavTabSet = structuralNavTabs.mapTo(HashSet()) { it.index }
+        for (n in flat) {
+            if (!n.isVisibleArea || n.bounds.top < bottomCutoff) continue
+            val isLabeledBottomNav = n.label.isNotEmpty() &&
+                AccessibilityTreePruner.HOMEPAGE_BOTTOM_NAV_LABELS.matches(n.label.trim())
+            val isInsideNavTab = n.label.isNotEmpty() &&
+                structuralNavTabs.any { tab -> tab.bounds.contains(n.centerX, n.centerY) }
+            if (n.index in structuralNavTabSet || isLabeledBottomNav || isInsideNavTab) {
+                tryAdd(n.index)
+            }
+        }
 
         // Priority 4: Left category rail (for SPLIT_LIST).
         clustered.categoryIndices.forEach(::tryAdd)
@@ -216,11 +238,121 @@ internal object UiCardClusterer {
             cardIndices.forEach(::tryAdd)
         }
 
-        // Priority 6: Fill remaining budget with other interactive nodes in deterministic pre-order.
+        // Priority 6A: Fill remaining budget with visible labeled nodes first so store menus
+        // retain product titles, prices, and badges instead of unlabeled clickable wrappers.
+        if (selected.size < maxNodes) {
+            for (n in flat) {
+                if (selected.size >= maxNodes) break
+                if (n.isVisibleArea && n.label.isNotEmpty()) {
+                    tryAdd(n.index)
+                }
+            }
+        }
+        // Priority 6B: Fill any remaining budget with interactive nodes in deterministic pre-order.
         if (selected.size < maxNodes) {
             for (n in flat) {
                 if (selected.size >= maxNodes) break
                 if (n.isVisibleArea && (n.clickable || n.editable || n.scrollable)) {
+                    tryAdd(n.index)
+                }
+            }
+        }
+
+        return selected.takeIf { it.isNotEmpty() }
+    }
+
+    private fun selectOverlayPriorityNodes(
+        flat: List<FlatNode>,
+        maxNodes: Int,
+        width: Int,
+        height: Int,
+    ): IdentityHashMap<AccessibilityTreePruner.Node, Boolean>? {
+        val selected = IdentityHashMap<AccessibilityTreePruner.Node, Boolean>()
+        fun tryAdd(nodeIndex: Int): Boolean {
+            val raw = flat.getOrNull(nodeIndex)?.rawNode ?: return false
+            if (selected.containsKey(raw)) return true
+            if (selected.size >= maxNodes) return false
+            selected[raw] = true
+            return true
+        }
+
+        // Priority 1: Safety, billing, password, and checkable/checked controls.
+        for (n in flat) {
+            val raw = n.rawNode ?: continue
+            if (n.sensitive || n.checkable || n.checked || DeceptiveBillingGuard.retainForBilling(raw)) {
+                tryAdd(n.index)
+            }
+        }
+
+        // Priority 2: Foreground overlay (cart drawer / SKU sheet / checkout modal / sort dropdown) mounted late in the tree.
+        var lateModalOverlay = false
+        var lateOverlayStartIdx = -1
+        val dropdownBackdrop = findDropdownMenuOverlay(flat, width, height)
+        if (dropdownBackdrop != null) {
+            dropdownBackdrop.rows.forEach { row ->
+                tryAdd(row.index)
+                for (n in flat) {
+                    if (n.isVisibleArea && n.label.isNotEmpty() && containsBounds(row.bounds, n.bounds)) {
+                        tryAdd(n.index)
+                    }
+                }
+            }
+            tryAdd(dropdownBackdrop.backdrop.index)
+        }
+        val firstAnchorIdx = flat.firstOrNull {
+            it.isVisibleArea && it.label.isNotEmpty() && OVERLAY_PRIORITY_CUE_REGEX.containsMatchIn(it.label)
+        }?.index
+        if (firstAnchorIdx != null) {
+            var overlayStartIdx: Int = firstAnchorIdx
+            while (flat[overlayStartIdx].parentIndex >= 0) {
+                val p = flat[flat[overlayStartIdx].parentIndex]
+                if (p.bounds.top < (height * 5) / 100 || p.index <= flat.size / 4) break
+                overlayStartIdx = p.index
+            }
+            val beforePass2Count = selected.size
+            // Pass 2A: All labeled visible nodes inside/after the overlay root first.
+            for (n in flat) {
+                if (n.index >= overlayStartIdx && n.isVisibleArea && n.label.isNotEmpty()) {
+                    tryAdd(n.index)
+                }
+            }
+            // Pass 2B: Interactive wrappers inside/after the overlay root.
+            for (n in flat) {
+                if (n.index >= overlayStartIdx && n.isVisibleArea && (n.clickable || n.editable || n.scrollable)) {
+                    tryAdd(n.index)
+                }
+            }
+            if (overlayStartIdx > flat.size / 4 && selected.size - beforePass2Count >= 4) {
+                lateModalOverlay = true
+                lateOverlayStartIdx = overlayStartIdx
+            }
+        }
+
+        // Pass 2C: Global dismiss/close controls and bottom checkout/cart controls.
+        for (n in flat) {
+            if (!n.isVisibleArea || n.label.isEmpty()) continue
+            val isDismiss = POPUP_DISMISS_REGEX.matches(n.label) || OVERLAY_CLOSE_REGEX.matches(n.label.trim())
+            val isBottomCheckout = n.bounds.top >= (height * 80) / 100 &&
+                (FOOTER_CHECKOUT_REGEX.containsMatchIn(n.label) || CART_LABEL_REGEX.containsMatchIn(n.label))
+            if (isDismiss || isBottomCheckout) {
+                tryAdd(n.index)
+            }
+        }
+
+        // Priority 3: For late-mounted modal overlays (cart drawer / SKU sheet), avoid backfilling
+        // dimmed background menu cards so the overlay never gets tail-truncated by token budgets.
+        if (lateModalOverlay) {
+            var headerAdded = 0
+            for (n in flat) {
+                if (headerAdded >= 6 || selected.size >= maxNodes) break
+                if (n.index < lateOverlayStartIdx && n.isVisibleArea && n.bounds.bottom <= (height * 14) / 100 && n.label.isNotEmpty()) {
+                    if (tryAdd(n.index)) headerAdded++
+                }
+            }
+        } else if (selected.size < maxNodes) {
+            for (n in flat) {
+                if (selected.size >= maxNodes) break
+                if (n.isVisibleArea && (n.label.isNotEmpty() || n.clickable || n.editable)) {
                     tryAdd(n.index)
                 }
             }
@@ -318,6 +450,18 @@ internal object UiCardClusterer {
             card.status?.let { st ->
                 append(""","status":${q(st)}""")
             }
+            if (card.previews.isNotEmpty()) {
+                append(""","previews":[""")
+                card.previews.forEachIndexed { pIdx, item ->
+                    if (pIdx > 0) append(',')
+                    val fields = buildList {
+                        item.title?.takeIf { it.isNotBlank() }?.let { add(""""t":${q(it)}""") }
+                        item.price?.let { add(""""p":${formatPrice(it)}""") }
+                    }
+                    append('{').append(fields.joinToString(",")).append('}')
+                }
+                append(']')
+            }
             append('}')
             if (idx < result.cards.lastIndex) append(',')
             appendLine()
@@ -340,7 +484,7 @@ internal object UiCardClusterer {
         height: Int,
         collectContributing: Boolean,
     ): AnalyzedCluster {
-        if (detectOverlay(flat)) {
+        if (detectOverlay(flat, width, height)) {
             return AnalyzedCluster(
                 result = emptyGenericResult(overlayDetected = true).copy(
                     skuOverlay = extractSkuOverlay(flat, width, height),
@@ -370,14 +514,61 @@ internal object UiCardClusterer {
 
         val extendedSearchNodes = collectExtendedSearchCandidates(flat, topCutoff, width, height)
         val inStoreSearchNode = pickTopSearchNode(topBandNodes, extendedSearchNodes, width)
-        inStoreSearchNode?.let {
-            assignedIndices += it.index
-            topControlIndices += it.index
+        inStoreSearchNode?.let { searchNode ->
+            assignedIndices += searchNode.index
+            topControlIndices += searchNode.index
+            for (c in flat) {
+                if (c.index == searchNode.index || !c.isVisibleArea) continue
+                val insideSearch = containsBounds(searchNode.bounds, c.bounds) ||
+                    searchNode.bounds.contains(c.centerX, c.centerY)
+                if (insideSearch && isSearchCueNode(c)) {
+                    assignedIndices += c.index
+                    topControlIndices += c.index
+                }
+            }
         }
         val backNode = pickTopBackNode(topBandNodes, width, inStoreSearchNode?.index)
         backNode?.let {
             assignedIndices += it.index
             topControlIndices += it.index
+        }
+        val searchTop = inStoreSearchNode?.bounds?.top ?: topCutoff
+        if (searchTop > (height * 6) / 100) {
+            val addressMaxBottom = minOf(searchTop + (height * 1) / 100, (height * 22) / 100)
+            val addressCandidates = flat.filter { n ->
+                n.isVisibleArea &&
+                    n.index !in assignedIndices &&
+                    AccessibilityTreePruner.isTopDeliveryAddressCandidate(n.bounds, n.label, width, height, addressMaxBottom) &&
+                    !PROMO_BANNER_REGEX.containsMatchIn(n.label) &&
+                    !TOP_TAB_SORT_REGEX.containsMatchIn(n.label)
+            }
+            if (addressCandidates.isNotEmpty()) {
+                val hintMatches = addressCandidates.filter {
+                    AccessibilityTreePruner.HOMEPAGE_ADDRESS_LOCATION_HINT.containsMatchIn(it.label)
+                }
+                val pool = hintMatches.ifEmpty { addressCandidates }
+                val maxBottom = pool.maxOf { it.bounds.bottom }
+                val chosen = pool
+                    .filter { maxBottom - it.bounds.bottom <= (height * 3) / 100 }
+                    .sortedBy { it.bounds.left }
+                    .take(2)
+                for (addr in chosen) {
+                    topControlIndices += addr.index
+                    assignedIndices += addr.index
+                    if (!addr.clickable) {
+                        val wrapper = findSmallestEnclosingClickable(addr, flat, (width * 80) / 100)
+                        if (wrapper != null &&
+                            wrapper.index !in assignedIndices &&
+                            wrapper.bounds.top >= (height * 3) / 100 &&
+                            wrapper.bounds.bottom <= addressMaxBottom &&
+                            wrapper.bounds.height <= (height * 8) / 100
+                        ) {
+                            topControlIndices += wrapper.index
+                            assignedIndices += wrapper.index
+                        }
+                    }
+                }
+            }
         }
         for (n in topBandNodes) {
             if (n.index in assignedIndices) continue
@@ -455,7 +646,6 @@ internal object UiCardClusterer {
 
         val previews = nestedCardPreviews(unfilteredBody, flat, width, height)
         val previewIndices = previews.values.flatMapTo(HashSet()) { it.members }
-        val previewOwners = previews.mapValues { (_, preview) -> preview.container }
         val bodyNodes = unfilteredBody.filterNot { it.index in previewIndices }
 
         // 4. Determine body layout mode: SPLIT_LIST vs DUAL_GRID vs SINGLE_LIST
@@ -530,14 +720,20 @@ internal object UiCardClusterer {
                 colBottom = if (footer != null) bottomCutoff else height,
                 viewportHeight = height,
                 collectContributing = collectContributing,
-                previewOwners = previewOwners,
+                previews = previews,
             )
         }
 
         val finalCards = cardBuildResults.mapIndexed { idx, built ->
             built.card.copy(id = "c${idx + 1}")
         }
-        val finalLayout = if (finalCards.size >= 2) layoutMode else UiLayoutMode.GENERIC
+        val isSearchGuideScreen = inStoreSearchNode != null &&
+            (inStoreSearchNode.editable || inStoreSearchNode.semanticRole == "edit_text") &&
+            finalCards.none { it.isStore || it.action != null } &&
+            (flat.any { it.isVisibleArea && SEARCH_GUIDE_MARKER_REGEX.containsMatchIn(it.label) } ||
+                finalCards.none { it.price != null })
+        val effectiveCards = if (isSearchGuideScreen) emptyList() else finalCards
+        val finalLayout = if (effectiveCards.size >= 2) layoutMode else UiLayoutMode.GENERIC
         val cardNodeGroups = if (collectContributing) {
             cardBuildResults.map { it.contributingIndices.sorted() }
         } else {
@@ -551,7 +747,7 @@ internal object UiCardClusterer {
                 inStoreSearchNodeId = inStoreSearchNode?.nodeId,
                 backNodeId = backNode?.nodeId,
                 categories = categories,
-                cards = finalCards,
+                cards = effectiveCards,
                 footer = footer,
                 extraControls = extraControls.distinctBy { it.nodeId }.take(8),
             ),
@@ -632,15 +828,133 @@ internal object UiCardClusterer {
         label = cleanLabel(node.label, 16), nodeId = node.nodeId, centerX = node.centerX, centerY = node.centerY,
     )
 
-    private fun detectOverlay(flat: List<FlatNode>): Boolean {
+    private data class DropdownMenuOverlayMatch(
+        val backdrop: FlatNode,
+        val rows: List<FlatNode>,
+    )
+
+    private fun findDropdownMenuOverlay(flat: List<FlatNode>, width: Int, height: Int): DropdownMenuOverlayMatch? {
+        if (width <= 0 || height <= 0) return null
+        val minBackdropWidth = (width * 90) / 100
+        val minBackdropHeight = (height * 45) / 100
+        val minBackdropTop = (height * 12) / 100
+        val minRowWidth = (width * 85) / 100
+        val minRowHeight = (height * 3) / 100
+        val maxRowHeight = (height * 9) / 100
+        val maxGap = (height * 2) / 100
+        val maxHeightDelta = (height * 2) / 100
+        val bucketPx = maxOf(1, (height * 2) / 100)
+
+        for (bg in flat) {
+            if (!bg.isVisibleArea || !bg.clickable || bg.scrollable) continue
+            if (bg.bounds.width < minBackdropWidth ||
+                bg.bounds.height < minBackdropHeight ||
+                bg.bounds.top < minBackdropTop
+            ) {
+                continue
+            }
+            val rawRows = flat.filter { r ->
+                r.index > bg.index &&
+                    r.isVisibleArea &&
+                    r.clickable &&
+                    !r.scrollable &&
+                    containsBounds(bg.bounds, r.bounds) &&
+                    r.bounds.width >= minRowWidth &&
+                    r.bounds.height in minRowHeight..maxRowHeight
+            }
+            if (rawRows.size < 3) continue
+            val dedupedRows = rawRows
+                .sortedWith(compareBy<FlatNode> { it.bounds.top }.thenBy { it.index })
+                .distinctBy { it.bounds.top / bucketPx }
+            if (dedupedRows.size < 3) continue
+
+            // Helper: inspect only overlay-scoped child text (never underlying background cards).
+            fun rowTexts(row: FlatNode): List<String> = buildList {
+                if (row.label.isNotBlank()) add(row.label.trim())
+                if (row.rawNode != null) {
+                    val queue = ArrayDeque<Int>()
+                    row.childIndices.forEach(queue::addLast)
+                    while (queue.isNotEmpty()) {
+                        val child = flat.getOrNull(queue.removeFirst()) ?: continue
+                        if (child.isVisibleArea && child.label.isNotBlank()) {
+                            add(child.label.trim())
+                        }
+                        child.childIndices.forEach(queue::addLast)
+                    }
+                } else {
+                    for (child in flat) {
+                        if (child.index > bg.index &&
+                            child.index != row.index &&
+                            child.isVisibleArea &&
+                            child.label.isNotBlank() &&
+                            containsBounds(row.bounds, child.bounds)
+                        ) {
+                            add(child.label.trim())
+                        }
+                    }
+                }
+            }
+
+            // Check consecutive uniform stacked rows with menu-option text (no prices/store ratings).
+            val run = mutableListOf<FlatNode>()
+            for (row in dedupedRows) {
+                val enclosedTexts = rowTexts(row)
+                val looksLikeCard = enclosedTexts.any { txt ->
+                    PRICE_REGEX.containsMatchIn(txt) || STORE_RATING_TAG_REGEX.containsMatchIn(txt)
+                }
+                if (looksLikeCard) {
+                    if (run.size >= 3) break
+                    run.clear()
+                    continue
+                }
+                if (run.isEmpty()) {
+                    run += row
+                } else {
+                    val prev = run.last()
+                    val gap = row.bounds.top - prev.bounds.bottom
+                    val heightDelta = abs(row.bounds.height - prev.bounds.height)
+                    if (gap in (-bucketPx)..maxGap && heightDelta <= maxHeightDelta) {
+                        run += row
+                    } else {
+                        if (run.size >= 3) break
+                        run.clear()
+                        run += row
+                    }
+                }
+            }
+            if (run.size >= 3) {
+                val shortLabeledCount = run.count { row ->
+                    rowTexts(row).any { it.isNotEmpty() && it.length <= 24 }
+                }
+                if (shortLabeledCount >= 2) {
+                    return DropdownMenuOverlayMatch(backdrop = bg, rows = run.toList())
+                }
+            }
+        }
+        return null
+    }
+
+    private fun detectOverlay(flat: List<FlatNode>, width: Int, height: Int): Boolean {
         var hasSkuConfirm = false
         var skuDimHits = 0
         var hasRequiredMarker = false
         var hasSelectDoneCta = false
+        var hasCartDrawerHeader = false
+        var hasCartClear = false
+        var hasCartDetail = false
         for (n in flat) {
             if (!n.isVisibleArea || n.label.isEmpty()) continue
             if (CHECKOUT_OR_AUTH_OVERLAY_REGEX.containsMatchIn(n.label)) {
                 return true
+            }
+            if (CART_DRAWER_HEADER_REGEX.containsMatchIn(n.label)) {
+                hasCartDrawerHeader = true
+            }
+            if (CART_DRAWER_CLEAR_REGEX.matches(n.label.trim())) {
+                hasCartClear = true
+            }
+            if (CART_DRAWER_DETAIL_REGEX.containsMatchIn(n.label)) {
+                hasCartDetail = true
             }
             if (SKU_CONFIRM_EXACT_REGEX.matches(n.label)) {
                 hasSelectDoneCta = true
@@ -655,10 +969,81 @@ internal object UiCardClusterer {
                 skuDimHits++
             }
         }
+        if (hasCartDrawerHeader || (hasCartClear && hasCartDetail)) {
+            return true
+        }
         if (hasSkuConfirm && (hasRequiredMarker || (hasSelectDoneCta && skuDimHits >= 1) || skuDimHits >= 2)) {
             return true
         }
-        return false
+        return findDropdownMenuOverlay(flat, width, height) != null
+    }
+
+    private fun isSearchCueNode(node: FlatNode): Boolean {
+        val textTrim = node.text?.trim().orEmpty()
+        val descTrim = node.contentDescription?.trim().orEmpty()
+        return textTrim == "搜索框" || descTrim == "搜索框" ||
+            (node.label.isNotEmpty() && TOP_SEARCH_REGEX.containsMatchIn(node.label))
+    }
+
+    private fun hasEnclosedSearchCue(container: FlatNode, flat: List<FlatNode>): Boolean =
+        flat.any { c ->
+            c.isVisibleArea && c.index != container.index &&
+                containsBounds(container.bounds, c.bounds) &&
+                isSearchCueNode(c)
+        }
+
+    private fun hasSearchSibling(container: FlatNode, flat: List<FlatNode>, width: Int): Boolean =
+        flat.any { s ->
+            if (!s.isVisibleArea || !s.clickable || s.index == container.index) return@any false
+            if (s.bounds.width >= (width * 32) / 100) return@any false
+            val yOverlap = minOf(container.bounds.bottom, s.bounds.bottom) - maxOf(container.bounds.top, s.bounds.top)
+            if (yOverlap <= 0) return@any false
+            val trimmed = s.label.trim()
+            val isSearchBtn = trimmed == "搜索" || trimmed.equals("search", ignoreCase = true) || trimmed == "搜一搜"
+            isSearchBtn && (containsBounds(container.bounds, s.bounds) || s.bounds.left >= container.bounds.right - 40)
+        }
+
+    private fun findStructuralBottomNavTabs(flat: List<FlatNode>, width: Int, height: Int): List<FlatNode> {
+        val bottomCutoff = (height * 82) / 100
+        val maxTabHeight = (height * 12) / 100
+        val minTabWidth = (width * 15) / 100
+        val maxTabWidth = (width * 30) / 100
+        val rowTolY = (height * 3) / 100
+        val colMinGapX = (width * 12) / 100
+        val candidates = flat.filter { n ->
+            n.isVisibleArea && n.clickable &&
+                n.bounds.top >= bottomCutoff &&
+                n.bounds.height in 1..maxTabHeight &&
+                n.bounds.width in minTabWidth..maxTabWidth
+        }
+        if (candidates.size < 3) return emptyList()
+        var bestRow: List<FlatNode> = emptyList()
+        for (anchor in candidates) {
+            val row = candidates.filter { cand -> abs(cand.centerY - anchor.centerY) <= rowTolY }
+                .sortedBy { it.bounds.left }
+            val distinctCols = mutableListOf<FlatNode>()
+            for (item in row) {
+                if (distinctCols.none { prev -> abs(item.centerX - prev.centerX) < colMinGapX }) {
+                    distinctCols += item
+                }
+            }
+            if (distinctCols.size in 3..5 && distinctCols.size > bestRow.size) {
+                val widths = distinctCols.map { it.bounds.width }
+                val heights = distinctCols.map { it.bounds.height }
+                val firstLeft = distinctCols.first().bounds.left
+                val lastRight = distinctCols.last().bounds.right
+                val isFullWidthUniformBar =
+                    firstLeft <= (width * 2) / 100 &&
+                        lastRight >= (width * 95) / 100 &&
+                        widths.max() - widths.min() <= (width * 6) / 100 &&
+                        heights.max() - heights.min() <= (height * 2) / 100 &&
+                        widths.sum() >= (width * 88) / 100
+                if (isFullWidthUniformBar) {
+                    bestRow = distinctCols
+                }
+            }
+        }
+        return bestRow
     }
 
     private fun collectExtendedSearchCandidates(
@@ -668,7 +1053,7 @@ internal object UiCardClusterer {
         height: Int,
     ): List<FlatNode> {
         val searchMaxBottom = (height * 25) / 100
-        val maxSearchHeight = (height * 8) / 100
+        val maxSearchHeight = (height * 12) / 100
         return flat.filter { n ->
             n.isVisibleArea &&
                 n.bounds.bottom in (topCutoff + 1)..searchMaxBottom &&
@@ -681,7 +1066,8 @@ internal object UiCardClusterer {
                 (n.editable || n.semanticRole == "edit_text" ||
                     (n.clickable && n.bounds.width >= (width * 45) / 100 &&
                         (TOP_SEARCH_REGEX.containsMatchIn(n.label) ||
-                            (n.label.isEmpty() && n.bounds.left <= (width * 10) / 100 && n.bounds.right >= (width * 85) / 100))))
+                            (n.bounds.left <= (width * 12) / 100 && n.bounds.right >= (width * 85) / 100 &&
+                                (n.label.isEmpty() || hasEnclosedSearchCue(n, flat) || hasSearchSibling(n, flat, width))))))
         }
     }
 
@@ -728,6 +1114,16 @@ internal object UiCardClusterer {
         strictCartCueOnly: Boolean = false,
     ): UiFooterSummary? {
         if (bottomNodes.isEmpty()) return null
+        val navTabLabelHits = bottomNodes.asSequence()
+            .filter { it.label.isNotEmpty() }
+            .map { it.label.trim() }
+            .filter { HOMEPAGE_NAV_FOOTER_GUARD_LABELS.matches(it) }
+            .distinct()
+            .count()
+        val hasExplicitCartOrCheckoutCue = bottomNodes.any { n ->
+            n.label.isNotEmpty() && FOOTER_SUMMARY_OR_CHECKOUT_REGEX.containsMatchIn(n.label)
+        }
+        if (navTabLabelHits >= 2 && !hasExplicitCartOrCheckoutCue) return null
         val cueRegex = if (strictCartCueOnly) FOOTER_STRICT_CART_REGEX else FOOTER_CUE_REGEX
         val hasCartCue = bottomNodes.any { n ->
             n.label.isNotEmpty() && cueRegex.containsMatchIn(n.label)
@@ -911,7 +1307,12 @@ internal object UiCardClusterer {
         return leftCards >= 1 && rightCards >= 1
     }
 
-    private data class NestedPreview(val container: Int, val members: Set<Int>)
+    private data class NestedPreview(
+        val container: Int,
+        val members: Set<Int>,
+        val items: List<UiCardPreviewItem> = emptyList(),
+        val contributingIndices: Set<Int> = setOf(container),
+    )
 
     private fun nestedCardPreviews(
         body: List<FlatNode>, flat: List<FlatNode>, width: Int, height: Int,
@@ -935,7 +1336,9 @@ internal object UiCardClusterer {
             } else {
                 body.filter { containsBounds(rail.bounds, it.bounds) }
             }.filter { containsBounds(rail.bounds, it.bounds) }
-            val tiles = members.filter { it.clickable && it.bounds.width <= rail.bounds.width * 2 / 3 }
+            val tiles = members
+                .filter { it.clickable && it.bounds.width <= rail.bounds.width * 2 / 3 }
+                .sortedBy { it.bounds.left }
             val sideBySide = tiles.any { first ->
                 tiles.any { second ->
                     first.bounds.right <= second.bounds.left &&
@@ -949,9 +1352,36 @@ internal object UiCardClusterer {
             } else body.filter { containsBounds(owner.bounds, it.bounds) }
             val header = ownerNodes.filter { it.index == owner.index || it.bounds.bottom <= rail.bounds.top }
             if (pickTitleNode(header, listOf("广告", "推广", "赞助")) == null) continue
+            val extractedItems = mutableListOf<UiCardPreviewItem>()
+            val contrib = linkedSetOf(rail.index)
+            val seenItems = LinkedHashSet<Pair<String?, Double?>>()
+            for (tile in tiles) {
+                if (extractedItems.size >= 3) break
+                val tileMembers = members.filter { containsBounds(tile.bounds, it.bounds) }
+                val titleNode = pickTitleNode(tileMembers, listOf("广告", "推广", "赞助"))
+                val title = titleNode?.let { cleanTitle(it.label).take(24).takeIf(String::isNotBlank) }
+                val priceNode = tileMembers.firstOrNull { n ->
+                    n.label.isNotEmpty() && isPriceNode(n)
+                }
+                val price = extractPrimaryPrice(tileMembers)
+                if (title == null && price == null) continue
+                val key = title to price
+                if (!seenItems.add(key)) continue
+                extractedItems += UiCardPreviewItem(title = title, price = price)
+                titleNode?.let { contrib += it.index }
+                priceNode?.let { contrib += it.index }
+            }
             val indices = members.mapTo(HashSet()) { it.index }.apply { add(rail.index) }
             val previous = previews[owner.index]
-            previews[owner.index] = NestedPreview(previous?.container ?: rail.index, previous?.members.orEmpty() + indices)
+            val mergedItems = ((previous?.items.orEmpty()) + extractedItems)
+                .distinctBy { it.title to it.price }
+                .take(3)
+            previews[owner.index] = NestedPreview(
+                container = previous?.container ?: rail.index,
+                members = previous?.members.orEmpty() + indices,
+                items = mergedItems,
+                contributingIndices = previous?.contributingIndices.orEmpty() + contrib,
+            )
         }
         return previews
     }
@@ -968,7 +1398,7 @@ internal object UiCardClusterer {
         colBottom: Int,
         viewportHeight: Int,
         collectContributing: Boolean,
-        previewOwners: Map<Int, Int> = emptyMap(),
+        previews: Map<Int, NestedPreview> = emptyMap(),
     ): List<CardBuildResult> {
         if (columnNodes.isEmpty()) return emptyList()
         val colWidth = (colRight - colLeft).coerceAtLeast(1)
@@ -981,7 +1411,7 @@ internal object UiCardClusterer {
             colRight = colRight,
             viewportHeight = viewportHeight,
             collectContributing = collectContributing,
-            previewOwners = previewOwners,
+            previews = previews,
         )
         if (level1.size >= 2) return level1
 
@@ -1004,7 +1434,7 @@ internal object UiCardClusterer {
         colRight: Int,
         viewportHeight: Int,
         collectContributing: Boolean,
-        previewOwners: Map<Int, Int> = emptyMap(),
+        previews: Map<Int, NestedPreview> = emptyMap(),
     ): List<CardBuildResult> {
         val minCardW = (colWidth * 60) / 100
         val minCardH = (viewportHeight * 6) / 100
@@ -1045,12 +1475,12 @@ internal object UiCardClusterer {
             }
         }
 
-        val containers = (candidateContainers + columnNodes.filter { it.index in previewOwners }).distinct()
+        val containers = (candidateContainers + columnNodes.filter { it.index in previews }).distinct()
         if (containers.size < 2) return emptyList()
 
         // Keep mutually non-overlapping vertical containers (take largest when nested)
         val sorted = containers.sortedWith(
-            compareByDescending<FlatNode> { it.index in previewOwners }.thenBy { it.bounds.top }.thenByDescending { it.area },
+            compareByDescending<FlatNode> { it.index in previews }.thenBy { it.bounds.top }.thenByDescending { it.area },
         )
         val disjoint = mutableListOf<FlatNode>()
         for (c in sorted) {
@@ -1073,7 +1503,7 @@ internal object UiCardClusterer {
             } else {
                 columnNodes.filter { n ->
                     n.index == container.index ||
-                        (if (container.index in previewOwners) containsBounds(container.bounds, n.bounds)
+                        (if (container.index in previews) containsBounds(container.bounds, n.bounds)
                         else n.bounds.width <= container.bounds.width + 8 &&
                             container.bounds.contains(n.centerX, n.centerY))
                 }
@@ -1081,7 +1511,8 @@ internal object UiCardClusterer {
             val hasText = members.any { it.label.isNotEmpty() }
             val hasClickable = members.any { it.clickable }
             val hasProductCue = members.any { isPriceNode(it) || isActionAnchorNode(it, colRight, colWidth) }
-            val hasPreview = container.index in previewOwners
+            val nestedPreview = previews[container.index]
+            val hasPreview = nestedPreview != null
             val hasStoreCue = container.clickable &&
                 members.count { it.label.isNotEmpty() } >= 2 &&
                 members.any { STORE_CARD_CUE_REGEX.containsMatchIn(it.label) }
@@ -1103,10 +1534,10 @@ internal object UiCardClusterer {
                 isStoreSearchCard = isStoreCardOnly,
                 isTopBrandAdBanner = isTopBannerBlock,
                 hasNestedPreview = hasPreview,
+                nestedPreview = nestedPreview,
             )?.let { card ->
-                val preview = previewOwners[container.index]
-                builtCards += if (collectContributing && preview != null) {
-                    card.copy(contributingIndices = card.contributingIndices + preview)
+                builtCards += if (collectContributing && nestedPreview != null) {
+                    card.copy(contributingIndices = card.contributingIndices + nestedPreview.contributingIndices)
                 } else card
             }
         }
@@ -1263,6 +1694,7 @@ internal object UiCardClusterer {
         isStoreSearchCard: Boolean = false,
         isTopBrandAdBanner: Boolean = false,
         hasNestedPreview: Boolean = false,
+        nestedPreview: NestedPreview? = null,
     ): CardBuildResult? {
         val cardBounds = explicitContainer?.bounds ?: computeBoundingRect(group)
 
@@ -1272,8 +1704,9 @@ internal object UiCardClusterer {
         // Tags (keep up to 2, retaining 广告/推广/赞助 so the model skips ads)
         val tags = extractCardTags(group, isStoreSearchCard = isStoreSearchCard, isTopBrandAdBanner = isTopBrandAdBanner)
 
-        // Price extraction (prefer non-strikethrough/non-original smaller valid selling price)
-        val price = extractPrimaryPrice(group)
+        // Price extraction (prefer non-strikethrough/non-original smaller valid selling price; fall back to min preview price)
+        val previewItems = nestedPreview?.items.orEmpty()
+        val price = extractPrimaryPrice(group) ?: previewItems.mapNotNull { it.price }.minOrNull()
 
         // Action extraction: SPEC > ADD > OPEN (store cards use OPEN rather than preview tiles)
         val actionPair = if (isStoreSearchCard || isTopBrandAdBanner || hasNestedPreview) {
@@ -1334,6 +1767,7 @@ internal object UiCardClusterer {
                 if (FREE_DELIVERY.matches(it.label)) 0.0 else amountFrom(DELIVERY_FEE, it.label)
             },
             titleNodeId = titleNode?.nodeId,
+            previews = previewItems,
         )
         return CardBuildResult(card, contributing)
     }
@@ -1710,13 +2144,18 @@ internal object UiCardClusterer {
     private val CART_COUNT_REGEX = Regex("""(\d+)\s*件""")
     private val POPUP_DISMISS_REGEX = Regex("""^(?:[×✕✖xX]|关闭弹窗|关闭广告|跳过广告|关闭|跳过|取消|暂不|以后再说|我知道了|不再提示|close|skip|dismiss)$""", RegexOption.IGNORE_CASE)
     private val TOP_SEARCH_REGEX = Regex("""搜本店|店内搜索|搜索店内|搜索|search""", RegexOption.IGNORE_CASE)
+    private val SEARCH_GUIDE_MARKER_REGEX = Regex("""历史搜索|搜索历史|最近搜索|大家都在搜|猜你想搜|热门搜索|搜索发现|热搜榜""")
     private val TOP_LOCATION_REGEX = Regex("""(?:省|市|区|路|街|大道|广场|大厦|小区|送至|定位)""")
     private val TOP_BACK_REGEX = Regex("""^(?:返回|back|<)$""", RegexOption.IGNORE_CASE)
     private val TOP_TAB_SORT_REGEX = Regex("""^(?:点菜|评价|商家|综合排序|销量最高|评分最高|距离最近|起送|筛选|全部|热销|推荐).*""")
-    private val MID_SORT_TAB_REGEX = Regex("""^(?:综合排序|销量最高|评分最高|距离最近|起送价?最低|配送最快|速度最快|好评优先|筛选)$""")
+    private val MID_SORT_TAB_REGEX = Regex(
+        """^(?:综合(?:排序)?[▼▾▽⌄]?|销量最高|评分最高|距离最近|起送价?最低|低起送|配送费?最低|免配送费|配送最快|速度最快|好评优先|价格最低|低价优先|人均最低|人均低到高|筛选)$"""
+    )
     private val PROMO_BANNER_REGEX = Regex("""公告|满\s*\d+\s*减\s*\d+|领券|神券""")
     private val FOOTER_CUE_REGEX = Regex("""购物车|去结算|结算|选好了|未选购|起送|合计|已选\s*\d+|差.*起送|[¥￥]\s*\d+""")
     private val FOOTER_STRICT_CART_REGEX = Regex("""购物车|去结算|结算|选好了|未选购|合计|已选\s*\d+|差.*起送|空购物车""")
+    private val FOOTER_SUMMARY_OR_CHECKOUT_REGEX = Regex("""去结算|结算|选好了|未选购|合计|已选\s*\d+|差.*起送|空购物车""")
+    private val HOMEPAGE_NAV_FOOTER_GUARD_LABELS = Regex("""^(?:首页|外卖|闪购|神抢手|神券|订单|我的|消息|团购|超市|发现|拼好饭)(?:\s*\d+\+?)?$""")
     private val STORE_CARD_CUE_REGEX = Regex(
         """\d(?:\.\d)?\s*分|起送|配送|人评价|营业中|距您|\d+(?:\.\d+)?\s*(?:km|公里|分钟)""",
         RegexOption.IGNORE_CASE,
@@ -1741,6 +2180,10 @@ internal object UiCardClusterer {
     private val SKU_CHOICE_REGEX = Regex("""^(?:少冰|正常冰|去冰|多冰|全糖|半糖|无糖|少糖|微糖|热|常温|大杯|中杯|小杯|微辣|中辣|不辣|原味|招牌)$""")
     private val OVERLAY_CLOSE_REGEX = Regex("""^(?:关闭|取消|返回|×|✕|✖|close|dismiss)$""", RegexOption.IGNORE_CASE)
     private val CHECKOUT_OR_AUTH_OVERLAY_REGEX = Regex("""确认订单|订单确认|立即支付|确认支付|收银台|输入密码|请输入密码|支付密码|短信验证码|获取验证码|始终允许|仅在使用中允许""")
+    private val CART_DRAWER_HEADER_REGEX = Regex("""已加购商品|已选商品|清空购物车|装入口袋\d*""")
+    private val CART_DRAWER_CLEAR_REGEX = Regex("""^清空$""")
+    private val CART_DRAWER_DETAIL_REGEX = Regex("""另需打包费|减少，已添加|增加，已添加|选用后，加购商品将自动放入""")
+    private val OVERLAY_PRIORITY_CUE_REGEX = Regex("""已加购商品|已选商品|清空购物车|装入口袋\d*|^清空$|另需打包费|减少，已添加|增加，已添加|选好了|确认选好了|必选|份量|已选规格|关闭选规格|规格[:：]|辣度|甜度|冰度|温度|杯型|糖度|确认订单|订单确认|立即支付|确认支付|收银台""")
 
     private val PRIORITY_TAGS = listOf(
         "广告", "推广", "赞助",

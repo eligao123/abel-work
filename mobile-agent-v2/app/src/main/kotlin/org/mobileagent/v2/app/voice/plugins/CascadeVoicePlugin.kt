@@ -1,5 +1,6 @@
 package org.mobileagent.v2.app.voice.plugins
 
+import org.mobileagent.v2.app.ElderVoiceRetryPolicy
 import org.mobileagent.v2.app.MarsDiagLog
 import org.mobileagent.v2.app.MarsLanguageSupport
 import org.mobileagent.v2.app.MarsLocalizedCopy
@@ -113,6 +114,7 @@ class CascadeVoicePlugin(
     private var pendingRetry: Any? = null
     private var pendingPostTtsResume: Turn? = null
     private var consecutiveTransientAsrErrors = 0
+    private var consecutiveUnavailableAsrErrors = 0
     private val notifiedDegradationKinds = mutableSetOf<AsrDegradationKind>()
     private var turn: Turn? = null
 
@@ -121,6 +123,7 @@ class CascadeVoicePlugin(
             if (closed || onStandaloneScreenFinished != null || emergencyKilled()) return false
             this.onEvent = onEvent
             consecutiveTransientAsrErrors = 0
+            consecutiveUnavailableAsrErrors = 0
             notifiedDegradationKinds.clear()
         }
         emitState(VoiceSessionState.LISTENING, "级联语音已就绪")
@@ -196,12 +199,16 @@ class CascadeVoicePlugin(
 
     private fun markSpeech(round: Any, hasTranscript: Boolean): Boolean = synchronized(lock) {
         if (recognitionRound !== round || !isActiveLocked()) return false
-        if (hasTranscript) consecutiveTransientAsrErrors = 0
+        if (hasTranscript) {
+            consecutiveTransientAsrErrors = 0
+            consecutiveUnavailableAsrErrors = 0
+        }
         listenWindow?.heardSpeech = true
         true
     }
 
     private fun onRecognitionError(round: Any, error: String) {
+        val isUnavailableService = error in UNAVAILABLE_SERVICE_ASR_ERRORS
         val isIdleRetry = error in IDLE_RETRY_ASR_ERRORS
         val networkAvailableOnError = if (error in OFFLINE_PACK_MISSING_ASR_ERRORS) {
             runCatching { asrBridge.isNetworkAvailable() }.getOrNull()
@@ -210,13 +217,22 @@ class CascadeVoicePlugin(
             (error in OFFLINE_PACK_MISSING_ASR_ERRORS && networkAvailableOnError == true)
         val shouldRetry: Boolean
         val expiredWindow: ListenWindow?
+        val unavailableExhausted: Boolean
         synchronized(lock) {
             if (recognitionRound !== round || !isActiveLocked()) return
             recognitionRound = null
             listenWindow?.heardSpeech = false
+            if (isUnavailableService) consecutiveUnavailableAsrErrors++
+            unavailableExhausted = isUnavailableService &&
+                !ElderVoiceRetryPolicy.shouldRetry(consecutiveUnavailableAsrErrors, error)
             expiredWindow = listenWindow?.takeIf { it.deadlineReached && (isIdleRetry || isTransientRebuild) }
             when {
                 expiredWindow != null -> shouldRetry = false
+                unavailableExhausted -> {
+                    listenWindow = null
+                    pendingRetry = null
+                    shouldRetry = false
+                }
                 isIdleRetry -> {
                     consecutiveTransientAsrErrors = 0
                     pendingRetry = round
@@ -245,7 +261,9 @@ class CascadeVoicePlugin(
             val networkAvailable = runCatching { asrBridge.isNetworkAvailable() }.getOrNull()
             val capability = runCatching { asrBridge.offlineCapability(interactionLocale("")) }.getOrNull()
             val degradation = AsrDegradationPolicy.classify(error, networkAvailable, capability)
-            val message = if (degradation != null) {
+            val message = if (unavailableExhausted || isUnavailableService) {
+                ElderVoiceRetryPolicy.UNAVAILABLE_COPY
+            } else if (degradation != null) {
                 val firstNotice = synchronized(lock) { notifiedDegradationKinds.add(degradation.kind) }
                 MarsDiagLog.asrDegraded(
                     errorCode = error,
@@ -673,6 +691,11 @@ class CascadeVoicePlugin(
         private val TRANSIENT_REBUILD_ASR_ERRORS = setOf(
             "ASR_ERR_5",
             "ASR_ERR_8",
+        )
+        // Missing/unbound recognition service: never spin a tight retry loop; stop after 2 consecutive errors.
+        private val UNAVAILABLE_SERVICE_ASR_ERRORS = setOf(
+            "ASR_SERVICE_UNAVAILABLE",
+            "ASR_UNAVAILABLE",
         )
         // GoogleTTS may fall back to missing SODA pack (12/13) on a single online gRPC blip; retry boundedly when online.
         private val OFFLINE_PACK_MISSING_ASR_ERRORS = setOf(

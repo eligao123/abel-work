@@ -42,6 +42,7 @@ object MarsChatTimelineAdapter {
         ChatMessageKind.REMOTE_COMMAND_CONFIRMATION_CARD -> TimelineCardKind.REMOTE_COMMAND_CONFIRMATION_CARD
         ChatMessageKind.WORKSTATION_PLAN_CARD -> TimelineCardKind.WORKSTATION_PLAN_CARD
         ChatMessageKind.WORKSTATION_DELIVERY_CARD -> TimelineCardKind.WORKSTATION_DELIVERY_CARD
+        ChatMessageKind.VIDEO_DELIVERY_CARD -> TimelineCardKind.VIDEO_DELIVERY_CARD
     }
 
     fun visualSpecFor(message: ChatMessage): CardVisualSpec =

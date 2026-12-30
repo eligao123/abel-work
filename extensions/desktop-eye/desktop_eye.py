@@ -9,6 +9,7 @@ before any screenshot command is started.
 import ast
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -20,6 +21,8 @@ import zlib
 
 MAX_RAW_IMAGE_BYTES = 42 * 1024
 MAX_STDOUT_BYTES = 64 * 1024
+ADAPTIVE_SCALES = (0.75, 0.5, 0.35, 0.25)
+ADAPTIVE_PALETTE_COLORS = (256, 128, 64)
 REDACTED_TITLE = "[REDACTED_SENSITIVE_WINDOW]"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DESKTOP_ENV_ALLOWLIST = (
@@ -227,9 +230,68 @@ def _png_dimensions(raw):
     return width, height
 
 
+def _load_pillow():
+    try:
+        from PIL import Image
+        return Image
+    except Exception:
+        return None
+
+
+def _encode_png(image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True, compress_level=9)
+    return buffer.getvalue()
+
+
+def _encode_png_within_budget(raw_image):
+    if len(raw_image) <= MAX_RAW_IMAGE_BYTES:
+        return raw_image
+    Image = _load_pillow()
+    if Image is None:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_image)) as source:
+            source.load()
+            width, height = source.size
+            base = source.convert("RGB")
+    except Exception:
+        return None
+    if width < 1 or height < 1:
+        return None
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
+    quantize = getattr(getattr(Image, "Quantize", Image), "MEDIANCUT", 0)
+    dither = getattr(getattr(Image, "Dither", Image), "NONE", 0)
+    scaled = base
+    for scale in ADAPTIVE_SCALES:
+        target = (
+            max(1, int(round(width * scale))),
+            max(1, int(round(height * scale))),
+        )
+        scaled = base if target == (width, height) else base.resize(target, resample)
+        try:
+            candidate = _encode_png(scaled)
+        except Exception:
+            return None
+        if len(candidate) <= MAX_RAW_IMAGE_BYTES:
+            return candidate
+    for colors in ADAPTIVE_PALETTE_COLORS:
+        try:
+            quantized = scaled.quantize(colors=colors, method=quantize, dither=dither)
+            candidate = _encode_png(quantized)
+        except Exception:
+            return None
+        if len(candidate) <= MAX_RAW_IMAGE_BYTES:
+            return candidate
+    return None
+
+
 def _capture_success(backend, window, raw_image, include_env_probe):
     if len(raw_image) > MAX_RAW_IMAGE_BYTES:
-        return _capture_too_large(len(raw_image), include_env_probe)
+        original_len = len(raw_image)
+        raw_image = _encode_png_within_budget(raw_image)
+        if raw_image is None or len(raw_image) > MAX_RAW_IMAGE_BYTES:
+            return _capture_too_large(original_len, include_env_probe)
     dimensions = _png_dimensions(raw_image)
     if dimensions is None:
         return _attach_env_probe(

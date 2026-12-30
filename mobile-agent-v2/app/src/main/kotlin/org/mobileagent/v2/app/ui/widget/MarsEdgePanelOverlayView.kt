@@ -76,6 +76,7 @@ import org.mobileagent.v2.app.ui.edge.EdgeTaskEndState
 import org.mobileagent.v2.app.ui.edge.EdgeVisual
 import org.mobileagent.v2.app.ui.edge.EdgeVoiceEstopIndicator
 import org.mobileagent.v2.app.ui.theme.MarsDimens
+import org.mobileagent.v2.app.ui.theme.MarsEstopTokens
 import org.mobileagent.v2.app.ui.theme.MarsEasing
 import org.mobileagent.v2.app.ui.theme.MarsMatteSurfacePolicy
 import org.mobileagent.v2.app.ui.theme.MarsMotion
@@ -187,7 +188,7 @@ class MarsEdgePanelOverlayView(
     }
     private val analyzeScreenButton = TextView(context)
     private val stitchToggle = android.widget.CheckBox(context).apply {
-        text = "拼多屏（最多 4 屏）"
+        text = "多图对比"
         fontFeatureSettings = MarsType.TABULAR_NUMS
         minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
         textSize = MarsType.CAPTION_SP
@@ -612,7 +613,7 @@ class MarsEdgePanelOverlayView(
 
     private fun buildScreenAnalysisControls() {
         analyzeScreenButton.apply {
-            text = "分析当前页"
+            text = "看懂当前页"
             textSize = if (elderCare) 20f else MarsType.CAPTION_SP
             typeface = Typeface.DEFAULT_BOLD
             minHeight = dp(EdgePanelSpec.EXPANDED_ITEM_DP)
@@ -1027,10 +1028,12 @@ class MarsEdgePanelOverlayView(
             btn.gravity = alignGravity
             when (action) {
                 EdgeAction.EMERGENCY_STOP -> {
-                    btn.text = "物理急停"
+                    val halted = currentActivity == EdgeActivity.HALTED ||
+                        org.mobileagent.v2.app.EmergencyStopBus.GLOBAL.isKilled()
+                    btn.text = if (halted) "已急停" else "立即急停"
                     btn.typeface = Typeface.DEFAULT_BOLD
-                    btn.setTextColor(chrome.inverseText)
-                    btn.background = MarsDrawables.capsule(context, chrome.primaryFill, chrome.border)
+                    btn.setTextColor(MarsEstopTokens.onFill(palette))
+                    btn.background = MarsDrawables.estopCapsule(context, palette)
                 }
                 EdgeAction.CANCEL_TASK -> {
                     val state = render.taskEnd
@@ -1044,7 +1047,7 @@ class MarsEdgePanelOverlayView(
                     } else null
                 }
                 EdgeAction.TOGGLE_VOICE -> {
-                    btn.text = if (render.voiceLive) "结束实时通话" else "切换实时通话"
+                    btn.text = if (render.voiceLive) "结束实时语音" else "实时语音"
                     btn.setTextColor(chrome.primaryText)
                     btn.background = null
                 }
@@ -1055,7 +1058,7 @@ class MarsEdgePanelOverlayView(
                     btn.visibility = if (elderCare) View.GONE else View.VISIBLE
                 }
                 EdgeAction.OPEN_MARS -> {
-                    btn.text = "回到 Abel 对话"
+                    btn.text = "回到对话"
                     btn.setTextColor(chrome.primaryText)
                     btn.background = null
                 }
@@ -1063,7 +1066,7 @@ class MarsEdgePanelOverlayView(
         }
         analyzeScreenButton.gravity = alignGravity
         analyzeScreenButton.minHeight = dp(if (elderCare) 56 else EdgePanelSpec.EXPANDED_ITEM_DP)
-        analyzeScreenButton.text = if (elderCare) "看这页靠不靠谱" else if (render.analyzingPulse) "正在分析界面…" else "分析当前页"
+        analyzeScreenButton.text = if (elderCare) "看这页靠不靠谱" else if (render.analyzingPulse) "正在看懂当前页…" else "看懂当前页"
         analyzeScreenButton.setTextColor(chrome.primaryText)
         analyzeScreenButton.background = MarsDrawables.roundedRect(
             context,

@@ -102,11 +102,26 @@ impl ProxyState {
         taint: Arc<TaintScanner>,
         providers: HashMap<String, ProviderConfig>,
     ) -> Result<Self, ProxyError> {
-        let client = reqwest::Client::builder()
+        Self::with_https_proxy(ledger, taint, providers, None)
+    }
+
+    pub(crate) fn with_https_proxy(
+        ledger: Arc<Ledger>,
+        taint: Arc<TaintScanner>,
+        providers: HashMap<String, ProviderConfig>,
+        https_proxy: Option<&str>,
+    ) -> Result<Self, ProxyError> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(concat!("AbelWork/", env!("CARGO_PKG_VERSION")))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(120));
+        if let Some(proxy) = https_proxy {
+            builder = builder.proxy(reqwest::Proxy::https(proxy)
+                .map_err(|_| ProxyError::Config("invalid Abel HTTPS proxy".to_string()))?);
+        }
+        let client = builder
             .build()
             .map_err(|_| ProxyError::Config("failed to build upstream HTTP client".to_string()))?;
         Ok(Self {

@@ -354,7 +354,7 @@ class Wave5StabilityPolishTest {
         assertFalse(natural.contains("L2"))
         assertFalse(natural.contains("影子验证"))
         assertTrue(natural.contains("自动编排已开启"))
-        assertTrue(natural.contains("智能辅助路由试运行"))
+        assertTrue(natural.contains("自动匹配快慢思考"))
         assertTrue(natural.startsWith("gpt-5"))
 
         val off = MarsSettingsPresentation.modelOrchestrationSummary(
@@ -423,7 +423,7 @@ class Wave5StabilityPolishTest {
         assertEquals("快速编排模型覆盖（可选）", ModelOrchestrationCopy.flashModelDialogTitle(false))
         assertEquals("符号通路模式", ModelOrchestrationCopy.pathwayModeRowTitle(false))
         assertEquals("符号通路模式", ModelOrchestrationCopy.pathwayModeDialogTitle(false))
-        assertEquals("智能辅助路由试运行", ModelOrchestrationCopy.pathwayModeLabel("SHADOW", "影子验证", false))
+        assertEquals("自动匹配快慢思考", ModelOrchestrationCopy.pathwayModeLabel("SHADOW", "影子验证", false))
         assertEquals("智能辅助路由已启用", ModelOrchestrationCopy.pathwayModeLabel("ACTIVE", "正式直通", false))
         assertEquals("关闭", ModelOrchestrationCopy.pathwayModeLabel("OFF", "关闭", false))
         assertTrue(ModelOrchestrationCopy.orchestrationHint(false).contains("快速编排"))

@@ -17,9 +17,13 @@ enum class ChatMessageKind {
     TEXT, VOICE_TRANSCRIPT, VOICE_CALL_SUMMARY, TASK_CARD, L2_APPROVAL_CARD,
     PRICE_TABLE_CARD, STEERING_NOTE, SOUL_DIFF_CARD, WEB_RESEARCH_PROGRESS, WEB_RESEARCH_REPORT,
     WORKSTATION_PLAN_CARD, WORKSTATION_DELIVERY_CARD, REMOTE_COMMAND_CONFIRMATION_CARD,
+    VIDEO_DELIVERY_CARD,
 }
 
 enum class ChatChannel { TEXT, VOICE }
+
+/** 会话种类：MAIN 进入主会话抽屉；SIDE 为 24h 临时只读旁路会话，绝不污染主列表。 */
+enum class ChatSessionKind { MAIN, SIDE }
 
 data class ChatSession(
     val sessionId: String,
@@ -31,6 +35,9 @@ data class ChatSession(
     val topicCategory: ChatTopicCategory = ChatTopicCategory.GENERAL_CHAT,
     val topicSummary: String = "",
     val topicLocked: Boolean = false,
+    val parentSessionId: String? = null,
+    val sessionKind: ChatSessionKind = ChatSessionKind.MAIN,
+    val expiresAtMs: Long = 0L,
 )
 
 data class ChatMessage(
@@ -76,7 +83,10 @@ class ChatHistoryStore(
                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
                    topic_category TEXT NOT NULL DEFAULT 'GENERAL_CHAT',
                    topic_summary TEXT NOT NULL DEFAULT '',
-                   topic_locked INTEGER NOT NULL DEFAULT 0)""",
+                   topic_locked INTEGER NOT NULL DEFAULT 0,
+                   parent_session_id TEXT,
+                   session_kind TEXT NOT NULL DEFAULT 'MAIN',
+                   expires_at_ms INTEGER NOT NULL DEFAULT 0)""",
             )
             runCatching {
                 val cols = query("PRAGMA table_info(chat_sessions)").mapNotNull { it["name"] as? String }.toSet()
@@ -89,6 +99,15 @@ class ChatHistoryStore(
                     }
                     if ("topic_locked" !in cols) {
                         execute("ALTER TABLE chat_sessions ADD COLUMN topic_locked INTEGER NOT NULL DEFAULT 0")
+                    }
+                    if ("parent_session_id" !in cols) {
+                        execute("ALTER TABLE chat_sessions ADD COLUMN parent_session_id TEXT")
+                    }
+                    if ("session_kind" !in cols) {
+                        execute("ALTER TABLE chat_sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'MAIN'")
+                    }
+                    if ("expires_at_ms" !in cols) {
+                        execute("ALTER TABLE chat_sessions ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0")
                     }
                 }
             }
@@ -118,6 +137,72 @@ class ChatHistoryStore(
     }
 
     fun listSessions(): List<ChatSession> = store.transaction { query(SESSION_LIST).map(::decodeSession) }
+
+    /** 创建 24h 临时旁路会话（session_kind = SIDE，不进入主会话列表）。 */
+    fun createSideSession(
+        parentSessionId: String,
+        title: String = "顺便问",
+        channelOrigin: ChatChannel = ChatChannel.TEXT,
+        ttlMs: Long = DEFAULT_SIDE_TTL_MS,
+    ): ChatSession = store.transaction {
+        val now = nowMs()
+        insertSession(
+            title = title,
+            channel = channelOrigin,
+            parentSessionId = parentSessionId,
+            sessionKind = ChatSessionKind.SIDE,
+            expiresAtMs = now + ttlMs.coerceAtLeast(0L),
+        )
+    }
+
+    /** 仅返回该主线会话下尚未过期的 SIDE 旁路会话。 */
+    fun listSideSessions(parentSessionId: String): List<ChatSession> = store.transaction {
+        val now = nowMs()
+        query(
+            """SELECT * FROM chat_sessions WHERE session_kind = 'SIDE' AND parent_session_id = ?
+               AND (expires_at_ms <= 0 OR expires_at_ms > ?) ORDER BY updated_at_ms DESC, rowid DESC""",
+            listOf(parentSessionId, now),
+        ).map(::decodeSession)
+    }
+
+    /** 清理过期 SIDE 旁路会话及其 chat_messages；绝不动 MAIN 会话。返回删除的旁路会话数。 */
+    fun pruneExpiredSideSessions(now: Long = nowMs()): Int = store.transaction {
+        execute(
+            """DELETE FROM chat_messages WHERE session_id IN (
+                   SELECT session_id FROM chat_sessions
+                   WHERE session_kind = 'SIDE' AND expires_at_ms > 0 AND expires_at_ms <= ?)""",
+            listOf(now),
+        )
+        execute(
+            "DELETE FROM chat_sessions WHERE session_kind = 'SIDE' AND expires_at_ms > 0 AND expires_at_ms <= ?",
+            listOf(now),
+        )
+    }
+
+    /**
+     * 把旁路结论摘要注入主线会话。使用 USER + STEERING_NOTE 写入，
+     * 主线下一次 conversationHistory 会带上该条（SYSTEM 角色不会进入模型历史）。
+     */
+    fun appendSideSummaryToParent(parentSessionId: String, summary: String): ChatMessage? {
+        val cleaned = clean(summary).take(SIDE_SUMMARY_MAX_CHARS)
+        if (cleaned.isEmpty()) return null
+        return store.transaction {
+            val row = query("SELECT session_kind FROM chat_sessions WHERE session_id = ?", listOf(parentSessionId))
+                .singleOrNull() ?: return@transaction null
+            if ((row["session_kind"] as? String) == ChatSessionKind.SIDE.name) return@transaction null
+            val message = ChatMessage(
+                messageId = UUID.randomUUID().toString(),
+                sessionId = parentSessionId,
+                role = ChatRole.USER,
+                kind = ChatMessageKind.STEERING_NOTE,
+                content = cleaned,
+                cardJson = null,
+                createdAtMs = nowMs(),
+            )
+            insertMessage(message)
+            message
+        }
+    }
 
     internal fun loadPendingSoulProposal(sessionId: String, messageId: String): SoulDiffProposal? = store.transaction {
         val row = query(
@@ -301,6 +386,25 @@ class ChatHistoryStore(
         }
     }
 
+    /** Atomically transforms a message's card_json without touching content, role, or created_at_ms. */
+    internal fun updateMessageCardJson(
+        sessionId: String,
+        messageId: String,
+        transform: (String?) -> String?,
+    ): Boolean = store.transaction {
+        val existing = query(
+            "SELECT card_json FROM chat_messages WHERE message_id = ? AND session_id = ?",
+            listOf(messageId, sessionId),
+        ).singleOrNull() ?: return@transaction false
+        val currentRaw = existing["card_json"] as? String
+        val updatedRaw = cleanJson(transform(currentRaw))
+        if (updatedRaw == currentRaw) return@transaction false
+        execute(
+            "UPDATE chat_messages SET card_json = ? WHERE message_id = ? AND session_id = ?",
+            listOf(updatedRaw, messageId, sessionId),
+        ) == 1
+    }
+
     /** Updates a saved confirmation without recreating a card deleted from the timeline. */
     internal fun updateRemoteConfirmation(sessionId: String, messageId: String, content: String, cardJson: String): Boolean =
         store.transaction {
@@ -321,10 +425,27 @@ class ChatHistoryStore(
         ).map(::decodeMessage).asReversed()
     }
 
-    internal fun conversationHistory(sessionId: String, limit: Int, excludeMessageId: String = ""): List<VoiceMemoryTurn> =
-        store.transaction {
+    internal data class TypedChatTurn(
+        val role: String,
+        val kind: ChatMessageKind,
+        val content: String,
+        val createdAtMs: Long,
+    )
+
+    internal data class ChatAttentionHistory(
+        val turns: List<VoiceMemoryTurn>,
+        val trailingNonTaskTextTurnsAfterTask: Int,
+    )
+
+    internal fun conversationHistoryForChat(
+        sessionId: String,
+        limit: Int,
+        excludeMessageId: String = "",
+        currentUserText: String = "",
+    ): ChatAttentionHistory {
+        val rawTurns = store.transaction {
             query(
-                """SELECT role, content FROM chat_messages WHERE session_id = ? AND message_id <> ?
+                """SELECT role, kind, content, created_at_ms FROM chat_messages WHERE session_id = ? AND message_id <> ?
                    AND role IN ('USER', 'ASSISTANT')
                    AND kind IN ('TEXT', 'VOICE_TRANSCRIPT', 'VOICE_CALL_SUMMARY', 'TASK_CARD', 'STEERING_NOTE')
                    ORDER BY created_at_ms DESC, rowid DESC LIMIT ?""",
@@ -333,7 +454,63 @@ class ChatHistoryStore(
                 val content = row.string("content")
                 if (content.isBlank() || Gate1TaintScanner.containsTaint(content)) return@mapNotNull null
                 val role = if (row["role"] == "USER") VoiceMemoryTurn.ROLE_USER else VoiceMemoryTurn.ROLE_ASSISTANT
-                VoiceMemoryTurn(role, content)
+                val kind = runCatching { ChatMessageKind.valueOf(row.string("kind")) }.getOrDefault(ChatMessageKind.TEXT)
+                TypedChatTurn(role, kind, content, row.long("created_at_ms"))
+            }
+        }
+        return filterHistoryForChatAttention(rawTurns, currentUserText)
+    }
+
+    internal fun filterHistoryForChatAttention(
+        rawTurns: List<TypedChatTurn>,
+        currentUserText: String,
+    ): ChatAttentionHistory {
+        val lastTaskIndex = rawTurns.indexOfLast { it.kind == ChatMessageKind.TASK_CARD }
+        val trailingTextTurns = if (lastTaskIndex < 0) {
+            0
+        } else {
+            rawTurns.subList(lastTaskIndex + 1, rawTurns.size).count { it.kind == ChatMessageKind.TEXT }
+        }
+        val keepTaskCards = lastTaskIndex < 0 ||
+            trailingTextTurns < 2 ||
+            CHAT_TASK_REFERENCE_CUE.containsMatchIn(currentUserText)
+        val filtered = if (keepTaskCards) {
+            rawTurns
+        } else {
+            buildList {
+                for (i in rawTurns.indices) {
+                    val turn = rawTurns[i]
+                    if (turn.kind == ChatMessageKind.TASK_CARD) continue
+                    val next = rawTurns.getOrNull(i + 1)
+                    if (turn.role == VoiceMemoryTurn.ROLE_USER &&
+                        next?.kind == ChatMessageKind.TASK_CARD &&
+                        i < lastTaskIndex
+                    ) {
+                        continue
+                    }
+                    add(turn)
+                }
+            }
+        }
+        return ChatAttentionHistory(
+            turns = filtered.map { VoiceMemoryTurn(it.role, it.content, it.createdAtMs) },
+            trailingNonTaskTextTurnsAfterTask = trailingTextTurns,
+        )
+    }
+
+    internal fun conversationHistory(sessionId: String, limit: Int, excludeMessageId: String = ""): List<VoiceMemoryTurn> =
+        store.transaction {
+            query(
+                """SELECT role, content, created_at_ms FROM chat_messages WHERE session_id = ? AND message_id <> ?
+                   AND role IN ('USER', 'ASSISTANT')
+                   AND kind IN ('TEXT', 'VOICE_TRANSCRIPT', 'VOICE_CALL_SUMMARY', 'TASK_CARD', 'STEERING_NOTE')
+                   ORDER BY created_at_ms DESC, rowid DESC LIMIT ?""",
+                listOf(sessionId, excludeMessageId, limit),
+            ).asReversed().mapNotNull { row ->
+                val content = row.string("content")
+                if (content.isBlank() || Gate1TaintScanner.containsTaint(content)) return@mapNotNull null
+                val role = if (row["role"] == "USER") VoiceMemoryTurn.ROLE_USER else VoiceMemoryTurn.ROLE_ASSISTANT
+                VoiceMemoryTurn(role, content, row.long("created_at_ms"))
             }
         }
 
@@ -425,12 +602,26 @@ class ChatHistoryStore(
     private fun SqliteTransaction.sessionExists(sessionId: String): Boolean =
         query("SELECT 1 FROM chat_sessions WHERE session_id = ?", listOf(sessionId)).isNotEmpty()
 
-    private fun SqliteTransaction.insertSession(title: String, channel: ChatChannel): ChatSession {
+    private fun SqliteTransaction.insertSession(
+        title: String,
+        channel: ChatChannel,
+        parentSessionId: String? = null,
+        sessionKind: ChatSessionKind = ChatSessionKind.MAIN,
+        expiresAtMs: Long = 0L,
+    ): ChatSession {
         val now = nowMs()
-        val session = ChatSession(UUID.randomUUID().toString(), cleanTitle(title), channel, now, now, false)
+        val session = ChatSession(
+            UUID.randomUUID().toString(), cleanTitle(title), channel, now, now, false,
+            parentSessionId = parentSessionId,
+            sessionKind = sessionKind,
+            expiresAtMs = expiresAtMs,
+        )
         execute(
-            "INSERT INTO chat_sessions (session_id, title, channel_origin, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
-            listOf(session.sessionId, session.title, channel.name, now, now),
+            "INSERT INTO chat_sessions (session_id, title, channel_origin, created_at_ms, updated_at_ms, parent_session_id, session_kind, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            listOf(
+                session.sessionId, session.title, channel.name, now, now,
+                parentSessionId, sessionKind.name, expiresAtMs,
+            ),
         )
         return session
     }
@@ -459,6 +650,10 @@ class ChatHistoryStore(
         topicCategory = ChatTopicCategory.parse(row["topic_category"] as? String),
         topicSummary = (row["topic_summary"] as? String).orEmpty(),
         topicLocked = ((row["topic_locked"] as? Number)?.toLong() ?: 0L) != 0L,
+        parentSessionId = row["parent_session_id"] as? String,
+        sessionKind = ChatSessionKind.entries.firstOrNull { it.name == row["session_kind"] as? String }
+            ?: ChatSessionKind.MAIN,
+        expiresAtMs = (row["expires_at_ms"] as? Number)?.toLong() ?: 0L,
     )
 
     private fun decodeMessage(row: Map<String, Any?>): ChatMessage {
@@ -475,7 +670,11 @@ class ChatHistoryStore(
     private fun Map<String, Any?>.long(name: String): Long = (getValue(name) as Number).toLong()
 
     companion object {
-        private const val SESSION_LIST = "SELECT * FROM chat_sessions ORDER BY pinned DESC, updated_at_ms DESC, rowid DESC"
+        /** 旁路会话默认存活 24 小时。 */
+        const val DEFAULT_SIDE_TTL_MS = 24L * 60 * 60 * 1000
+        private const val SIDE_SUMMARY_MAX_CHARS = 600
+        private const val SESSION_LIST =
+            "SELECT * FROM chat_sessions WHERE session_kind = 'MAIN' ORDER BY pinned DESC, updated_at_ms DESC, rowid DESC"
         private val json = StrictJsonCodec()
         private val policy = SensitiveTextRedactor.Policy(surfaceReplacement = "[REDACTED_SURFACE]", legacyVoiceKeyPrefixes = true)
         private val CHINESE_CREDENTIAL = Regex(
@@ -485,6 +684,9 @@ class ChatHistoryStore(
         private val CREDENTIAL_FIELD = Regex(
             "(?i)authorization|bearer|x-goog-api-key|api[-_ ]?key|password|passcode|pin|otp|secret|cvv|ssn|private[-_ ]?key|" +
                 "(?:access|refresh|auth|session)[-_ ]?token|密码|口令|密钥|验证码",
+        )
+        private val CHAT_TASK_REFERENCE_CUE = Regex(
+            "(?:控机|任务|进度|急停|美团|外卖|淘宝|下单|购物车|咖啡)",
         )
 
         internal fun clean(raw: String): String {

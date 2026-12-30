@@ -32,6 +32,7 @@ internal class MemoryRagSearchSection(
     runBackground: (() -> Unit) -> Unit,
     postMain: (() -> Unit) -> Unit,
     isUiAlive: () -> Boolean,
+    private val developerMode: Boolean = false,
 ) : LinearLayout(context) {
     private lateinit var controller: MemoryRagSearchController
 
@@ -44,6 +45,9 @@ internal class MemoryRagSearchSection(
     private val clearButton = MemoryHubWidgets.button(context, palette, "清空") { clearSearch() }
     private val syncButton = MemoryHubWidgets.button(context, palette, "同步索引") {
         controller.syncIndex()
+    }
+    private val actionRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
     }
     private val syncStatusView = MemoryHubWidgets.label(context, palette, "", 12f).apply {
         visibility = View.GONE
@@ -97,11 +101,8 @@ internal class MemoryRagSearchSection(
             addView(input, LayoutParams(0, -2, 1f))
             addView(searchButton, LayoutParams(-2, -2).apply { marginStart = dp(6) })
         }
-        val actionRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            addView(clearButton, LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-            addView(syncButton, LayoutParams(0, -2, 1f))
-        }
+        actionRow.addView(clearButton, LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        actionRow.addView(syncButton, LayoutParams(0, -2, 1f))
         resultHeader.addView(badgeView)
         resultHeader.addView(noticeView, LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
         resultsHost.addView(resultHeader, LayoutParams(-1, -2).apply { topMargin = dp(6) })
@@ -137,6 +138,7 @@ internal class MemoryRagSearchSection(
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 if (s.isNullOrEmpty()) controller.clearQuery()
+                render(controller.currentState)
             }
         })
         render(controller.currentState)
@@ -163,15 +165,19 @@ internal class MemoryRagSearchSection(
     private fun render(state: MemoryRagSearchUiState) {
         syncButton.isEnabled = !state.syncing
         syncButton.text = if (state.syncing) "同步中…" else "同步索引"
+        syncButton.visibility = if (developerMode) View.VISIBLE else View.GONE
         val syncLine = when {
             state.syncing -> "正在同步索引…"
             !state.syncStatus.isNullOrBlank() -> state.syncStatus
             else -> ""
         }
         syncStatusView.text = syncLine
-        syncStatusView.visibility = if (syncLine.isBlank()) View.GONE else View.VISIBLE
+        syncStatusView.visibility = if (developerMode && syncLine.isNotBlank()) View.VISIBLE else View.GONE
 
         val showResults = state.hasSearched || state.loading
+        val showClear = !input.text.isNullOrBlank() || showResults
+        clearButton.visibility = if (showClear) View.VISIBLE else View.GONE
+        actionRow.visibility = if (showClear || developerMode) View.VISIBLE else View.GONE
         resultsHost.visibility = if (showResults) View.VISIBLE else View.GONE
         if (!showResults) {
             hitsHost.removeAllViews()

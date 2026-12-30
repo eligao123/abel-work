@@ -91,6 +91,40 @@ class WorldTransitionCasStoreTest {
     }
 
     @Test
+    fun standardUuidIdentifiersSurviveSanitizationWhileRealSecretsRemainRedacted() {
+        JdbcSqliteStore.openUrl("jdbc:sqlite::memory:").use { sqlite ->
+            val ledger = WorldTransitionCasStore(sqlite)
+            val sessionUuid = "12345678-1234-1234-1234-123456789012"
+            val taskUuid = "ca08741f-8849-4d22-ae5c-f893c38f43ec"
+            val actionUuid = "87654321-4321-4321-4321-210987654321"
+            val saved = ledger.append(
+                fixture().copy(
+                    sessionId = sessionUuid,
+                    taskId = taskUuid.uppercase(),
+                    actionId = actionUuid,
+                    actionTargetSummary = "联系 13900001234 key=sk-demo_fixtureKey012345",
+                ),
+            )
+            assertEquals(sessionUuid, saved.sessionId)
+            assertEquals(taskUuid, saved.taskId)
+            assertEquals(actionUuid, saved.actionId)
+            assertFalse(saved.sessionId.contains("REDACTED"))
+            assertFalse(saved.taskId.contains("REDACTED"))
+            assertFalse(saved.actionId.orEmpty().contains("REDACTED"))
+            val summary = saved.actionTargetSummary.orEmpty()
+            assertTrue(summary.contains("REDACTED"))
+            assertFalse(summary.contains("13900001234"))
+            assertFalse(summary.contains("sk-demo_fixtureKey012345"))
+
+            // Non-UUID identifiers still pass through the full redaction pipeline.
+            val phone = WorldLedgerSanitizer.cleanIdentifier("13900001234", 120).orEmpty()
+            assertTrue(phone.contains("REDACTED"))
+            assertFalse(phone.contains("13900001234"))
+            assertNull(WorldLedgerSanitizer.cleanIdentifier(null, 120))
+        }
+    }
+
+    @Test
     fun typeTextKeepsOnlyLengthAndRole() {
         JdbcSqliteStore.openUrl("jdbc:sqlite::memory:").use { sqlite ->
             val ledger = WorldTransitionCasStore(sqlite)

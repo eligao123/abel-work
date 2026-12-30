@@ -39,6 +39,10 @@ import androidx.lifecycle.LifecycleOwner
 import org.mobileagent.v2.app.chat.FamilyTerm
 import org.mobileagent.v2.app.chat.FamilyTermKind
 import org.mobileagent.v2.app.chat.SoulDocumentStore
+import org.mobileagent.v2.app.managed.ManagedPhoneCopy
+import org.mobileagent.v2.app.managed.ManagedPhonePrefsStore
+import org.mobileagent.v2.app.video.VideoGalleryExporter
+import org.mobileagent.v2.app.video.VideoStudioManagerDialog
 import org.mobileagent.v2.app.execution.ui.HostMutationAuthorizer
 import org.mobileagent.v2.app.execution.ui.WorkstationRemotePanelSection
 import org.mobileagent.v2.app.fastbrain.OemCheckupItem
@@ -71,6 +75,14 @@ import org.mobileagent.v2.app.ops.GithubOtaClient
 import org.mobileagent.v2.app.ops.MarsOpsOtaClient
 import org.mobileagent.v2.app.ops.MarsOtaApkInstaller
 import org.mobileagent.v2.app.ops.OtaUiPolicy
+import org.mobileagent.v2.app.proactive.ProactiveAlertNotifier
+import org.mobileagent.v2.app.proactive.ProactiveCheckStatus
+import org.mobileagent.v2.app.proactive.ProactiveWatcherDraft
+import org.mobileagent.v2.app.proactive.ProactiveWatcherPanelView
+import org.mobileagent.v2.app.proactive.ProactiveWatcherStore
+import org.mobileagent.v2.app.proactive.ProactiveWatcherWriteResult
+import org.mobileagent.v2.app.proactive.WatcherKind
+import org.mobileagent.v2.app.remote.tunnel.AbelHostWatcherBridge
 import org.mobileagent.v2.app.remote.tunnel.AbelWorkTunnelController
 import org.mobileagent.v2.app.remote.tunnel.AbelWorkTunnelCopy
 import org.mobileagent.v2.app.remote.tunnel.AbelWorkTunnelDialog
@@ -101,13 +113,17 @@ import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler.Role
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
+import org.mobileagent.v2.app.ui.theme.MarsShape
 import org.mobileagent.v2.app.ui.theme.MarsThemedSpinnerAdapter
 import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsThemeController
 import org.mobileagent.v2.app.ui.theme.MarsType
+import org.mobileagent.v2.app.ui.widget.ButtonState
 import org.mobileagent.v2.app.ui.widget.MarsDrawables
 import org.mobileagent.v2.app.ui.widget.MarsSegmentedControlView
+import org.mobileagent.v2.app.ui.widget.SpringStateButton
 import org.mobileagent.v2.app.ui.widget.marsIcon
+import org.mobileagent.v2.app.ui.motion.MarsMotionKit
 import org.mobileagent.v2.app.voice.ModelPrimaryAction
 import org.mobileagent.v2.app.voice.VoiceModelDropdownOption
 import org.mobileagent.v2.app.voice.VoiceModelPickerBlockState
@@ -137,6 +153,25 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal const val SETTINGS_MIN_TOUCH_TARGET_DP = 48
 
+internal fun isPasswordInputType(type: Int): Boolean = when (type and InputType.TYPE_MASK_CLASS) {
+    InputType.TYPE_CLASS_TEXT -> when (type and InputType.TYPE_MASK_VARIATION) {
+        InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+        -> true
+        else -> false
+    }
+    InputType.TYPE_CLASS_NUMBER -> (type and InputType.TYPE_MASK_VARIATION) == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+    else -> false
+}
+
+internal fun formatModelPoolRowSummary(profile: ModelPoolProfile): String {
+    val full = ModelPoolSettingsPolicy.formatProfileSummary(profile)
+    val trimmed = full.removePrefix("主配置 · ")
+    val masked = profile.maskedApiKey()
+    val compactMask = masked.removePrefix("已配置 ").trim().ifEmpty { masked }
+    return if (compactMask == masked) trimmed else trimmed.replaceFirst(masked, compactMask)
+}
+
 internal data class SettingsAdvancedFoldState(val expanded: Boolean = false) {
     fun toggle() = copy(expanded = !expanded)
 }
@@ -165,140 +200,152 @@ internal fun LinearLayout.addSettingsAdvancedFold(title: String, content: View) 
 }
 
 internal class SettingsPanelSection(
-    private val activity: Activity,
-    private val runtime: TaskRuntime,
-    private val mainHandler: Handler,
-    private val panelData: TaskPanelData,
-    private val theme: MarsThemeController,
-    private val openSoulArchive: () -> Unit,
-    private val openPersonaDocument: () -> Unit,
-    private val openOfflineAsrZip: (String) -> Unit,
-    private val openCamPlusZip: () -> Unit,
-    private val requestEnrollmentMicPermission: () -> Unit,
-    private val openOverlaySettings: () -> Unit,
-    private val requestNotificationPermission: () -> Unit,
-    private val openLocationPermission: () -> Unit,
-    private val openWorkspace: () -> Unit,
-    private val onSandboxHalted: () -> Unit,
-    private val onExperienceChanged: (MarsExperienceMode) -> Unit,
-    private val onCloudConfigChanged: (EncryptedConfigStore.CloudSettings) -> Unit,
-    private val authorizeTrustedHostChange: (String, (Boolean) -> Unit) -> Unit = { _, onDecision -> onDecision(false) },
-    private val onRequestFullExit: () -> Unit = {},
-    private val abelWorkTunnelControllerProvider: (() -> AbelWorkTunnelController)? = null,
-    private val onOpenAbelWorkTunnelDialog: (() -> Unit)? = null,
-    private val onImportLocalGguf: (() -> Unit)? = null,
+    internal val activity: Activity,
+    internal val runtime: TaskRuntime,
+    internal val mainHandler: Handler,
+    internal val panelData: TaskPanelData,
+    internal val theme: MarsThemeController,
+    internal val openSoulArchive: () -> Unit,
+    internal val openPersonaDocument: () -> Unit,
+    internal val openOfflineAsrZip: (String) -> Unit,
+    internal val openCamPlusZip: () -> Unit,
+    internal val requestEnrollmentMicPermission: () -> Unit,
+    internal val openOverlaySettings: () -> Unit,
+    internal val requestNotificationPermission: () -> Unit,
+    internal val openLocationPermission: () -> Unit,
+    internal val openWorkspace: () -> Unit,
+    internal val onSandboxHalted: () -> Unit,
+    internal val onExperienceChanged: (MarsExperienceMode) -> Unit,
+    internal val onCloudConfigChanged: (EncryptedConfigStore.CloudSettings) -> Unit,
+    internal val authorizeTrustedHostChange: (String, (Boolean) -> Unit) -> Unit = { _, onDecision -> onDecision(false) },
+    internal val onRequestFullExit: () -> Unit = {},
+    internal val abelWorkTunnelControllerProvider: (() -> AbelWorkTunnelController)? = null,
+    internal val onOpenAbelWorkTunnelDialog: (() -> Unit)? = null,
+    internal val onImportLocalGguf: (() -> Unit)? = null,
+    internal val onPickNeuralTtsZip: ((String) -> Unit)? = null,
+    internal val openManagedPhoneDialog: (() -> Unit)? = null,
+    internal val onImportVideoAssets: (() -> Unit)? = null,
+    internal val onCreateVideoFromPrompt: ((String) -> Unit)? = null,
 ) {
-    private var palette = theme.palette()
-    private val root = column()
-    private val cardsBySection = linkedMapOf<MarsSettingsSection?, MutableList<LinearLayout>>()
-    private val rowsBySection = linkedMapOf<MarsSettingsSection?, MutableList<SettingRow>>()
-    private var buildingSection: MarsSettingsSection? = null
-    private val sectionRegistry = LazySectionRegistry<MarsSettingsSection, LinearLayout>()
-    private val paletteTracker = SectionPaletteVersionTracker<MarsSettingsSection>()
-    private var agyAcpCard: LinearLayout? = null
-    private var localModelCard: LinearLayout? = null
-    private var modelPoolCard: LinearLayout? = null
-    private var modelPool = ModelPoolConfig()
-    private var modelPoolLoaded = false
-    private var modelPoolError: String? = null
-    private lateinit var modelPoolStatusText: TextView
-    private lateinit var modelPoolProfilesBox: LinearLayout
-    private lateinit var modelPoolSlotsBox: LinearLayout
-    private lateinit var addPoolProfileAction: TextView
-    private val categoryRows = linkedMapOf<MarsSettingsSection, MenuCategoryRow>()
-    private lateinit var homeView: LinearLayout
-    private val modelActions = mutableListOf<View>()
-    private var layout = MarsSettingsLayoutState(activeSection = null, apiCredentialsExpanded = false)
+    internal var palette = theme.palette()
+    internal val root = column()
+    internal val cardsBySection = linkedMapOf<MarsSettingsSection?, MutableList<LinearLayout>>()
+    internal val rowsBySection = linkedMapOf<MarsSettingsSection?, MutableList<SettingRow>>()
+    internal var buildingSection: MarsSettingsSection? = null
+    internal val sectionRegistry = LazySectionRegistry<MarsSettingsSection, LinearLayout>()
+    internal val paletteTracker = SectionPaletteVersionTracker<MarsSettingsSection>()
+    internal var agyAcpCard: LinearLayout? = null
+    internal var localModelCard: LinearLayout? = null
+    internal var modelPoolCard: LinearLayout? = null
+    internal var modelPool = ModelPoolConfig()
+    internal var modelPoolLoaded = false
+    internal var modelPoolError: String? = null
+    internal lateinit var modelPoolStatusText: TextView
+    internal lateinit var modelPoolProfilesBox: LinearLayout
+    internal lateinit var modelPoolSlotsBox: LinearLayout
+    internal lateinit var addPoolProfileAction: TextView
+    internal val categoryRows = linkedMapOf<MarsSettingsSection, MenuCategoryRow>()
+    internal lateinit var homeView: LinearLayout
+    internal val modelActions = mutableListOf<View>()
+    internal var layout = MarsSettingsLayoutState(activeSection = null, apiCredentialsExpanded = false)
+    internal var proactiveIdCounter = 0
     var onNavigationChanged: ((MarsSettingsSection?) -> Unit)? = null
-    private var cloud = EncryptedConfigStore.CloudSettings()
-    private var profile = cloud.providerSettings()
-    private var candidates = ModelCandidates()
-    private var ready = false
-    private var busy = false
-    private var inspecting = false
-    private var connectionRequest = 0L
-    private var connection = Connection.UNCHECKED
-    private var worldStatsRefresh = 0
-    private var cachedStorageBrief: String = "点击体检 / 0-Token 清理"
-    private var otaInProgress = false
-    private var deferredOtaApk: File? = null
-    private var deferredOtaPromptShowing = false
-    private var diagnosticsInProgress = false
-    private var trajectorySwitch: Switch? = null
-    private var trajectoryStats: TextView? = null
+    internal var cloud = EncryptedConfigStore.CloudSettings()
+    internal var profile = cloud.providerSettings()
+    internal var candidates = ModelCandidates()
+    internal var ready = false
+    internal var busy = false
+    internal var inspecting = false
+    internal var connectionRequest = 0L
+    internal var connection = Connection.UNCHECKED
+    internal var worldStatsRefresh = 0
+    internal var cachedStorageBrief: String = "点击体检 / 0-Token 清理"
+    internal var otaInProgress = false
+    internal var deferredOtaApk: File? = null
+    internal var deferredOtaPromptShowing = false
+    internal var diagnosticsInProgress = false
+    internal var trajectorySwitch: Switch? = null
+    internal var trajectoryStats: TextView? = null
 
-    private lateinit var updateRow: MenuCategoryRow
-    private lateinit var otaSourceRow: MenuCategoryRow
-    private lateinit var uploadDiagnosticsRow: MenuCategoryRow
-    private lateinit var marsOpsConfigRow: MenuCategoryRow
-    private lateinit var auditedNodeConfigRow: MenuCategoryRow
-    private lateinit var abelWorkTunnelRow: MenuCategoryRow
-    private lateinit var webSearchConfigRow: MenuCategoryRow
-    private val updateCategoryRows = mutableListOf<MenuCategoryRow>()
-    private val developerOnlyHomeItems = mutableListOf<Pair<View, View?>>()
-    private lateinit var providerRow: SettingRow
-    private lateinit var primaryModelRow: SettingRow
-    private lateinit var credentialsRow: SettingRow
-    private lateinit var missingKeyBanner: TextView
-    private lateinit var shortcutRow: SettingRow
-    private lateinit var slowModelRow: SettingRow
-    private lateinit var cascadeModelRow: SettingRow
-    private lateinit var realtimeModelRow: SettingRow
-    private lateinit var effortRow: SettingRow
-    private lateinit var customBudgetRow: SettingRow
-    private lateinit var credentials: LinearLayout
-    private lateinit var developerDetails: LinearLayout
-    private var workstationRemotePanel: WorkstationRemotePanelSection? = null
-    private var abelWorkTunnelController: AbelWorkTunnelController? = null
-    private var sharedAbelWorkTunnelState: AbelWorkTunnelUiState? = null
-    private var abelWorkTunnelListener: ((AbelWorkTunnelUiState) -> Unit)? = null
-    private lateinit var warmSwitch: Switch
-    private lateinit var languageRow: SettingRow
-    private lateinit var voiceRow: SettingRow
-    private lateinit var offlineAsrRow: SettingRow
-    private lateinit var voiceprintSpinner: Spinner
-    private lateinit var voiceprintStatusText: TextView
-    private lateinit var voiceprintProgressBar: ProgressBar
-    private lateinit var voiceprintPrimaryButton: TextView
-    private lateinit var voiceprintUninstallButton: TextView
-    private lateinit var asrSpinner: Spinner
-    private lateinit var asrStatusText: TextView
-    private lateinit var asrProgressBar: ProgressBar
-    private lateinit var asrPrimaryButton: TextView
-    private lateinit var asrUninstallButton: TextView
-    private lateinit var voiceprintEnrollmentBanner: TextView
-    private lateinit var voiceprintGateSwitch: Switch
-    private lateinit var voiceprintEnrollButton: TextView
-    private var selectedVoiceprintModelId: String? = null
-    private var selectedAsrModelId: String? = null
-    private var justUnlockedVoiceprintModelId: String? = null
-    private var lastVoiceprintOptionKeys: List<Pair<String, String>> = emptyList()
-    private var lastAsrOptionKeys: List<Pair<String, String>> = emptyList()
-    private var syncingVoiceprintSpinner = false
-    private var syncingAsrSpinner = false
-    private var currentVoiceModelUi: VoiceModelPickerUiModel? = null
-    private var llmTrustBadge: TextView? = null
-    private var llmCatalogStatusText: TextView? = null
-    private var llmCatalogRevisionText: TextView? = null
-    private var llmCatalogUrlInput: EditText? = null
-    private var llmAllowUnsignedSwitch: Switch? = null
-    private var llmSpinner: Spinner? = null
-    private var llmRecommendedBadge: TextView? = null
-    private var llmMetaText: TextView? = null
-    private var llmProgressBar: ProgressBar? = null
-    private var llmDownloadButton: TextView? = null
-    private var llmCancelButton: TextView? = null
-    private var llmUninstallButton: TextView? = null
-    private var llmActivateButton: TextView? = null
-    private var llmImportButton: TextView? = null
-    private var llmFallbackSpinner: Spinner? = null
-    private var selectedOfflineLlmModelId: String? = null
-    private var lastOfflineLlmOptionKeys: List<Pair<String, String>> = emptyList()
-    private var syncingOfflineLlmSpinner = false
-    private var syncingFallbackModeSpinner = false
-    private var localModelListener: ((LocalModelPackageSnapshot) -> Unit)? = null
-    private var offlinePackListener: ((OfflineVoicePackSnapshot) -> Unit)? = null
-    private val localModelPackageManager: LocalModelPackageManager by lazy {
+    internal lateinit var updateRow: MenuCategoryRow
+    internal var managedPhoneRow: MenuCategoryRow? = null
+    internal lateinit var otaSourceRow: MenuCategoryRow
+    internal lateinit var uploadDiagnosticsRow: MenuCategoryRow
+    internal lateinit var marsOpsConfigRow: MenuCategoryRow
+    internal lateinit var auditedNodeConfigRow: MenuCategoryRow
+    internal lateinit var abelWorkTunnelRow: MenuCategoryRow
+    internal lateinit var webSearchConfigRow: MenuCategoryRow
+    internal val updateCategoryRows = mutableListOf<MenuCategoryRow>()
+    internal val developerOnlyHomeItems = mutableListOf<Pair<View, View?>>()
+    internal lateinit var providerRow: SettingRow
+    internal lateinit var primaryModelRow: SettingRow
+    internal lateinit var credentialsRow: SettingRow
+    internal lateinit var missingKeyBanner: TextView
+    internal lateinit var shortcutRow: SettingRow
+    internal lateinit var slowModelRow: SettingRow
+    internal lateinit var cascadeModelRow: SettingRow
+    internal lateinit var realtimeModelRow: SettingRow
+    internal lateinit var effortRow: SettingRow
+    internal lateinit var customBudgetRow: SettingRow
+    internal lateinit var credentials: LinearLayout
+    internal lateinit var developerDetails: LinearLayout
+    internal var workstationRemotePanel: WorkstationRemotePanelSection? = null
+    internal var abelWorkTunnelController: AbelWorkTunnelController? = null
+    internal var sharedAbelWorkTunnelState: AbelWorkTunnelUiState? = null
+    internal var abelWorkTunnelListener: ((AbelWorkTunnelUiState) -> Unit)? = null
+    internal lateinit var warmSwitch: Switch
+    internal lateinit var languageRow: SettingRow
+    internal lateinit var voiceRow: SettingRow
+    internal lateinit var offlineAsrRow: SettingRow
+    internal lateinit var voiceprintSpinner: Spinner
+    internal lateinit var voiceprintStatusText: TextView
+    internal lateinit var voiceprintProgressBar: ProgressBar
+    internal lateinit var voiceprintPrimaryButton: TextView
+    internal lateinit var voiceprintUninstallButton: TextView
+    internal lateinit var asrSpinner: Spinner
+    internal lateinit var asrStatusText: TextView
+    internal lateinit var asrProgressBar: ProgressBar
+    internal lateinit var asrPrimaryButton: TextView
+    internal lateinit var asrUninstallButton: TextView
+    internal lateinit var voiceprintEnrollmentBanner: TextView
+    internal lateinit var voiceprintGateSwitch: Switch
+    internal lateinit var voiceprintEnrollButton: TextView
+    internal var selectedVoiceprintModelId: String? = null
+    internal var selectedAsrModelId: String? = null
+    internal var justUnlockedVoiceprintModelId: String? = null
+    internal var lastVoiceprintOptionKeys: List<Pair<String, String>> = emptyList()
+    internal var lastAsrOptionKeys: List<Pair<String, String>> = emptyList()
+    internal var syncingVoiceprintSpinner = false
+    internal var syncingAsrSpinner = false
+    internal var currentVoiceModelUi: VoiceModelPickerUiModel? = null
+    internal var llmTrustBadge: TextView? = null
+    internal var llmCatalogStatusText: TextView? = null
+    internal var llmCatalogRevisionText: TextView? = null
+    internal var llmCatalogUrlInput: EditText? = null
+    internal var llmAllowUnsignedSwitch: Switch? = null
+    internal var llmSpinner: Spinner? = null
+    internal var llmRecommendedBadge: TextView? = null
+    internal var llmMetaText: TextView? = null
+    internal var llmProgressBar: ProgressBar? = null
+    internal var llmDownloadButton: TextView? = null
+    internal var llmCancelButton: TextView? = null
+    internal var llmUninstallButton: TextView? = null
+    internal var llmActivateButton: TextView? = null
+    internal var llmImportButton: TextView? = null
+    internal var llmFallbackSpinner: Spinner? = null
+    internal var selectedOfflineLlmModelId: String? = null
+    internal var lastOfflineLlmOptionKeys: List<Pair<String, String>> = emptyList()
+    internal var syncingOfflineLlmSpinner = false
+    internal var syncingFallbackModeSpinner = false
+    internal var localModelListener: ((LocalModelPackageSnapshot) -> Unit)? = null
+    internal var offlinePackListener: ((OfflineVoicePackSnapshot) -> Unit)? = null
+    internal var localTtsCard: LinearLayout? = null
+    internal var ttsStatusLine: TextView? = null
+    internal var ttsProgressBar: ProgressBar? = null
+    internal var ttsPrimaryButton: TextView? = null
+    internal var ttsOverflowButton: TextView? = null
+    internal var selectedNeuralTtsModelId: String? = null
+    internal val localModelPackageManager: LocalModelPackageManager by lazy {
         LocalModelPackageManager(
             context = activity,
             marsOpsBaseUrlProvider = { cloud.marsOpsBaseUrl },
@@ -311,8 +358,8 @@ internal class SettingsPanelSection(
             },
         )
     }
-    private val lastEnrollmentPromptRef = java.util.concurrent.atomic.AtomicReference<CharArray?>(null)
-    private val modelAwareEnrollmentController: VoiceEnrollmentController by lazy {
+    internal val lastEnrollmentPromptRef = java.util.concurrent.atomic.AtomicReference<CharArray?>(null)
+    internal val modelAwareEnrollmentController: VoiceEnrollmentController by lazy {
         VoiceEnrollmentController(
             capture = VoiceEnrollmentCapturePort { prompt, cancellation ->
                 lastEnrollmentPromptRef.getAndSet(null)?.fill('\u0000')
@@ -368,56 +415,61 @@ internal class SettingsPanelSection(
             templates = runtime.voiceTemplateStore,
         )
     }
-    private lateinit var personaRow: SettingRow
-    private lateinit var personaEditor: LinearLayout
-    private lateinit var personaInput: EditText
-    private lateinit var personaSave: TextView
-    private var activePersona = PersonaConfiguration(PersonaPreference.DEFAULT)
+    internal lateinit var personaRow: SettingRow
+    internal lateinit var personaEditor: LinearLayout
+    internal lateinit var personaInput: EditText
+    internal lateinit var personaSave: TextView
+    internal var activePersona = PersonaConfiguration(PersonaPreference.DEFAULT)
     @Volatile private var importRequest = 0L
-    private var selectedPersona = PersonaStyle.WARM_STEADY
-    private lateinit var autonomyLevelRow: SettingRow
-    private lateinit var hideIdleSwitch: Switch
-    private lateinit var islandTuneRow: SettingRow
-    private var activeIslandPreviewDialog: AlertDialog? = null
-    private lateinit var islandNotifSwitch: Switch
-    private lateinit var islandMarsAlertsSwitch: Switch
-    private lateinit var islandSensitiveSwitch: Switch
-    private lateinit var islandNotifAccessStatus: TextView
-    private lateinit var islandAccessibilityStatus: TextView
-    private lateinit var islandAccessibilityAction: TextView
-    private lateinit var accessibilityPermRow: SettingRow
-    private lateinit var batteryPermRow: SettingRow
-    private lateinit var keepAliveCheckupRow: SettingRow
-    private lateinit var overlayPermRow: SettingRow
-    private lateinit var notificationPermRow: SettingRow
-    private lateinit var locationPermRow: SettingRow
-    private lateinit var storageInspectorRow: SettingRow
-    private lateinit var developerSwitch: Switch
-    private lateinit var priceSwitch: Switch
-    private lateinit var fastOrchestratorSwitch: Switch
-    private lateinit var localModelSwitch: Switch
-    private lateinit var flashModelRow: SettingRow
-    private lateinit var flashEffortRow: SettingRow
-    private lateinit var pathwayModeRow: SettingRow
-    private lateinit var pathwayStatsInlineText: TextView
-    private lateinit var orchestrationHintText: TextView
-    private lateinit var localModelStatusText: TextView
-    private lateinit var themeControl: MarsSegmentedControlView
-    private lateinit var taskTokenControl: MarsSegmentedControlView
-    private lateinit var connectionDot: View
-    private lateinit var connectionSummary: TextView
-    private lateinit var connectionResult: TextView
-    private lateinit var checkConnection: TextView
-    private lateinit var realtimeEndpoint: TextView
-    private lateinit var baseUrl: EditText
-    private lateinit var apiKey: EditText
-    private lateinit var healthText: TextView
-    private lateinit var worldLedgerStatsText: TextView
-    private lateinit var emergencyText: TextView
-    private lateinit var keyStatus: TextView
-    private lateinit var fastBrainSummaryText: TextView
-    private lateinit var oemCheckupFeedbackText: TextView
-    private lateinit var oemCheckupContainer: LinearLayout
+    internal var selectedPersona = PersonaStyle.WARM_STEADY
+    internal lateinit var autonomyLevelRow: SettingRow
+    internal lateinit var hideIdleSwitch: Switch
+    internal lateinit var islandTuneRow: SettingRow
+    internal var activeIslandPreviewDialog: AlertDialog? = null
+    internal lateinit var islandNotifSwitch: Switch
+    internal lateinit var islandMarsAlertsSwitch: Switch
+    internal lateinit var islandSensitiveSwitch: Switch
+    internal lateinit var islandNotifAccessStatus: TextView
+    internal lateinit var islandAccessibilityStatus: TextView
+    internal lateinit var islandAccessibilityAction: TextView
+    internal lateinit var accessibilityPermRow: SettingRow
+    internal lateinit var batteryPermRow: SettingRow
+    internal lateinit var keepAliveCheckupRow: SettingRow
+    internal lateinit var overlayPermRow: SettingRow
+    internal lateinit var notificationPermRow: SettingRow
+    internal lateinit var locationPermRow: SettingRow
+    internal lateinit var storageInspectorRow: SettingRow
+    internal lateinit var developerSwitch: Switch
+    internal lateinit var priceSwitch: Switch
+    internal lateinit var fastOrchestratorSwitch: Switch
+    internal lateinit var localModelSwitch: Switch
+    internal lateinit var flashModelRow: SettingRow
+    internal lateinit var flashEffortRow: SettingRow
+    internal lateinit var pathwayModeRow: SettingRow
+    internal lateinit var pathwayStatsInlineText: TextView
+    internal lateinit var orchestrationHintText: TextView
+    internal lateinit var localModelStatusText: TextView
+    internal lateinit var themeControl: MarsSegmentedControlView
+    internal lateinit var taskTokenControl: MarsSegmentedControlView
+    internal lateinit var connectionDot: View
+    internal lateinit var connectionSummary: TextView
+    internal lateinit var connectionResult: TextView
+    internal lateinit var modelConnectionDot: View
+    internal lateinit var modelConnectionResult: TextView
+    internal lateinit var modelCheckButton: SpringStateButton
+    internal lateinit var saveAndCheckButton: SpringStateButton
+    internal lateinit var modelConfigCard: LinearLayout
+    internal lateinit var checkConnection: TextView
+    internal lateinit var realtimeEndpoint: TextView
+    internal lateinit var baseUrl: EditText
+    internal lateinit var apiKey: EditText
+    internal lateinit var healthText: TextView
+    internal lateinit var worldLedgerStatsText: TextView
+    internal lateinit var emergencyText: TextView
+    internal lateinit var keyStatus: TextView
+    internal lateinit var fastBrainSummaryText: TextView
+    internal lateinit var oemCheckupFeedbackText: TextView
+    internal lateinit var oemCheckupContainer: LinearLayout
 
     private fun registerLazySection(section: MarsSettingsSection, builder: () -> LinearLayout) {
         sectionRegistry.register(section) {
@@ -456,7 +508,7 @@ internal class SettingsPanelSection(
 
     private fun renderActiveNavigation() {
         val active = layout.activeSection
-        if (::homeView.isInitialized) {
+        if (isInitializedOf_homeView()) {
             homeView.visibility = if (active == null) View.VISIBLE else View.GONE
         }
         var createdNow = false
@@ -489,6 +541,7 @@ internal class SettingsPanelSection(
         when (active) {
             MarsSettingsSection.MODEL_ORCHESTRATION -> {
                 applyModelOrchestrationCopy(isDeveloperModeEnabled())
+                updateMarsOpsRows()
                 refreshPathwayInlineStatsAsync()
             }
             MarsSettingsSection.APPEARANCE_ISLAND -> renderDynamicIslandPreferences()
@@ -523,6 +576,7 @@ internal class SettingsPanelSection(
                 updateModelRows()
                 syncTaskTokenControl()
                 updateCustomBudgetRowValue()
+                updateMarsOpsRows()
                 applyModelBusyState()
                 refreshPathwayInlineStatsAsync()
                 if (modelPoolLoaded) renderModelPoolCard() else refreshModelPoolAsync()
@@ -534,18 +588,18 @@ internal class SettingsPanelSection(
             }
             MarsSettingsSection.APPEARANCE_ISLAND -> {
                 val control = MarsControlPrefsStore.load(activity)
-                if (::themeControl.isInitialized) {
+                if (isInitializedOf_themeControl()) {
                     themeControl.select(MarsSettingsOptions.themes.indexOfFirst { it.first == theme.mode })
                 }
-                if (::warmSwitch.isInitialized) warmSwitch.isChecked = theme.warmNightText
-                if (::hideIdleSwitch.isInitialized) hideIdleSwitch.isChecked = control.hideEdgeHandleWhenIdle
+                if (isInitializedOf_warmSwitch()) warmSwitch.isChecked = theme.warmNightText
+                if (isInitializedOf_hideIdleSwitch()) hideIdleSwitch.isChecked = control.hideEdgeHandleWhenIdle
                 renderDynamicIslandPreferences()
             }
             MarsSettingsSection.SECURITY_STORAGE -> {
                 renderControlPreferences()
                 refreshPermissionRows()
                 refreshEmergencyStatus()
-                if (::storageInspectorRow.isInitialized) storageInspectorRow.setValue(cachedStorageBrief)
+                if (isInitializedOf_storageInspectorRow()) storageInspectorRow.setValue(cachedStorageBrief)
                 refreshStorageBriefAsync()
                 refreshTrajectoryStats()
             }
@@ -624,263 +678,123 @@ internal class SettingsPanelSection(
         }
     }
 
-    private fun showChildSettings() {
-        val brand = AccessibilityKeepAliveGuide.brand(Build.MANUFACTURER, Build.BRAND)
-        val settings = column().apply { setPadding(activity.dp(16), activity.dp(8), activity.dp(16), activity.dp(12)) }
-        lateinit var dialog: AlertDialog
-        settings.addView(switchRow("进入主页自动听说话（无手模式）", runtime.experience.handsFreeAutoListen) {
-            runtime.experience.handsFreeAutoListen = it
-        }.apply {
-            textSize = 20f
-            isSingleLine = false
-        })
-        settings.addView(text("打开关怀主页后自动开启麦克风；确认指令时可直接说「对」或「不对」。", 17f))
-        settings.addView(switchRow("方言增强（音频直连）", runtime.experience.dialectAudio) {
-            runtime.experience.dialectAudio = it
-        }.apply {
-            textSize = 20f
-            isSingleLine = false
-        })
-        settings.addView(text("下次通话生效。已配置实时端点时，使用该端点处理语音。", 17f))
-        settings.addView(careAction("修改家庭字典") {
-            authorizeCareSettings("修改家庭字典", ::editFamilyDictionary)
-        }, spaced())
-        settings.addView(heading(brand.label + "保活核对清单").apply { textSize = 22f }, spaced(14))
-        settings.addView(careAction(AccessibilityKeepAliveGuide.Page.ACCESSIBILITY.label) {
-            openCareSettingsPage(AccessibilityKeepAliveGuide.Page.ACCESSIBILITY)
-        }, spaced())
-        for (step in AccessibilityKeepAliveGuide.steps(brand)) {
-            settings.addView(heading(step.title).apply { textSize = 20f }, spaced(14))
-            settings.addView(text(step.message, 18f), spaced())
-            settings.addView(careAction(step.page.label) { openCareSettingsPage(step.page) }, spaced())
-        }
-        settings.addView(careAction("退出关怀模式") {
-            authorizeCareSettings("退出关怀模式") {
-                dialog.dismiss()
-                onExperienceChanged(MarsExperienceMode.STANDARD)
-            }
-        }, spaced(22))
-        dialog = showCareSettingsDialog(
-            MarsLegacyPanelStyler.dialogBuilder(activity, palette)
-                .setTitle("子女配置")
-                .setView(ScrollView(activity).apply { addView(settings) })
-                .setNegativeButton("关闭", null),
-        )
-    }
-
-    private fun editFamilyDictionary() {
-        runtime.runIo {
-            val stored = runCatching(runtime.soulDocument::familyDictionary)
-            mainHandler.post {
-                if (activity.isDestroyed || activity.isFinishing || !runtime.elderCare) return@post
-                val entries = stored.getOrElse {
-                    Toast.makeText(activity, "暂时无法读取家庭字典。", Toast.LENGTH_SHORT).show()
-                    return@post
-                }
-                showFamilyDictionaryEditor(entries)
-            }
-        }
-    }
-
-    private fun showFamilyDictionaryEditor(entries: List<FamilyTerm>) {
-        val editor = column().apply { setPadding(activity.dp(16), 0, activity.dp(16), activity.dp(12)) }
-        editor.addView(text("每行填一个简称，每类最多 " + SoulDocumentStore.MAX_TERMS_PER_KIND + " 条。", 18f))
-        editor.addView(text("请填写公开地点或昵称。手机号、证件号和密码请留在原应用。", 17f), spaced())
-        val fields = FamilyTermKind.entries.associateWith { kind ->
-            editor.addView(heading(kind.label), spaced(10))
-            EditText(activity).apply {
-                textSize = 20f
-                isSingleLine = false
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                minHeight = activity.dp(52)
-                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-                isSaveEnabled = false
-                filters = arrayOf(InputFilter.LengthFilter(400))
-                contentDescription = kind.label
-                setText(entries.filter { it.kind == kind }.joinToString("\n") { it.text })
-                editor.addView(this, spaced())
-            }
-        }
-        val status = text("", 18f, Role.DANGER_TEXT)
-        editor.addView(status, spaced(8))
-        val dialog = showCareSettingsDialog(
-            MarsLegacyPanelStyler.dialogBuilder(activity, palette)
-                .setTitle("家庭字典")
-                .setView(ScrollView(activity).apply { addView(editor) })
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存", null),
-        )
-        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        save.setOnClickListener {
-            val next = fields.flatMap { (kind, field) ->
-                field.text.lineSequence().filter(String::isNotBlank).map { FamilyTerm(kind, it) }.toList()
-            }
-            save.isEnabled = false
-            runtime.runIo {
-                val result = runCatching {
-                    check(runtime.elderCare)
-                    runtime.soulDocument.replaceFamilyDictionary(next)
-                }
-                mainHandler.post {
-                    if (!dialog.isShowing || activity.isDestroyed) return@post
-                    result.onSuccess { dialog.dismiss() }.onFailure { error ->
-                        status.text = if (error is IllegalArgumentException) error.message else "保存失败，请重试。"
-                        save.isEnabled = true
-                    }
-                }
-            }
-        }
-    }
-
-    private fun authorizeCareSettings(title: String, onVerified: () -> Unit) {
-        fun canProceed() = runtime.elderCare && !activity.isDestroyed && !activity.isFinishing
-        fun proceed() { if (canProceed()) onVerified() }
-        fun showLongPress() {
-            if (canProceed()) {
-                val dialog = showCareSettingsDialog(
-                    MarsLegacyPanelStyler.dialogBuilder(activity, palette)
-                        .setTitle(title)
-                        .setMessage("请长按下方按钮确认。")
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton("长按确认", null),
-                )
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
-                    textSize = 20f
-                    setOnClickListener { Toast.makeText(activity, "请长按确认按钮。", Toast.LENGTH_SHORT).show() }
-                    setOnLongClickListener {
-                        dialog.dismiss()
-                        proceed()
-                        true
-                    }
-                }
-            }
-        }
-        runCatching {
-            val prompt = BiometricPrompt.Builder(activity).setTitle(title)
-                .setNegativeButton("取消", activity.mainExecutor) { _, _ -> }
-                .apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
-                    }
-                }.build()
-            prompt.authenticate(CancellationSignal(), activity.mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = proceed()
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    when (errorCode) {
-                        BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT,
-                        BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS -> showLongPress()
-                        BiometricPrompt.BIOMETRIC_ERROR_HW_UNAVAILABLE -> if (canProceed()) {
-                            Toast.makeText(activity, "生物识别暂不可用，请稍后再试。", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-            })
-        }.onFailure {
-            Toast.makeText(activity, "暂时无法启动生物识别，请稍后再试。", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun showCareSettingsDialog(builder: AlertDialog.Builder): AlertDialog =
-        MarsLegacyPanelStyler.showDialog(builder, palette).also { dialog ->
-            for (which in listOf(AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_POSITIVE)) {
-                dialog.getButton(which)?.apply {
-                    isSingleLine = false
-                    minHeight = activity.dp(52)
-                }
-            }
-        }
-
-    private fun careAction(label: String, click: () -> Unit): View =
-        action(label, Role.PRIMARY_ACTION, click).apply {
-            textSize = 20f
-            isSingleLine = false
-            minHeight = activity.dp(52)
-        }
-
     /** Level 1: One-screen scannable overview of the 5 top-level settings categories. */
     private fun buildHomeView(): LinearLayout = column().apply {
-        val statusCard = card("连接状态", showTitle = false).apply {
-            connectionDot = View(activity)
-            connectionSummary = text("正在读取设置…", 13f, Role.SECONDARY_TEXT).apply {
-                isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            checkConnection = action("检测连接", Role.PILL_ACTION, ::inspectConnection).apply {
-                minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            }
-            val statusRow = LinearLayout(activity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                addView(connectionDot, LinearLayout.LayoutParams(activity.dp(8), activity.dp(8)).apply { marginEnd = activity.dp(8) })
-                addView(connectionSummary, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = activity.dp(8) })
-                addView(checkConnection, LinearLayout.LayoutParams(-2, -2))
-            }
-            addView(statusRow)
-            connectionResult = text("", 12f, Role.HINT).apply {
-                isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
-                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-                visibility = View.GONE
-                setPadding(0, activity.dp(6), 0, activity.dp(2))
-            }
-            addView(connectionResult)
-            missingKeyBanner = action("尚未配置 API Key · 点此前往「模型与智能编排」配置", Role.PRIMARY_ACTION) {
-                layout = layout.copy(apiCredentialsExpanded = true)
-                renderFolds()
-                openSection(MarsSettingsSection.MODEL_ORCHESTRATION)
-            }.apply {
-                visibility = View.GONE
-            }
-            addView(missingKeyBanner, spaced(8))
-        }
-        addView(statusCard, cardLayout())
+        addView(buildHomeStatusCard(), cardLayout())
 
         val developerMode = isDeveloperModeEnabled()
-        val menuCard = card("设置分类", showTitle = false).apply {
-            MarsSettingsSection.entries.forEachIndexed { idx, section ->
-                if (idx > 0) addView(dividerView(), LinearLayout.LayoutParams(-1, activity.dp(1)))
-                val entry = MenuCategoryRow(
-                    section.title,
-                    org.mobileagent.v2.app.ui.input.MarsSettingsPresentation.sectionDescription(section, developerMode),
+        fun addMenuItem(target: LinearLayout, item: View) {
+            if (target.childCount > 0) target.addView(dividerView(), LinearLayout.LayoutParams(-1, activity.dp(1)))
+            target.addView(item)
+        }
+        fun categoryRow(section: MarsSettingsSection): MenuCategoryRow =
+            MenuCategoryRow(
+                section.title,
+                org.mobileagent.v2.app.ui.input.MarsSettingsPresentation.sectionDescription(section, developerMode),
+            ) { openSection(section) }.also { categoryRows[section] = it }
+
+        updateRow = updateCategoryRow("应用更新", "") { showOtaSourceDialog(checkAfterSave = true) }
+        abelWorkTunnelRow = updateCategoryRow(AbelWorkTunnelCopy.ENTRY_TITLE, AbelWorkTunnelCopy.UNPAIRED_SUMMARY, ::showAbelWorkTunnelDialog)
+        otaSourceRow = updateCategoryRow("应用更新源", "") { showOtaSourceDialog() }
+        uploadDiagnosticsRow = updateCategoryRow("上传诊断日志", "", ::confirmDiagnosticsUpload)
+        marsOpsConfigRow = updateCategoryRow("Mars Ops 后台配置", "", ::showMarsOpsConfig)
+        auditedNodeConfigRow = updateCategoryRow("远程受审工作站", "", ::showAuditedNodeConfig)
+
+        val dailyCard = card("日常高频").apply {
+            managedPhoneRow = MenuCategoryRow(
+                ManagedPhoneCopy.ENTRY_TITLE,
+                managedPhoneSummary(),
+                ::openManagedPhoneSettings,
+            ).also { addMenuItem(this, it) }
+            addMenuItem(
+                this,
+                MenuCategoryRow(
+                    "主动守望与定时任务",
+                    "定时帮你留个心 · 有变化才提醒",
+                    ::showProactiveWatchersDialog,
+                ),
+            )
+            addMenuItem(
+                this,
+                MenuCategoryRow(
+                    "AI 视频工坊",
+                    "文本模型自动生成短视频 · 播放与保存",
                 ) {
-                    openSection(section)
-                }
-                categoryRows[section] = entry
-                addView(entry)
-            }
+                    VideoStudioManagerDialog.show(
+                        context = activity,
+                        store = runtime.memoryRuntime.videoStudioStore,
+                        outputDir = VideoGalleryExporter.managedOutputDir(activity),
+                        palette = palette,
+                        elderCare = runtime.elderCare,
+                        assetRepository = runtime.memoryRuntime.videoAssetRepository,
+                        cloudConfigProvider = {
+                            val loaded = runCatching { runtime.config.load() }.getOrNull()
+                            val key = loaded?.apiKey?.trim().orEmpty()
+                            val url = loaded?.baseUrl?.trim().orEmpty()
+                            if (loaded != null && key.isNotEmpty() && url.isNotEmpty()) {
+                                org.mobileagent.v2.app.video.VideoCloudEndpointConfig(baseUrl = url, apiKey = key)
+                            } else null
+                        },
+                        onImportAssets = onImportVideoAssets,
+                        videoCloudConfigProvider = {
+                            val loaded = runCatching { runtime.config.load() }.getOrNull()
+                            loaded?.let {
+                                org.mobileagent.v2.app.video.VideoCloudProviderConfig.fromSettings(
+                                    presetRaw = it.videoCloudPreset,
+                                    baseUrl = it.videoCloudBaseUrl,
+                                    model = it.videoCloudModel,
+                                    mainApiKey = it.apiKey,
+                                    videoApiKey = it.videoCloudApiKey,
+                                    reuseMainApiKey = it.videoCloudReuseMainKey,
+                                )
+                            }
+                        },
+                        settingsProvider = {
+                            val loaded = runCatching { runtime.config.load() }.getOrNull()
+                            loaded?.let {
+                                org.mobileagent.v2.app.video.VideoStudioCloudSettings(
+                                    preset = org.mobileagent.v2.app.video.CloudVideoPreset.parse(it.videoCloudPreset),
+                                    baseUrl = it.videoCloudBaseUrl,
+                                    model = it.videoCloudModel,
+                                    reuseMainApiKey = it.videoCloudReuseMainKey,
+                                    hasDedicatedKey = !it.videoCloudApiKey.isNullOrBlank(),
+                                    hasMainApiKey = !it.apiKey.isNullOrBlank(),
+                                    defaultLook = it.videoDefaultLook,
+                                    defaultOverlayFx = it.videoDefaultOverlayFx,
+                                )
+                            }
+                        },
+                        defaultLook = runCatching { runtime.config.load() }.getOrNull()?.videoDefaultLook,
+                        defaultOverlayFx = runCatching { runtime.config.load() }.getOrNull()?.videoDefaultOverlayFx,
+                        onSavePreferences = { look, overlayFx, onDone ->
+                            val current = runCatching { runtime.config.load() }.getOrNull()
+                            if (current == null) onDone(false, "读取设置失败，请稍后再试") else panelData.saveVideoCloudConfigAsync(
+                                preset = current.videoCloudPreset, baseUrl = current.videoCloudBaseUrl, model = current.videoCloudModel,
+                                newApiKey = null, clearApiKey = false, reuseMainApiKey = current.videoCloudReuseMainKey,
+                                defaultLook = look, defaultOverlayFx = overlayFx,
+                            ) { r -> r.fold({ onDone(true, "偏好已保存。") }, { onDone(false, "保存失败：${it.message ?: "请稍后再试"}") }) }
+                        },
+                        onSaveVideoCloudConfig = { request, onDone ->
+                            panelData.saveVideoCloudConfigAsync(
+                                preset = request.preset.wireName, baseUrl = request.baseUrl, model = request.model,
+                                newApiKey = request.apiKeyInput, clearApiKey = request.clearKey, reuseMainApiKey = request.reuseMainApiKey,
+                                defaultLook = request.defaultLook, defaultOverlayFx = request.defaultOverlayFx,
+                            ) { r -> r.fold({ onDone(true, "云端视频设置已保存并加密保存在本机。") }, { onDone(false, "保存失败：${it.message ?: "请检查填写内容"}") }) }
+                        },
+                        neuralTtsStatusProvider = ::describeNeuralTtsStatus,
+                        onOpenNeuralTtsManager = ::showNeuralTtsPackDialog,
+                        onCreateFromPrompt = onCreateVideoFromPrompt,
+                    )
+                },
+            )
+            addMenuItem(this, updateRow)
         }
-        addView(menuCard, cardLayout())
+        addView(dailyCard, cardLayout())
 
-        val updateCard = card("应用更新", showTitle = false).apply {
-            updateRow = updateCategoryRow("应用更新", "", ::checkOtaUpdate)
-            webSearchConfigRow = updateCategoryRow("联网搜索引擎", "", ::showWebSearchConfigDialog)
-            abelWorkTunnelRow = updateCategoryRow(AbelWorkTunnelCopy.ENTRY_TITLE, AbelWorkTunnelCopy.UNPAIRED_SUMMARY, ::showAbelWorkTunnelDialog)
-            otaSourceRow = updateCategoryRow("应用更新源", "", ::showOtaSourceDialog)
-            uploadDiagnosticsRow = updateCategoryRow("上传诊断日志", "", ::confirmDiagnosticsUpload)
-            marsOpsConfigRow = updateCategoryRow("Mars Ops 后台配置", "", ::showMarsOpsConfig)
-            auditedNodeConfigRow = updateCategoryRow("远程受审工作站", "", ::showAuditedNodeConfig)
-            developerOnlyHomeItems.clear()
-            val developerRows = setOf(otaSourceRow, uploadDiagnosticsRow, marsOpsConfigRow, auditedNodeConfigRow)
-            listOf(
-                updateRow,
-                webSearchConfigRow,
-                abelWorkTunnelRow,
-                otaSourceRow,
-                uploadDiagnosticsRow,
-                marsOpsConfigRow,
-                auditedNodeConfigRow,
-            ).forEachIndexed { index, settingRow ->
-                val divider = if (index > 0) dividerView().also { addView(it, LinearLayout.LayoutParams(-1, activity.dp(1))) } else null
-                addView(settingRow)
-                if (settingRow in developerRows) developerOnlyHomeItems.add(settingRow to divider)
-            }
-            updateMarsOpsRows()
-        }
-        addView(updateCard, cardLayout())
-
-        val careCard = card("体验模式", showTitle = false).apply {
-            addView(row("开启关怀模式") {
+        val lookCard = card("外观与语音").apply {
+            addMenuItem(this, categoryRow(MarsSettingsSection.VOICE_PERSONA))
+            addMenuItem(this, categoryRow(MarsSettingsSection.APPEARANCE_ISLAND))
+            addMenuItem(this, row("开启关怀模式") {
                 val builder = MarsLegacyPanelStyler.dialogBuilder(activity, palette)
                     .setTitle("开启关怀模式")
                     .setMessage("主页将显示大字和语音快捷操作。标准模式的语音和交流设置会保留。")
@@ -889,845 +803,52 @@ internal class SettingsPanelSection(
                 showSettingsConfirmation(builder)
             })
         }
-        addView(careCard, cardLayout())
-    }
+        addView(lookCard, cardLayout())
 
-    private fun updateMarsOpsRows() {
-        val developerMode = isDeveloperModeEnabled()
-        val devVis = if (developerMode) View.VISIBLE else View.GONE
-        developerOnlyHomeItems.forEach { (settingRow, divider) ->
-            settingRow.visibility = devVis
-            divider?.visibility = devVis
-        }
-        if (::updateRow.isInitialized) updateRow.setRowEnabled(ready && !otaInProgress)
-        if (::otaSourceRow.isInitialized) {
-            otaSourceRow.setRowEnabled(ready && !otaInProgress)
-            val sourceSummary = when {
-                !ready -> "读取配置中…"
-                cloud.otaSource == EncryptedConfigStore.OtaUpdateSource.GITHUB -> {
-                    val tokenTag = if (!cloud.githubOtaToken.isNullOrBlank()) "PAT 已配置" else "公开源 · 免令牌"
-                    "GitHub · ${cloud.githubOtaRepo} ($tokenTag)"
-                }
-                else -> "本地 Mars Ops"
+        val safetyCard = card("安全与连接").apply {
+            addMenuItem(this, categoryRow(MarsSettingsSection.MODEL_ORCHESTRATION))
+            addMenuItem(this, categoryRow(MarsSettingsSection.SECURITY_STORAGE))
+            addMenuItem(this, abelWorkTunnelRow)
+            addMenuItem(this, categoryRow(MarsSettingsSection.DEVELOPER_DIAGNOSTICS))
+            developerOnlyHomeItems.clear()
+            // Mars Ops & legacy HTTPS audited host are now unified inside the Abel Work dialog.
+            listOf(otaSourceRow, uploadDiagnosticsRow).forEach { settingRow ->
+                val divider = dividerView().also { addView(it, LinearLayout.LayoutParams(-1, activity.dp(1))) }
+                addView(settingRow)
+                developerOnlyHomeItems.add(settingRow to divider)
             }
-            otaSourceRow.setSummary(sourceSummary)
+            updateMarsOpsRows()
         }
-        if (::updateRow.isInitialized) {
-            updateRow.setSummary(
-                OtaUiPolicy.homeSummary(
-                    flavor = BuildConfig.FLAVOR,
-                    channel = BuildConfig.BUILD_TYPE,
-                    versionName = BuildConfig.VERSION_NAME,
-                    versionCode = BuildConfig.VERSION_CODE,
-                    developerMode = developerMode,
-                    inProgress = otaInProgress,
-                ),
-            )
-        }
-        if (::uploadDiagnosticsRow.isInitialized) {
-            uploadDiagnosticsRow.setRowEnabled(ready && !diagnosticsInProgress)
-        }
-        if (::marsOpsConfigRow.isInitialized) marsOpsConfigRow.setRowEnabled(ready)
-        val hasToken = !cloud.marsOpsToken.isNullOrBlank()
-        if (::uploadDiagnosticsRow.isInitialized) {
-            uploadDiagnosticsRow.setSummary(when {
-                !ready -> "读取配置中…"
-                diagnosticsInProgress -> "上传中…"
-                hasToken -> "上传到 Mars Ops"
-                else -> "未配置 Ops 令牌"
-            })
-        }
-        val address = Uri.parse(cloud.marsOpsBaseUrl).encodedAuthority.orEmpty()
-        val tokenStatus = if (hasToken) "令牌已配置" else "无令牌"
-        val autoLabel = if (cloud.marsOpsAutoUpload && hasToken) " · 自动上报开" else ""
-        if (::marsOpsConfigRow.isInitialized) {
-            marsOpsConfigRow.setSummary(if (ready) "$address · $tokenStatus$autoLabel" else "读取配置中…")
-        }
-        if (::webSearchConfigRow.isInitialized) {
-            webSearchConfigRow.setRowEnabled(ready)
-            val provider = cloud.webSearchProvider.trim().lowercase()
-            val searchSummary = when {
-                !ready -> "读取配置中…"
-                provider.isEmpty() -> "内置免 Key（VPN 兼容）"
-                !cloud.webSearchApiKey.isNullOrBlank() -> "${provider.uppercase()} · Key 已配置"
-                cloud.webSearchBaseUrl.isNotBlank() -> "${provider.uppercase()} · 自定义端点"
-                else -> "${provider.uppercase()} · 未填 Key（走内置）"
-            }
-            webSearchConfigRow.setSummary(searchSummary)
-        }
-        if (::abelWorkTunnelRow.isInitialized) {
-            refreshAbelWorkTunnelSummary()
-        }
+        addView(safetyCard, cardLayout())
     }
 
-    private fun showAbelWorkTunnelDialog() {
-        if (!canShowMarsOpsUi()) return
-        val openDialog = onOpenAbelWorkTunnelDialog
-        if (openDialog != null) {
-            openDialog.invoke()
-            return
-        }
-        val controller = ensureAbelWorkTunnelController()
-        AbelWorkTunnelDialog(activity, controller, palette, isDeveloperModeEnabled()).show()
+    private fun managedPhoneSummary(): String {
+        if (runtime.elderCare) return ManagedPhoneCopy.ELDER_CARE_LOCK_SUMMARY
+        val config = ManagedPhonePrefsStore.load(activity)
+        return ManagedPhoneCopy.plainTierSummary(config.tier, config.expiresAtMs, System.currentTimeMillis())
     }
 
-    private fun ensureAbelWorkTunnelController(): AbelWorkTunnelController {
-        abelWorkTunnelController?.let { return it }
-        val provider = abelWorkTunnelControllerProvider
-        val created = if (provider != null) {
-            provider.invoke()
-        } else {
-            AbelWorkTunnelController.forApp(
-                context = activity.applicationContext,
-                developerMode = ::isDeveloperModeEnabled,
-                dispatch = { block -> mainHandler.post(block) },
-            )
-        }
-        val listener: (AbelWorkTunnelUiState) -> Unit = { state ->
-            if (!activity.isDestroyed && !activity.isFinishing) {
-                applyAbelWorkTunnelSummary(state)
-            }
-        }
-        created.addListener(listener)
-        abelWorkTunnelListener = listener
-        abelWorkTunnelController = created
-        return created
+    internal fun openModelSetup() {
+        layout = layout.copy(apiCredentialsExpanded = true)
+        renderFolds()
+        openSection(MarsSettingsSection.MODEL_ORCHESTRATION)
     }
 
-    private fun applyAbelWorkTunnelSummary(state: AbelWorkTunnelUiState? = null) {
-        if (!::abelWorkTunnelRow.isInitialized) return
-        val resolved = state ?: abelWorkTunnelController?.state ?: sharedAbelWorkTunnelState ?: return
-        abelWorkTunnelRow.setSummary(AbelWorkTunnelCopy.entrySummary(resolved.pairedHosts, isDeveloperModeEnabled()))
+    private fun openManagedPhoneSettings() {
+        refreshManagedPhoneRow()
+        if (runtime.elderCare) return
+        val open = openManagedPhoneDialog ?: return
+        open()
+        refreshManagedPhoneRow()
+    }
+
+    internal fun refreshManagedPhoneRow() {
+        val row = managedPhoneRow ?: return
+        row.setSummary(managedPhoneSummary())
+        row.setRowEnabled(!runtime.elderCare)
     }
 
     /** MainActivity pushes shared-controller snapshots here so the settings row stays in sync. */
-    fun applySharedAbelWorkTunnelState(state: AbelWorkTunnelUiState) {
-        sharedAbelWorkTunnelState = state
-        if (::abelWorkTunnelRow.isInitialized) {
-            applyAbelWorkTunnelSummary(state)
-        }
-    }
-
-    private fun refreshAbelWorkTunnelSummary(rescan: Boolean = false) {
-        if (!::abelWorkTunnelRow.isInitialized) return
-        val controller = if (abelWorkTunnelControllerProvider != null) {
-            abelWorkTunnelController
-        } else {
-            ensureAbelWorkTunnelController()
-        }
-        if (controller == null) {
-            val shared = sharedAbelWorkTunnelState
-            if (shared != null) {
-                applyAbelWorkTunnelSummary(shared)
-            } else {
-                abelWorkTunnelRow.setSummary(AbelWorkTunnelCopy.entrySummary(emptyList(), isDeveloperModeEnabled()))
-            }
-            return
-        }
-        applyAbelWorkTunnelSummary(controller.state)
-        if (rescan) controller.refresh()
-    }
-
-    private fun releaseAbelWorkTunnel() {
-        val controller = abelWorkTunnelController ?: return
-        abelWorkTunnelListener?.let(controller::removeListener)
-        abelWorkTunnelListener = null
-        abelWorkTunnelController = null
-        if (abelWorkTunnelControllerProvider == null) {
-            controller.close()
-        }
-    }
-
-    private fun showWebSearchConfigDialog() {
-        if (!canShowMarsOpsUi() || !ready) return
-        val content = marsOpsDialogContent()
-        val providers = listOf("" to "内置免 Key（Bing/DDG/维基）", "tavily" to "Tavily Search API", "brave" to "Brave Search API", "serper" to "Serper Google API", "searxng" to "自建 SearXNG")
-        var selectedIdx = providers.indexOfFirst { it.first == cloud.webSearchProvider.trim().lowercase() }.coerceAtLeast(0)
-        val providerSelector = MarsSegmentedControlView(activity).apply {
-            setOptions(listOf("内置", "Tavily", "Brave", "Serper", "SearXNG"), selectedIdx) { idx ->
-                selectedIdx = idx
-            }
-        }
-        content.addView(text("选择搜索引擎（留空 Key 将自动使用内置免 Key 多源检索）", 12f, Role.HINT), spaced(2))
-        content.addView(providerSelector, spaced(6))
-        val customUrl = field(content, "自定义 Endpoint URL（SearXNG/中转可选）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
-            setText(cloud.webSearchBaseUrl)
-            hint = "https://search.example.com/search"
-        }
-        val hasKey = !cloud.webSearchApiKey.isNullOrBlank()
-        val searchKey = field(content, "Search API Key（可选）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
-            transformationMethod = PasswordTransformationMethod.getInstance()
-            hint = if (hasKey) "已配置，留空保持不变" else "输入 Tavily / Brave / Serper API Key"
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            isSaveEnabled = false
-        }
-        val builder = marsOpsDialog("联网搜索引擎配置")
-            .setView(content)
-            .setPositiveButton("保存", null)
-            .setNegativeButton("取消", null)
-        if (hasKey) builder.setNeutralButton("清除 Key", null)
-        val dialog = showMarsOpsDialog(builder, onDismiss = { searchKey.text.clear() })
-        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        val clear = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-        val cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
-        fun setSaving(saving: Boolean) {
-            listOfNotNull(save, clear, cancel, customUrl, searchKey).forEach { it.isEnabled = !saving }
-            dialog.setCancelable(!saving)
-        }
-        fun persist(clearKey: Boolean) {
-            val chosenProvider = if (clearKey) "" else providers[selectedIdx].first
-            val rawUrl = customUrl.text.toString().trim()
-            if (rawUrl.isNotEmpty()) {
-                try {
-                    EncryptedConfigStore.normalizeMarsOpsBaseUrl(rawUrl)
-                } catch (_: IllegalArgumentException) {
-                    customUrl.error = "请输入有效的 HTTPS 地址，或允许的局域网/回环地址"
-                    return
-                }
-            }
-            val enteredKey = if (clearKey) null else searchKey.text.toString().trim().ifEmpty { null }
-            if (enteredKey?.any(Char::isISOControl) == true) {
-                searchKey.error = "API Key 不能包含控制字符"
-                return
-            }
-            setSaving(true)
-            panelData.saveWebSearchConfigAsync(chosenProvider, rawUrl, enteredKey, clearApiKey = clearKey) { result ->
-                if (!canShowMarsOpsUi()) return@saveWebSearchConfigAsync
-                result.onSuccess { saved ->
-                    cloud = saved
-                    updateMarsOpsRows()
-                    onCloudConfigChanged(saved)
-                    if (dialog.isShowing) dialog.dismiss()
-                    marsOpsToast(if (clearKey) "已恢复内置免 Key 联网搜索" else "联网搜索配置已保存")
-                }.onFailure {
-                    if (dialog.isShowing) {
-                        setSaving(false)
-                        marsOpsToast("保存联网搜索配置失败，请检查输入")
-                    }
-                }
-            }
-        }
-        save.setOnClickListener { persist(clearKey = false) }
-        clear?.setOnClickListener { persist(clearKey = true) }
-    }
-
-    private fun showMarsOpsConfig() {
-        if (!canShowMarsOpsUi() || !ready) return
-        val content = marsOpsDialogContent()
-        val address = field(content, "服务地址", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
-            setText(cloud.marsOpsBaseUrl)
-        }
-        val hasToken = !cloud.marsOpsToken.isNullOrBlank()
-        val token = field(content, "访问令牌", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
-            transformationMethod = PasswordTransformationMethod.getInstance()
-            hint = if (hasToken) "已配置，留空保持不变" else "粘贴 X-Mars-Ops-Token"
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            isSaveEnabled = false
-        }
-        val autoUploadCheck = CheckBox(activity).apply {
-            text = "任务失败或语音异常时自动上报脱敏诊断（15 分钟节流）"
-            isChecked = cloud.marsOpsAutoUpload
-            MarsLegacyPanelStyler.mark(this, Role.SECONDARY_TEXT)
-        }
-        content.addView(autoUploadCheck, spaced(8))
-        val builder = marsOpsDialog("Mars Ops 后台配置")
-            .setView(content)
-            .setPositiveButton("保存", null)
-            .setNegativeButton("取消", null)
-        if (hasToken) builder.setNeutralButton("清空令牌", null)
-        val dialog = showMarsOpsDialog(builder, onDismiss = { token.text.clear() })
-        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        val clear = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-        val cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
-        fun setSaving(saving: Boolean) {
-            listOfNotNull(save, clear, cancel, address, token, autoUploadCheck).forEach { it.isEnabled = !saving }
-            dialog.setCancelable(!saving)
-        }
-        fun persist(clearToken: Boolean) {
-            val normalized = try {
-                EncryptedConfigStore.normalizeMarsOpsBaseUrl(address.text.toString().trim())
-            } catch (_: IllegalArgumentException) {
-                address.error = "请输入有效的 HTTPS 地址，或使用允许的局域网/回环 HTTP 地址"
-                return
-            }
-            val enteredToken = if (clearToken) null else token.text.toString().trim().ifEmpty { null }
-            if (enteredToken?.any(Char::isISOControl) == true) {
-                token.error = "令牌不能包含控制字符"
-                return
-            }
-            setSaving(true)
-            val autoEnabled = if (clearToken) false else autoUploadCheck.isChecked
-            panelData.saveMarsOpsConfigAsync(normalized, enteredToken, clearToken, autoUpload = autoEnabled) { result ->
-                if (!canShowMarsOpsUi()) return@saveMarsOpsConfigAsync
-                result.onSuccess { saved ->
-                    cloud = saved
-                    updateMarsOpsRows()
-                    onCloudConfigChanged(saved)
-                    if (dialog.isShowing) dialog.dismiss()
-                    marsOpsToast(if (clearToken) "Mars Ops 令牌已清空" else "Mars Ops 配置已保存")
-                }.onFailure {
-                    if (dialog.isShowing) {
-                        setSaving(false)
-                        marsOpsToast("保存 Mars Ops 配置失败，请重试")
-                    }
-                }
-            }
-        }
-        save.setOnClickListener { persist(clearToken = false) }
-        clear?.setOnClickListener { persist(clearToken = true) }
-    }
-
-    internal fun showAuditedNodeConfig() {
-        if (!canShowMarsOpsUi()) return
-        if (!ready) {
-            marsOpsToast("正在读取工作站设置，请稍后重试")
-            return
-        }
-        val content = marsOpsDialogContent()
-        val enabled = CheckBox(activity).apply {
-            text = "启用远端工作站"
-            isChecked = cloud.auditedNodeEnabled
-            minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            MarsLegacyPanelStyler.mark(this, Role.PRIMARY_TEXT)
-        }
-        content.addView(enabled)
-        val fullAccess = CheckBox(activity).apply {
-            text = "对话中的只读查询免确认"
-            isChecked = cloud.remoteNodeFullAccessEnabled
-            minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            MarsLegacyPanelStyler.mark(this, Role.PRIMARY_TEXT)
-        }
-        content.addView(fullAccess)
-        content.addView(text("仅限对话中允许的只读查询，重启后仍有效。快捷指令和 /remote 每次都要预览确认。", 13f, Role.SECONDARY_TEXT))
-        val nodeId = field(content, "节点 ID", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS).apply {
-            setText(cloud.auditedNodeId)
-            hint = RemoteNodeConnectionConfig.DEFAULT_NODE_ID
-        }
-        val address = field(content, "节点地址", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
-            transformationMethod = PasswordTransformationMethod.getInstance()
-            hint = if (cloud.auditedNodeEndpointUrl.isBlank()) "请输入地址" else "留空沿用当前地址"
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            isSaveEnabled = false
-        }
-        val token = field(content, "连接密钥", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
-            transformationMethod = PasswordTransformationMethod.getInstance()
-            hint = if (cloud.auditedNodeBearerToken.isNullOrBlank()) "请输入工作站提供的密钥" else "已配置，留空保持不变"
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            isSaveEnabled = false
-        }
-        val status = text("", 13f, Role.SECONDARY_TEXT).apply {
-            minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        content.addView(status, spaced(8))
-        val builder = marsOpsDialog("远端工作站")
-            .setView(ScrollView(activity).apply { addView(content) })
-            .setPositiveButton("保存", null)
-            .setNeutralButton("测试连接", null)
-            .setNegativeButton("取消", null)
-        val dialog = showMarsOpsDialog(builder, onDismiss = { token.text.clear(); address.text.clear() })
-        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        val test = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-        val cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
-        fun candidate(): EncryptedConfigStore.CloudSettings? {
-            val enteredToken = token.text.toString().trim().ifEmpty { cloud.auditedNodeBearerToken }
-            val candidate = cloud.copy(
-                auditedNodeEnabled = enabled.isChecked,
-                remoteNodeFullAccessEnabled = fullAccess.isChecked,
-                auditedNodeId = nodeId.text.toString().trim(),
-                auditedNodeEndpointUrl = address.text.toString().trim().ifEmpty { cloud.auditedNodeEndpointUrl },
-                auditedNodeBearerToken = enteredToken,
-            )
-            try {
-                ProjectExecutionTarget.RemoteMarsNode(candidate.auditedNodeId, candidate.auditedNodeEndpointUrl)
-            } catch (_: IllegalArgumentException) {
-                address.error = "请检查节点 ID 和地址，非本机地址须使用 HTTPS"
-                return null
-            }
-            if (candidate.auditedNodeEnabled && candidate.auditedNodeBearerToken.isNullOrBlank()) {
-                token.error = "启用远端节点时必须填写 连接密钥"
-                return null
-            }
-            if (candidate.auditedNodeBearerToken?.any(Char::isISOControl) == true) {
-                token.error = "密钥不能包含控制字符"
-                return null
-            }
-            return candidate
-        }
-        save.setOnClickListener {
-            val candidate = candidate() ?: return@setOnClickListener
-            listOf(save, test, cancel, enabled, fullAccess, nodeId, address, token).forEach { it.isEnabled = false }
-            runtime.runIo {
-                val result = runCatching { runtime.config.saveAuditedNodeConfig(candidate) }
-                mainHandler.post {
-                    if (result.isSuccess) runtime.nodeSettingsChanged()
-                    if (!dialog.isShowing || !canShowMarsOpsUi()) return@post
-                    result.onSuccess { saved ->
-                        cloud = saved
-                        onCloudConfigChanged(saved)
-                        status.text = if (saved.auditedNodeEnabled) "已保存 · 远端节点已启用" else "已保存 · 远端节点已停用"
-                        dialog.dismiss()
-                    }.onFailure {
-                        status.text = "保存失败，请检查节点配置后重试"
-                        listOf(save, test, cancel, enabled, fullAccess, nodeId, address, token).forEach { it.isEnabled = true }
-                    }
-                }
-            }
-        }
-        test.setOnClickListener {
-            val candidate = candidate() ?: return@setOnClickListener
-            val cfg = RemoteNodeConnectionConfig(
-                enabled = candidate.auditedNodeEnabled,
-                endpointUrl = candidate.auditedNodeEndpointUrl,
-                bearerToken = candidate.auditedNodeBearerToken,
-                nodeId = candidate.auditedNodeId,
-            )
-            val target = cfg.validatedTarget()
-            if (target == null) {
-                status.text = "地址或 连接密钥 无效"
-                return@setOnClickListener
-            }
-            status.text = "正在测试连接…"
-            status.requestRectangleOnScreen(android.graphics.Rect(0, 0, status.width, status.height))
-            test.isEnabled = false
-            runtime.runIo {
-                val result = runCatching {
-                    HttpRemoteMarsNodeTaskClient(cfg).use { client ->
-                        val healthy = client.checkHealth()
-                        val authenticated = healthy && client.checkAuthentication()
-                        healthy to authenticated
-                    }
-                }
-                mainHandler.post {
-                    if (!dialog.isShowing || !canShowMarsOpsUi()) return@post
-                    status.text = result.fold(
-                        onSuccess = { (healthy, authenticated) -> when {
-                            !healthy -> "无法连接，请检查地址和网络"
-                            !authenticated -> "节点可达，请检查连接密钥"
-                            else -> "连接正常，验证通过"
-                        } },
-                        onFailure = { "网络错误：无法连接到受审节点" },
-                    )
-                    test.isEnabled = true
-                }
-            }
-        }
-    }
-
-    private fun confirmDiagnosticsUpload() {
-        if (!canShowMarsOpsUi() || !ready || diagnosticsInProgress) return
-        if (cloud.marsOpsToken.isNullOrBlank()) {
-            showMarsOpsDialog(marsOpsDialog("请先配置访问令牌")
-                .setMessage("上传诊断日志需要 Mars Ops 令牌。")
-                .setPositiveButton("前往配置") { _, _ -> showMarsOpsConfig() }
-                .setNegativeButton("取消", null))
-            return
-        }
-        val content = marsOpsDialogContent()
-        val note = field(content, "问题描述备注（可选）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE).apply {
-            setSingleLine(false)
-            maxLines = 4
-        }
-        showMarsOpsDialog(marsOpsDialog("上传诊断日志")
-            .setMessage("将最近的会话、步骤、转换记录和诊断日志发送到当前配置的 Mars Ops。")
-            .setView(content)
-            .setPositiveButton("确认上传") { _, _ -> uploadDiagnostics(note.text.toString().trim().ifEmpty { null }) }
-            .setNegativeButton("取消", null))
-    }
-
-    private fun uploadDiagnostics(userNote: String?) {
-        if (!canShowMarsOpsUi() || diagnosticsInProgress) return
-        diagnosticsInProgress = true
-        updateMarsOpsRows()
-        val waiting = showMarsOpsDialog(marsOpsDialog("上传诊断日志")
-            .setMessage("正在上传诊断日志…")
-            .setCancelable(false))
-        panelData.uploadDiagnosticsAsync(userNote) { outcome ->
-            if (!canShowMarsOpsUi()) return@uploadDiagnosticsAsync
-            diagnosticsInProgress = false
-            updateMarsOpsRows()
-            if (!waiting.isShowing) return@uploadDiagnosticsAsync
-            waiting.dismiss()
-            val result = outcome.getOrNull()
-            val builder = when (result) {
-                is MarsOpsDiagnosticsUploader.Result.Success -> marsOpsDialog("诊断报告已上传")
-                    .setMessage("报告 #${result.reportId}\n会话 ${result.sessionCount} · 步骤 ${result.stepCount}\n" +
-                        "转换 ${result.transitionCount} · 日志 ${result.diagLineCount}")
-                is MarsOpsDiagnosticsUploader.Result.Failure -> marsOpsDialog("诊断上传失败").setMessage(result.message)
-                null -> marsOpsDialog("诊断上传失败").setMessage("无法读取本机诊断配置，请重试。")
-            }
-            if (result is MarsOpsDiagnosticsUploader.Result.Failure && result.kind in DIAGNOSTIC_CONFIG_ERRORS) {
-                builder.setNeutralButton("前往配置") { _, _ -> showMarsOpsConfig() }
-            }
-            showMarsOpsDialog(builder.setPositiveButton("知道了", null))
-        }
-    }
-
-    private fun checkOtaUpdate() {
-        if (!canShowMarsOpsUi() || !ready || otaInProgress) return
-        otaInProgress = true
-        updateMarsOpsRows()
-        val waiting = showMarsOpsDialog(marsOpsDialog("应用更新")
-            .setMessage("正在检查更新…")
-            .setCancelable(false))
-        panelData.checkOtaUpdateAsync { outcome ->
-            if (!canShowMarsOpsUi()) return@checkOtaUpdateAsync
-            otaInProgress = false
-            updateMarsOpsRows()
-            if (!waiting.isShowing) return@checkOtaUpdateAsync
-            waiting.dismiss()
-            showOtaCheckResult(outcome.getOrNull())
-        }
-    }
-
-    private fun showOtaCheckResult(result: MarsOpsOtaClient.CheckResult?) {
-        val developerMode = isDeveloperModeEnabled()
-        val builder = when (result) {
-            is MarsOpsOtaClient.CheckResult.UpdateAvailable -> {
-                val release = result.release
-                val message = buildString {
-                    if (developerMode) {
-                        append("当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n")
-                        append("当前版本：${BuildConfig.VERSION_NAME}（version_code ${BuildConfig.VERSION_CODE}）\n")
-                        append("可用版本：${release.versionName}（version_code ${release.versionCode}）\n")
-                    } else {
-                        append("当前版本：v${BuildConfig.VERSION_NAME}\n")
-                        append("最新版本：v${release.versionName}\n")
-                    }
-                    append("APK 大小 ${formatApkSize(release.sizeBytes)} MB\n\n")
-                    append(release.changelog.ifBlank { "本版本暂无更新日志。" })
-                    if (result.isVersionCodeDowngrade) append("\n\n此版本号低于当前版本，Android 可能拒绝覆盖安装。")
-                }
-                marsOpsDialog("发现应用更新").setMessage(message)
-                    .setPositiveButton("立即下载并安装") { _, _ -> downloadOtaRelease(release) }
-                    .setNegativeButton("稍后", null)
-            }
-            is MarsOpsOtaClient.CheckResult.UpToDate -> marsOpsDialog("当前已是最新版本")
-                .setMessage(
-                    if (developerMode) {
-                        "当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n" +
-                            "版本 ${BuildConfig.VERSION_NAME}（version_code ${BuildConfig.VERSION_CODE}）\n" +
-                            "本机 APK SHA-256 ${result.localSha256.take(12)}"
-                    } else {
-                        "当前已是最新版本（v${BuildConfig.VERSION_NAME}）。"
-                    },
-                )
-                .setPositiveButton("知道了", null)
-            MarsOpsOtaClient.CheckResult.NoRelease -> {
-                val noReleaseBody = OtaUiPolicy.noReleaseMessage(
-                    flavor = BuildConfig.FLAVOR,
-                    channel = BuildConfig.BUILD_TYPE,
-                    source = cloud.otaSource,
-                    repo = cloud.githubOtaRepo,
-                    tag = GithubOtaClient.releaseTagFor(BuildConfig.OTA_FLAVOR_TAG, BuildConfig.BUILD_TYPE),
-                    developerMode = developerMode,
-                )
-                val msg = if (developerMode) {
-                    "当前通道：${BuildConfig.FLAVOR} / ${BuildConfig.BUILD_TYPE}\n$noReleaseBody"
-                } else {
-                    noReleaseBody
-                }
-                val dialogBuilder = marsOpsDialog("暂无可用更新").setMessage(msg)
-                if (developerMode) {
-                    dialogBuilder.setPositiveButton("配置更新源") { _, _ -> showOtaSourceDialog() }
-                        .setNegativeButton("关闭", null)
-                } else {
-                    dialogBuilder.setPositiveButton("关闭", null)
-                }
-            }
-            is MarsOpsOtaClient.CheckResult.Failure, null -> {
-                val msg = if (result is MarsOpsOtaClient.CheckResult.Failure) {
-                    otaFailureMessage(result.kind, result.httpStatus)
-                } else {
-                    "检查更新暂时失败，请稍后重试。"
-                }
-                val dialogBuilder = marsOpsDialog("检查更新失败")
-                    .setMessage(msg)
-                    .setPositiveButton("重试") { _, _ -> checkOtaUpdate() }
-                if (developerMode) {
-                    dialogBuilder.setNegativeButton("配置更新源") { _, _ -> showOtaSourceDialog() }
-                } else {
-                    dialogBuilder.setNegativeButton("关闭", null)
-                }
-            }
-        }
-        showMarsOpsDialog(builder.withOtaBrowser())
-    }
-
-    private fun downloadOtaRelease(release: MarsOpsOtaClient.OtaRelease) {
-        if (!canShowMarsOpsUi() || otaInProgress) return
-        otaInProgress = true
-        updateMarsOpsRows()
-        val cancelled = AtomicBoolean(false)
-        val content = marsOpsDialogContent()
-        val status = text("正在下载 0%（0.0 / ${formatApkSize(release.sizeBytes)} MB）", 14f, Role.SECONDARY_TEXT)
-        val progress = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-        content.addView(status)
-        content.addView(progress, spaced(8))
-        val waiting = showMarsOpsDialog(
-            marsOpsDialog("下载应用更新").setView(content).setNegativeButton("取消下载", null),
-            onDismiss = { cancelled.set(true) },
-        )
-        waiting.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-            cancelled.set(true)
-            waiting.dismiss()
-            marsOpsToast("已请求取消下载")
-        }
-        panelData.downloadOtaReleaseAsync(release, cancelled::get, { downloaded, total ->
-            if (canShowMarsOpsUi() && waiting.isShowing && !cancelled.get()) {
-                val percent = (downloaded * 100 / total).toInt()
-                progress.progress = percent
-                status.text = "正在下载 $percent%（${formatApkSize(downloaded)} / ${formatApkSize(total)} MB）"
-            }
-        }) { outcome ->
-            if (!canShowMarsOpsUi()) return@downloadOtaReleaseAsync
-            otaInProgress = false
-            updateMarsOpsRows()
-            if (cancelled.get() || !waiting.isShowing) return@downloadOtaReleaseAsync
-            waiting.dismiss()
-            when (val result = outcome.getOrNull()) {
-                is MarsOpsOtaClient.DownloadResult.Success -> launchOtaInstaller(result.file)
-                is MarsOpsOtaClient.DownloadResult.Failure -> {
-                    if (result.kind != MarsOpsOtaClient.ErrorKind.CANCELLED) {
-                        showOtaInstallError("下载更新失败", otaFailureMessage(result.kind, result.httpStatus))
-                    }
-                }
-                null -> showOtaInstallError("下载更新失败", "无法读取 Mars Ops 配置或准备 OTA 缓存。")
-            }
-        }
-    }
-
-    private fun launchOtaInstaller(apk: File) {
-        if (!canShowMarsOpsUi()) return
-        if (runtime.mode1ExecutionActive()) {
-            deferredOtaApk = apk
-            marsOpsToast("更新已下载。控机任务结束后会提示继续安装。")
-            mainHandler.postDelayed(deferredOtaInstallCheck, DEFERRED_OTA_CHECK_INTERVAL_MS)
-            return
-        }
-        when (val result = MarsOtaApkInstaller.launchInstall(activity, apk)) {
-            MarsOtaApkInstaller.InstallLaunchResult.Launched -> marsOpsToast(
-                OtaUiPolicy.installLaunchedMessage(BuildConfig.FLAVOR, BuildConfig.BUILD_TYPE),
-            )
-            is MarsOtaApkInstaller.InstallLaunchResult.PermissionRequired -> {
-                var openedSettings = false
-                val dialog = showMarsOpsDialog(
-                    marsOpsDialog("允许安装未知应用")
-                        .setMessage(OtaUiPolicy.installPermissionMessage())
-                        .setPositiveButton("前往授权", null)
-                        .setNegativeButton("取消", null)
-                        .withOtaBrowser(),
-                    onResume = { resumedDialog ->
-                        if (openedSettings && MarsOtaApkInstaller.canInstallPackages(activity)) {
-                            resumedDialog.dismiss()
-                            launchOtaInstaller(apk)
-                        }
-                    },
-                )
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                    openedSettings = openMarsOpsIntent(result.settingsIntent, "无法打开系统安装授权设置")
-                }
-            }
-            is MarsOtaApkInstaller.InstallLaunchResult.InvalidApkPath -> showOtaInstallError("无法安装更新", result.message)
-            is MarsOtaApkInstaller.InstallLaunchResult.NoInstallerAvailable -> showOtaInstallError("无法安装更新", result.message)
-        }
-    }
-
-    private val deferredOtaInstallCheck = object : Runnable {
-        override fun run() {
-            if (deferredOtaApk == null || !canShowMarsOpsUi()) return
-            if (runtime.mode1ExecutionActive()) {
-                mainHandler.postDelayed(this, DEFERRED_OTA_CHECK_INTERVAL_MS)
-                return
-            }
-            if (deferredOtaPromptShowing) return
-            val apk = deferredOtaApk ?: return
-            deferredOtaPromptShowing = true
-            showMarsOpsDialog(
-                marsOpsDialog("控机任务已结束")
-                    .setMessage("更新已下载。安装会重启 Abel 并暂时断开无障碍服务。")
-                    .setPositiveButton("继续安装") { _, _ ->
-                        deferredOtaPromptShowing = false
-                        deferredOtaApk = null
-                        launchOtaInstaller(apk)
-                    }
-                    .setNegativeButton("稍后") { _, _ ->
-                        deferredOtaPromptShowing = false
-                        deferredOtaApk = null
-                    }
-                    .setCancelable(false),
-            )
-        }
-    }
-
-    private fun showOtaInstallError(title: String, message: String) {
-        showMarsOpsDialog(marsOpsDialog(title).setMessage(message).setPositiveButton("关闭", null).withOtaBrowser())
-    }
-
-    private fun otaFailureMessage(kind: MarsOpsOtaClient.ErrorKind, status: Int?): String =
-        OtaUiPolicy.checkFailureMessage(
-            source = cloud.otaSource,
-            kind = kind,
-            status = status,
-            githubTokenConfigured = !cloud.githubOtaToken.isNullOrBlank(),
-            developerMode = isDeveloperModeEnabled(),
-        )
-
-    private fun formatApkSize(bytes: Long): String = String.format(Locale.ROOT, "%.1f", bytes / (1024.0 * 1024))
-
-    private fun AlertDialog.Builder.withOtaBrowser(): AlertDialog.Builder =
-        setNeutralButton(if (isDeveloperModeEnabled()) "浏览器打开 OTA 页" else "浏览器打开下载页") { _, _ ->
-            openUpdatePage()
-        }
-
-    private fun openUpdatePage() {
-        if (!canShowMarsOpsUi()) return
-        if (cloud.otaSource == EncryptedConfigStore.OtaUpdateSource.GITHUB) {
-            val slug = GithubOtaClient.normalizeRepoSlug(cloud.githubOtaRepo)
-                ?: EncryptedConfigStore.DEFAULT_GITHUB_OTA_REPO
-            val uri = Uri.parse(OtaUiPolicy.browserReleasesUrl(slug))
-            val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
-            openMarsOpsIntent(intent, "找不到可打开 GitHub Releases 的浏览器")
-            return
-        }
-        val normalized = try {
-            EncryptedConfigStore.normalizeMarsOpsBaseUrl(cloud.marsOpsBaseUrl)
-        } catch (_: IllegalArgumentException) {
-            marsOpsToast("请先配置有效的 Mars Ops 服务地址")
-            return
-        }
-        val uri = Uri.parse("$normalized/ota").buildUpon()
-            .appendQueryParameter("flavor", BuildConfig.FLAVOR)
-            .appendQueryParameter("channel", BuildConfig.BUILD_TYPE)
-            .build()
-        val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
-        openMarsOpsIntent(intent, "找不到可打开更新页面的浏览器")
-    }
-
-    private fun showOtaSourceDialog() {
-        if (!canShowMarsOpsUi() || !ready) return
-        val content = marsOpsDialogContent()
-        val sources = EncryptedConfigStore.OtaUpdateSource.entries
-        var selectedIdx = sources.indexOf(cloud.otaSource).coerceAtLeast(0)
-        val sourceSelector = MarsSegmentedControlView(activity).apply {
-            setOptions(sources.map { it.labelZh }, selectedIdx) { idx ->
-                selectedIdx = idx
-            }
-        }
-        content.addView(text("选择更新下载源（push 代码到 GitHub 后可直接在手机检出新版）", 12f, Role.HINT), spaced(2))
-        content.addView(sourceSelector, spaced(6))
-        val repoInput = field(content, "GitHub 仓库（owner/repo）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
-            setText(cloud.githubOtaRepo)
-            hint = EncryptedConfigStore.DEFAULT_GITHUB_OTA_REPO
-        }
-        val tokenInput = field(
-            content,
-            if (cloud.githubOtaToken.isNullOrBlank()) "GitHub PAT（公开仓库留空；私有仓库填 Contents:Read）" else "新 GitHub Token（留空保持已保存）",
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-        ).apply {
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            isSaveEnabled = false
-        }
-        val buttons = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val save = action("保存", Role.PRIMARY_ACTION) {}
-        val clear = if (!cloud.githubOtaToken.isNullOrBlank()) {
-            action("清空 Token", Role.DANGER_ACTION) {}
-        } else null
-        buttons.addView(save, LinearLayout.LayoutParams(0, -2, 1f))
-        if (clear != null) {
-            buttons.addView(clear, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) })
-        }
-        content.addView(buttons, spaced(8))
-
-        val dialog = showMarsOpsDialog(
-            marsOpsDialog("应用更新源配置")
-                .setView(content)
-                .setNegativeButton("关闭", null),
-        )
-        fun persist(clearToken: Boolean) {
-            val chosenSource = sources.getOrElse(selectedIdx) { EncryptedConfigStore.OtaUpdateSource.GITHUB }
-            val repo = repoInput.text.toString().trim().ifEmpty { EncryptedConfigStore.DEFAULT_GITHUB_OTA_REPO }
-            if (GithubOtaClient.normalizeRepoSlug(repo) == null) {
-                marsOpsToast("GitHub 仓库格式应为 owner/repo")
-                return
-            }
-            val tokenText = tokenInput.text.toString().trim().takeIf { it.isNotEmpty() }
-            save.isEnabled = false
-            clear?.isEnabled = false
-            panelData.saveOtaSourceConfigAsync(chosenSource, repo, tokenText, clearToken) { result ->
-                if (!canShowMarsOpsUi()) return@saveOtaSourceConfigAsync
-                result.onSuccess { saved ->
-                    cloud = saved
-                    updateMarsOpsRows()
-                    onCloudConfigChanged(saved)
-                    if (dialog.isShowing) dialog.dismiss()
-                    marsOpsToast(if (clearToken) "已清除 GitHub Token" else "应用更新源已保存")
-                }.onFailure {
-                    if (dialog.isShowing) {
-                        save.isEnabled = true
-                        clear?.isEnabled = true
-                        marsOpsToast("保存更新源失败，请检查格式")
-                    }
-                }
-            }
-        }
-        save.setOnClickListener { persist(clearToken = false) }
-        clear?.setOnClickListener { persist(clearToken = true) }
-    }
-
-    private fun openMarsOpsIntent(intent: Intent, error: String): Boolean {
-        if (!canShowMarsOpsUi()) return false
-        return try {
-            activity.startActivity(intent)
-            true
-        } catch (_: ActivityNotFoundException) {
-            marsOpsToast(error)
-            false
-        } catch (_: SecurityException) {
-            marsOpsToast(error)
-            false
-        }
-    }
-
-    private fun marsOpsDialog(title: String): AlertDialog.Builder =
-        MarsLegacyPanelStyler.dialogBuilder(activity, palette).setTitle(title)
-
-    private fun marsOpsDialogContent(): LinearLayout = column().apply {
-        setPadding(activity.dp(18), activity.dp(6), activity.dp(18), activity.dp(6))
-    }
-
-    private fun showMarsOpsDialog(
-        builder: AlertDialog.Builder,
-        onDismiss: () -> Unit = {},
-        onResume: ((AlertDialog) -> Unit)? = null,
-    ): AlertDialog {
-        val dialog = MarsLegacyPanelStyler.showDialog(builder, palette)
-        val lifecycle = (activity as? LifecycleOwner)?.lifecycle
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_DESTROY -> dialog.dismiss()
-                Lifecycle.Event.ON_RESUME -> if (canShowMarsOpsUi() && dialog.isShowing) onResume?.invoke(dialog)
-                else -> Unit
-            }
-        }
-        dialog.setOnDismissListener {
-            lifecycle?.removeObserver(observer)
-            onDismiss()
-        }
-        lifecycle?.addObserver(observer)
-        return dialog
-    }
-
-    private fun canShowMarsOpsUi(): Boolean = !activity.isFinishing && !activity.isDestroyed
-
-    private fun marsOpsToast(message: String) {
-        if (canShowMarsOpsUi()) Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
-    }
 
     /** Level 2 - Section 1: Models, API credentials, L3/L2 Think Effort, L1 Pathway, Local Model & Budget. */
     private fun buildAgyAcpSection(): LinearLayout = card("Antigravity ACP 桥接").apply {
@@ -1894,7 +1015,7 @@ internal class SettingsPanelSection(
                 }.onFailure {
                     modelPoolError = "无法读取多 Key 模型池配置，请稍后重试。"
                 }
-                if (::modelPoolProfilesBox.isInitialized) renderModelPoolCard()
+                if (isInitializedOf_modelPoolProfilesBox()) renderModelPoolCard()
             }
         }
     }
@@ -1922,8 +1043,8 @@ internal class SettingsPanelSection(
     }
 
     private fun renderModelPoolCard() {
-        if (!::modelPoolStatusText.isInitialized || !::modelPoolProfilesBox.isInitialized ||
-            !::modelPoolSlotsBox.isInitialized || !::addPoolProfileAction.isInitialized
+        if (!isInitializedOf_modelPoolStatusText() || !isInitializedOf_modelPoolProfilesBox() ||
+            !isInitializedOf_modelPoolSlotsBox() || !isInitializedOf_addPoolProfileAction()
         ) return
         val error = modelPoolError
         when {
@@ -1954,7 +1075,7 @@ internal class SettingsPanelSection(
             val row = SettingRow(poolProfile.displayName) {
                 showEditPoolProfileDialog(poolProfile)
             }.apply {
-                setValue(ModelPoolSettingsPolicy.formatProfileSummary(poolProfile))
+                setValue(formatModelPoolRowSummary(poolProfile))
                 applyPalette()
             }
             modelPoolProfilesBox.addView(row)
@@ -2247,6 +1368,9 @@ internal class SettingsPanelSection(
 
     private fun buildModelOrchestrationSection(): LinearLayout = column().apply {
         val modelCard = card("云端模型与凭据").apply {
+            modelConfigCard = this
+            addView(buildModelConnectionStatusRow())
+
             providerRow = row("服务商", ::chooseProvider)
             primaryModelRow = row("主力模型") { chooseModel(ModelSlot.SLOW_BRAIN, primary = true) }
             credentialsRow = row("API 凭据") {
@@ -2260,22 +1384,27 @@ internal class SettingsPanelSection(
                 baseUrl = field(this, "HTTPS Base URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
                 baseUrl.hint = "https://服务器地址/v1"
                 apiKey = field(this, "API Key", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
+                    transformationMethod = PasswordTransformationMethod.getInstance()
                     importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
                     imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
                     isSaveEnabled = false
                 }
-                addView(action("保存凭据", Role.PRIMARY_ACTION) { saveProfile(validateInputs = true) }, spaced())
-                addView(action("清除当前服务商 Key", Role.DANGER_ACTION, ::confirmClearKey), spaced())
+                addView(buildSaveAndCheckButton { saveProfile(validateInputs = true, autoCheckAfterSave = true) }, spaced(MarsDimens.SPACE_XS))
+                addView(action("清除当前服务商 Key", Role.DANGER_ACTION, ::confirmClearKey), spaced(MarsDimens.SPACE_XS))
             }
-            modelActions += listOf(providerRow, primaryModelRow, credentials, baseUrl, apiKey)
+            modelActions += listOf(providerRow, primaryModelRow, credentials, baseUrl, apiKey, saveAndCheckButton)
             modelActions += List(credentials.childCount) { credentials.getChildAt(it) }
             addView(credentials)
+            addView(buildModelCheckButton(::inspectConnection), spaced(MarsDimens.SPACE_XS))
+            checkConnection = TextView(activity).apply { visibility = View.GONE }
+
             effortRow = row(ModelOrchestrationCopy.effortRowTitle(isDeveloperModeEnabled()), ::chooseEffort)
             addView(effortRow)
             modelActions += effortRow
         }
         addView(modelCard, cardLayout())
 
+        val advancedParameters = column()
         val embeddingCard = EmbeddingSettingsCard(
             context = activity,
             palette = palette,
@@ -2319,16 +1448,9 @@ internal class SettingsPanelSection(
                 )
             },
         )
-        addView(embeddingCard, cardLayout())
         cardsForBuildingSection() += embeddingCard
-
         val poolCard = buildModelPoolSection()
         modelPoolCard = poolCard
-        addView(poolCard, cardLayout())
-
-        addView(buildAgyAcpSection(), cardLayout())
-
-        val advancedParameters = column()
         val orchestrationCard = card("智能编排与端侧模型").apply {
             flashEffortRow = row(ModelOrchestrationCopy.flashEffortRowTitle(isDeveloperModeEnabled()), ::chooseFlashEffort)
             addView(flashEffortRow)
@@ -2376,6 +1498,23 @@ internal class SettingsPanelSection(
             modelActions += customBudgetRow
         }
         advancedParameters.addView(budgetCard, cardLayout())
+        val webSearchCard = card("联网搜索（可选）").apply {
+            webSearchConfigRow = updateCategoryRow("联网搜索引擎", "", ::showWebSearchConfigDialog)
+            addView(webSearchConfigRow)
+            addView(
+                text(
+                    "默认已内置免 Key 联网检索，普通用户无需配置；深度研究、工程查文档与主动守望始终走受控检索。",
+                    12f,
+                    Role.HINT,
+                ),
+                spaced(4),
+            )
+        }
+        advancedParameters.addView(webSearchCard, cardLayout())
+        advancedParameters.addView(embeddingCard, cardLayout())
+        advancedParameters.addView(poolCard, cardLayout())
+        advancedParameters.addView(buildAgyAcpSection(), cardLayout())
+        advancedParameters.addView(buildLocalTtsCatalogCard(), cardLayout())
         addView(buildLocalLlmCatalogCard(), cardLayout())
         addSettingsAdvancedFold("高级模型与预算参数", advancedParameters)
     }
@@ -2428,750 +1567,7 @@ internal class SettingsPanelSection(
         renderSpeechSettings()
     }
 
-    private fun buildLocalModelPickerCard(): LinearLayout = card("本机语音与声纹模型").apply {
-        addView(text("下拉选型后可直接下载并校验 SHA-256（优先本地 Mars Ops 托管源，失败自动回退上游）。", MarsType.CAPTION_SP, Role.SECONDARY_TEXT))
-
-        // Block 1: Voiceprint model (CAM++)
-        addView(text("本机声纹模型（CAM++）", MarsType.CAPTION_SP, Role.SECONDARY_TEXT), spaced(10))
-        voiceprintSpinner = Spinner(activity, Spinner.MODE_DROPDOWN).apply {
-            minimumHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    if (syncingVoiceprintSpinner) return
-                    val option = currentVoiceModelUi?.voiceprint?.options?.getOrNull(position) ?: return
-                    if (selectedVoiceprintModelId == option.modelId) return
-                    selectedVoiceprintModelId = option.modelId
-                    justUnlockedVoiceprintModelId = null
-                    if (localModelPackageManager.installedModel(LocalModelCategory.VOICEPRINT, option.modelId) != null) {
-                        localModelPackageManager.setActiveModel(LocalModelCategory.VOICEPRINT, option.modelId)
-                        runtime.voiceTemplateStore.onActiveVoiceprintModelChanged(option.modelId)
-                        Toast.makeText(activity, "已切换声纹模型：${option.displayName}", Toast.LENGTH_SHORT).show()
-                    }
-                    renderLocalModelPicker()
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
-        }
-        addView(voiceprintSpinner, spaced(4))
-        voiceprintStatusText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-            fontFeatureSettings = MarsType.TABULAR_NUMS
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        addView(voiceprintStatusText, spaced(4))
-        voiceprintProgressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            visibility = View.GONE
-        }
-        addView(voiceprintProgressBar, LinearLayout.LayoutParams(-1, activity.dp(6)).apply { topMargin = activity.dp(4) })
-
-        val vpActions = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        voiceprintPrimaryButton = action("下载并启用", Role.PRIMARY_ACTION) {
-            onLocalModelPrimaryClick(LocalModelCategory.VOICEPRINT)
-        }
-        voiceprintUninstallButton = action("卸载", Role.SECONDARY_ACTION) {
-            val targetId = selectedVoiceprintModelId ?: return@action
-            val removed = localModelPackageManager.uninstall(LocalModelCategory.VOICEPRINT, targetId)
-            runtime.voiceTemplateStore.onActiveVoiceprintModelChanged(
-                localModelPackageManager.snapshot().activeVoiceprintModelId,
-            )
-            Toast.makeText(activity, if (removed) "已卸载声纹模型" else "未找到可卸载模型", Toast.LENGTH_SHORT).show()
-            renderLocalModelPicker()
-        }.apply {
-            visibility = View.GONE
-        }
-        vpActions.addView(voiceprintPrimaryButton, LinearLayout.LayoutParams(0, -2, 1f))
-        vpActions.addView(voiceprintUninstallButton, LinearLayout.LayoutParams(-2, -2).apply { marginStart = activity.dp(8) })
-        addView(vpActions, spaced(6))
-
-        voiceprintEnrollmentBanner = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-            fontFeatureSettings = MarsType.TABULAR_NUMS
-            setPadding(activity.dp(12), activity.dp(10), activity.dp(12), activity.dp(10))
-        }
-        addView(voiceprintEnrollmentBanner, spaced(8))
-
-        voiceprintGateSwitch = Switch(activity).apply {
-            text = "本机声纹审批门禁"
-            textSize = 14f
-            minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            setOnCheckedChangeListener { button, enabled ->
-                if (syncingVoiceprintSpinner) return@setOnCheckedChangeListener
-                val ui = currentVoiceModelUi
-                if (enabled && ui?.enrollment?.canEnableApprovalGate != true) {
-                    button.isChecked = false
-                    val reason = if (ui?.enrollment?.canEnroll != true) {
-                        "请先下载并启用本机声纹模型后再开启审批门禁。"
-                    } else if (ui.enrollment.needsReenrollmentForSwitchedModel || !runtime.voiceTemplateStore.isRegistered()) {
-                        "请先为当前声纹模型完成「注册 / 重录声纹」。"
-                    } else {
-                        "开启声纹审批门禁还需安装至少一款本机语音识别模型（ASR）。"
-                    }
-                    Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
-                    return@setOnCheckedChangeListener
-                }
-                button.isChecked = !enabled
-                authorizeVoiceSettings(if (enabled) "启用声纹门禁" else "关闭声纹门禁") {
-                    runtime.runIo {
-                        val saved = runtime.voiceTemplateStore.setGate(enabled, SpeakerThresholdProfile.STANDARD)
-                        mainHandler.post {
-                            if (activity.isDestroyed || activity.isFinishing) return@post
-                            button.isChecked = if (saved) enabled else !enabled
-                            if (!saved && enabled) {
-                                Toast.makeText(activity, "未能启用声纹门禁，请确认模型与声纹模板匹配。", Toast.LENGTH_LONG).show()
-                            }
-                            renderLocalModelPicker()
-                        }
-                    }
-                }
-            }
-        }
-        addView(voiceprintGateSwitch, spaced(6))
-
-        voiceprintEnrollButton = action("注册 / 重录声纹", Role.PRIMARY_ACTION) {
-            val ui = currentVoiceModelUi
-            if (ui?.enrollment?.canEnroll != true) {
-                Toast.makeText(activity, "请先下载并启用上方本机声纹模型，校验通过后即可开始录制。", Toast.LENGTH_LONG).show()
-                return@action
-            }
-            if (!ensureMicReleasedFromVoiceCall()) return@action
-            authorizeVoiceSettings("注册本机声纹") {
-                if (activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    requestEnrollmentMicPermission()
-                } else runVoiceEnrollment()
-            }
-        }
-        addView(voiceprintEnrollButton, spaced(6))
-
-        addView(action("清除本机声纹", Role.DANGER_TEXT) {
-            authorizeVoiceSettings("清除本机声纹") {
-                runtime.runIo {
-                    val cleared = runtime.voiceTemplateStore.clear()
-                    mainHandler.post {
-                        if (activity.isDestroyed || activity.isFinishing) return@post
-                        Toast.makeText(activity, if (cleared) "已清除本机声纹" else "清除失败", Toast.LENGTH_SHORT).show()
-                        renderLocalModelPicker()
-                    }
-                }
-            }
-        }, spaced(2))
-
-        addView(dividerView(), LinearLayout.LayoutParams(-1, activity.dp(1)).apply {
-            topMargin = activity.dp(10)
-            bottomMargin = activity.dp(10)
-        })
-
-        // Block 2: Local ASR model
-        addView(text("本机语音识别模型（ASR）", MarsType.CAPTION_SP, Role.SECONDARY_TEXT))
-        asrSpinner = Spinner(activity, Spinner.MODE_DROPDOWN).apply {
-            minimumHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    if (syncingAsrSpinner) return
-                    val option = currentVoiceModelUi?.asr?.options?.getOrNull(position) ?: return
-                    if (selectedAsrModelId == option.modelId) return
-                    selectedAsrModelId = option.modelId
-                    if (localModelPackageManager.installedModel(LocalModelCategory.ASR, option.modelId) != null) {
-                        localModelPackageManager.setActiveModel(LocalModelCategory.ASR, option.modelId)
-                        Toast.makeText(activity, "已切换语音识别模型：${option.displayName}", Toast.LENGTH_SHORT).show()
-                    }
-                    renderLocalModelPicker()
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
-        }
-        addView(asrSpinner, spaced(4))
-        asrStatusText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-            fontFeatureSettings = MarsType.TABULAR_NUMS
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        addView(asrStatusText, spaced(4))
-        asrProgressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            visibility = View.GONE
-        }
-        addView(asrProgressBar, LinearLayout.LayoutParams(-1, activity.dp(6)).apply { topMargin = activity.dp(4) })
-
-        val asrActions = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        asrPrimaryButton = action("下载并启用", Role.PRIMARY_ACTION) {
-            onLocalModelPrimaryClick(LocalModelCategory.ASR)
-        }
-        asrUninstallButton = action("卸载", Role.SECONDARY_ACTION) {
-            val targetId = selectedAsrModelId ?: return@action
-            val removed = localModelPackageManager.uninstall(LocalModelCategory.ASR, targetId)
-            Toast.makeText(activity, if (removed) "已卸载语音识别模型" else "未找到可卸载模型", Toast.LENGTH_SHORT).show()
-            renderLocalModelPicker()
-        }.apply {
-            visibility = View.GONE
-        }
-        asrActions.addView(asrPrimaryButton, LinearLayout.LayoutParams(0, -2, 1f))
-        asrActions.addView(asrUninstallButton, LinearLayout.LayoutParams(-2, -2).apply { marginStart = activity.dp(8) })
-        addView(asrActions, spaced(6))
-
-        addView(dividerView(), LinearLayout.LayoutParams(-1, activity.dp(1)).apply {
-            topMargin = activity.dp(10)
-            bottomMargin = activity.dp(6)
-        })
-
-        // Block 3: Secondary offline .zip fallback & mirror fold
-        val offlineFoldContent = column().apply {
-            addView(action("导入 CAM++ 声纹模型 .zip（离线兜底）", Role.SECONDARY_ACTION) { openCamPlusZip() })
-            addView(action("导入当前所选 ASR 模型 .zip（离线兜底）", Role.SECONDARY_ACTION) {
-                val targetAsrId = selectedAsrModelId ?: OfflineVoicePackCatalog.PACK_SENSE_VOICE_SMALL
-                openOfflineAsrZip(targetAsrId)
-            }, spaced(6))
-            addView(action("配置模型镜像前缀（可选）", Role.SECONDARY_ACTION) { showModelMirrorDialog() }, spaced(6))
-        }
-        addSettingsAdvancedFold("离线导入与镜像设置", offlineFoldContent)
-
-        bindLocalModelListeners()
-    }
-
-    private fun buildLocalLlmCatalogCard(): LinearLayout = card("本机离线大模型").apply {
-        val prefs = MarsControlPrefsStore.load(activity).offlineAsr
-        addView(text("断网或纯本机模式时自动接管，全程不上传云端。", MarsType.CAPTION_SP, Role.SECONDARY_TEXT))
-
-        val statusRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        llmTrustBadge = text("内置默认目录", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-            fontFeatureSettings = MarsType.TABULAR_NUMS
-            setPadding(activity.dp(10), activity.dp(4), activity.dp(10), activity.dp(4))
-            background = MarsLegacyPanelStyler.rounded(activity, palette.badgeContainer(MarsSemantic.NEUTRAL), palette.borderSubtle, 12)
-        }
-        statusRow.addView(llmTrustBadge, LinearLayout.LayoutParams(-2, -2))
-        llmCatalogStatusText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-            fontFeatureSettings = MarsType.TABULAR_NUMS
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        statusRow.addView(
-            llmCatalogStatusText,
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) },
-        )
-        addView(statusRow, spaced(8))
-
-        addView(action("检查模型更新", Role.SECONDARY_ACTION) { refreshLocalLlmCatalog() }, spaced(4))
-
-        val spinner = Spinner(activity, Spinner.MODE_DROPDOWN).apply {
-            minimumHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    if (syncingOfflineLlmSpinner) return
-                    val items = localModelPackageManager.snapshot().manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
-                    val item = items.getOrNull(position) ?: return
-                    if (selectedOfflineLlmModelId == item.modelId) return
-                    selectedOfflineLlmModelId = item.modelId
-                    renderLocalLlmCatalog()
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
-        }
-        llmSpinner = spinner
-        addView(spinner, spaced(8))
-
-        val badgeRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        llmRecommendedBadge = text("推荐", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-            setPadding(activity.dp(8), activity.dp(3), activity.dp(8), activity.dp(3))
-            background = MarsLegacyPanelStyler.rounded(
-                activity,
-                palette.badgeContainer(MarsSemantic.SUCCESS),
-                palette.accent(MarsSemantic.SUCCESS),
-                10,
-            )
-            setTextColor(palette.ink(MarsSemantic.SUCCESS))
-        }
-        llmMetaText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-            fontFeatureSettings = MarsType.TABULAR_NUMS
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        badgeRow.addView(llmRecommendedBadge, LinearLayout.LayoutParams(-2, -2))
-        badgeRow.addView(llmMetaText, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) })
-        addView(badgeRow, spaced(4))
-
-        llmProgressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            visibility = View.GONE
-        }
-        addView(llmProgressBar, LinearLayout.LayoutParams(-1, activity.dp(6)).apply { topMargin = activity.dp(4) })
-
-        llmDownloadButton = action("下载", Role.PRIMARY_ACTION) {
-            startOfflineLlmDownload()
-        }
-        addView(llmDownloadButton, spaced(4))
-        llmCancelButton = action("取消下载", Role.DANGER_ACTION) {
-            selectedOfflineLlmModelId?.let { localModelPackageManager.cancelDownload(it) }
-            renderLocalLlmCatalog()
-        }.apply { visibility = View.GONE }
-        addView(llmCancelButton, spaced(4))
-        llmUninstallButton = action("卸载", Role.SECONDARY_ACTION) {
-            val targetId = selectedOfflineLlmModelId ?: return@action
-            val removed = localModelPackageManager.uninstall(LocalModelCategory.OFFLINE_LLM, targetId)
-            Toast.makeText(activity, if (removed) "已卸载离线模型" else "未找到可卸载模型", Toast.LENGTH_SHORT).show()
-            renderLocalLlmCatalog()
-        }.apply { visibility = View.GONE }
-        addView(llmUninstallButton, spaced(4))
-        llmActivateButton = action("设为当前", Role.PRIMARY_ACTION) {
-            val targetId = selectedOfflineLlmModelId ?: return@action
-            val ok = localModelPackageManager.setActiveModel(LocalModelCategory.OFFLINE_LLM, targetId)
-            Toast.makeText(activity, if (ok) "已设为当前离线模型" else "请先下载或导入该模型", Toast.LENGTH_SHORT).show()
-            renderLocalLlmCatalog()
-        }.apply { visibility = View.GONE }
-        addView(llmActivateButton, spaced(4))
-        llmImportButton = action("导入本地 .gguf", Role.SECONDARY_ACTION) {
-            val callback = onImportLocalGguf
-            if (callback != null) {
-                callback()
-            } else {
-                Toast.makeText(activity, "当前入口不可导入本地 .gguf 文件", Toast.LENGTH_SHORT).show()
-            }
-        }
-        addView(llmImportButton, spaced(4))
-
-        addView(text("断网与隐私策略", MarsType.CAPTION_SP, Role.SECONDARY_TEXT), spaced(10))
-        val fallbackModes = LocalChatFallbackMode.entries
-        val fallbackSpinner = Spinner(activity, Spinner.MODE_DROPDOWN).apply {
-            minimumHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-        }
-        syncingFallbackModeSpinner = true
-        fallbackSpinner.adapter = MarsThemedSpinnerAdapter(
-            activity,
-            fallbackModes.map { it.labelZh },
-            palette = palette,
-            selectedIndex = { fallbackSpinner.selectedItemPosition },
-        )
-        fallbackSpinner.setSelection(fallbackModes.indexOf(prefs.localChatFallbackMode).coerceAtLeast(0), false)
-        fallbackSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (syncingFallbackModeSpinner) return
-                val mode = fallbackModes.getOrNull(position) ?: return
-                updateOfflineAsrPrefs { it.copy(localChatFallbackMode = mode) }
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-        syncingFallbackModeSpinner = false
-        llmFallbackSpinner = fallbackSpinner
-        addView(fallbackSpinner, spaced(4))
-
-        val advancedCatalogFold = column().apply {
-            llmCatalogRevisionText = text("", MarsType.CAPTION_SP, Role.SECONDARY_TEXT).apply {
-                fontFeatureSettings = MarsType.TABULAR_NUMS
-                maxLines = 3
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            addView(llmCatalogRevisionText)
-            addView(
-                text("模型目录地址（HTTPS；局域网 Mars Ops 允许 http://127.0.0.1 或 http://10.0.2.2）", MarsType.CAPTION_SP, Role.SECONDARY_TEXT),
-                spaced(10),
-            )
-            llmCatalogUrlInput = EditText(activity).apply {
-                setSingleLine(true)
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                hint = DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL
-                setText(prefs.remoteCatalogUrl.ifBlank { DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL })
-                minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-                setTextColor(palette.textPrimary)
-                setHintTextColor(palette.textHint)
-                fontFeatureSettings = MarsType.TABULAR_NUMS
-            }
-            addView(llmCatalogUrlInput, spaced(4))
-            llmAllowUnsignedSwitch = Switch(activity).apply {
-                text = "允许未签名自定义源（仅限你信任的镜像）"
-                textSize = 14f
-                minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
-                setTextColor(palette.textPrimary)
-                isChecked = prefs.allowUnsignedCustomCatalog
-                setOnCheckedChangeListener { _, checked ->
-                    updateOfflineAsrPrefs { it.copy(allowUnsignedCustomCatalog = checked) }
-                }
-            }
-            addView(llmAllowUnsignedSwitch, spaced(4))
-        }
-        addSettingsAdvancedFold("高级：自定义模型源与版本", advancedCatalogFold)
-
-        renderLocalLlmCatalog()
-    }
-
-    private fun updateOfflineAsrPrefs(transform: (OfflineAsrConfig) -> OfflineAsrConfig) {
-        val current = MarsControlPrefsStore.load(activity)
-        MarsControlPrefsStore.save(
-            activity,
-            current.copy(offlineAsr = transform(current.offlineAsr).normalized()),
-        )
-    }
-
-    private fun refreshLocalLlmCatalog() {
-        val url = llmCatalogUrlInput?.text?.toString()?.trim().orEmpty()
-            .ifEmpty { DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL }
-        val allowUnsigned = llmAllowUnsignedSwitch?.isChecked == true
-        updateOfflineAsrPrefs {
-            it.copy(
-                remoteCatalogUrl = url.takeUnless { value -> value == DefaultLocalModelManifest.DEFAULT_REMOTE_CATALOG_URL }.orEmpty(),
-                allowUnsignedCustomCatalog = allowUnsigned,
-            )
-        }
-        llmCatalogStatusText?.text = "正在刷新模型目录…"
-        localModelPackageManager.refreshManifestFromRemoteAsync(
-            catalogUrl = url,
-            allowUnsignedCustom = allowUnsigned,
-        ) { result ->
-            mainHandler.post {
-                if (activity.isDestroyed || activity.isFinishing) return@post
-                result.onSuccess { manifest ->
-                    Toast.makeText(
-                        activity,
-                        "模型目录已更新：revision ${manifest.catalogRevision}",
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    renderLocalLlmCatalog()
-                }.onFailure { err ->
-                    llmCatalogStatusText?.text = "刷新失败（已保留本地缓存）：${err.message ?: "请检查目录地址或签名"}"
-                    Toast.makeText(
-                        activity,
-                        "模型目录刷新失败：${err.message ?: "请检查目录地址或签名"}",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-            }
-        }
-    }
-
-    private fun selectedOfflineLlmItem(snapshot: LocalModelPackageSnapshot = localModelPackageManager.snapshot()): LocalModelPackageItem? {
-        val items = snapshot.manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
-        return items.firstOrNull { it.modelId == selectedOfflineLlmModelId }
-            ?: items.firstOrNull { it.recommended }
-            ?: items.firstOrNull()
-    }
-
-    private fun startOfflineLlmDownload() {
-        val item = selectedOfflineLlmItem() ?: run {
-            Toast.makeText(activity, "模型目录中没有可下载的离线 4B 模型", Toast.LENGTH_SHORT).show()
-            return
-        }
-        selectedOfflineLlmModelId = item.modelId
-        localModelPackageManager.startDownload(LocalModelCategory.OFFLINE_LLM, item.modelId, autoActivate = true) { result ->
-            mainHandler.post {
-                if (activity.isDestroyed || activity.isFinishing) return@post
-                result.onSuccess { installed ->
-                    Toast.makeText(activity, "「${installed.item.displayName}」已校验并设为当前离线模型", Toast.LENGTH_LONG).show()
-                }.onFailure { err ->
-                    Toast.makeText(activity, err.message ?: "下载或校验失败，可稍后继续下载", Toast.LENGTH_LONG).show()
-                }
-                renderLocalLlmCatalog()
-            }
-        }
-    }
-
-    internal fun importLocalGgufFile(uri: Uri) {
-        val snapshot = localModelPackageManager.snapshot()
-        val item = selectedOfflineLlmItem(snapshot) ?: run {
-            Toast.makeText(activity, "模型目录中没有可导入的离线 4B 模型", Toast.LENGTH_SHORT).show()
-            return
-        }
-        selectedOfflineLlmModelId = item.modelId
-        Toast.makeText(activity, "正在校验并导入本地 GGUF 模型…", Toast.LENGTH_SHORT).show()
-        localModelPackageManager.importSingleFileAsync(
-            category = LocalModelCategory.OFFLINE_LLM,
-            modelId = item.modelId,
-            openFileStream = { activity.contentResolver.openInputStream(uri) },
-            autoActivate = true,
-        ) { result ->
-            mainHandler.post {
-                if (activity.isDestroyed || activity.isFinishing) return@post
-                result.onSuccess { installed ->
-                    Toast.makeText(activity, "已导入并激活：${installed.item.displayName}", Toast.LENGTH_LONG).show()
-                }.onFailure { err ->
-                    Toast.makeText(activity, "导入失败：${err.message ?: "请检查 GGUF 文件"}", Toast.LENGTH_LONG).show()
-                }
-                renderLocalLlmCatalog()
-            }
-        }
-    }
-
-    private fun renderLocalLlmCatalog(snapshot: LocalModelPackageSnapshot = localModelPackageManager.snapshot()) {
-        val spinner = llmSpinner ?: return
-        val meta = llmMetaText ?: return
-        val items = snapshot.manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
-        val activeId = snapshot.activeOfflineLlmModelId
-        if (selectedOfflineLlmModelId == null || items.none { it.modelId == selectedOfflineLlmModelId }) {
-            selectedOfflineLlmModelId = items.firstOrNull { it.recommended }?.modelId
-                ?: items.firstOrNull { it.modelId == activeId }?.modelId
-                ?: items.firstOrNull()?.modelId
-        }
-        val selectedItem = items.firstOrNull { it.modelId == selectedOfflineLlmModelId } ?: items.firstOrNull()
-        val nextKeys = items.map { it.modelId to it.displayName }
-        syncingOfflineLlmSpinner = true
-        try {
-            if (nextKeys != lastOfflineLlmOptionKeys) {
-                lastOfflineLlmOptionKeys = nextKeys
-                val labels = items.map { item ->
-                    if (item.recommended) "${item.displayName}（推荐）" else item.displayName
-                }
-                spinner.adapter = MarsThemedSpinnerAdapter(
-                    activity,
-                    labels,
-                    palette = palette,
-                    selectedIndex = { spinner.selectedItemPosition },
-                )
-            }
-            val selectedIndex = items.indexOfFirst { it.modelId == selectedOfflineLlmModelId }
-            if (selectedIndex in items.indices && spinner.selectedItemPosition != selectedIndex) {
-                spinner.setSelection(selectedIndex, false)
-            }
-        } finally {
-            syncingOfflineLlmSpinner = false
-        }
-
-        val trust = runCatching {
-            CatalogTrustState.valueOf(snapshot.manifest.trustSource.trim().uppercase(Locale.US))
-        }.getOrDefault(CatalogTrustState.BUILTIN)
-        llmTrustBadge?.apply {
-            text = trust.labelZh
-            val semantic = when (trust) {
-                CatalogTrustState.OFFICIAL_SIGNED -> MarsSemantic.SUCCESS
-                CatalogTrustState.MARS_OPS_LAN -> MarsSemantic.SUCCESS
-                CatalogTrustState.CUSTOM_UNSIGNED_MIRROR -> MarsSemantic.WARNING
-                CatalogTrustState.BUILTIN -> MarsSemantic.NEUTRAL
-            }
-            setTextColor(if (semantic == MarsSemantic.NEUTRAL) palette.textSecondary else palette.ink(semantic))
-            background = MarsLegacyPanelStyler.rounded(
-                activity,
-                palette.badgeContainer(semantic),
-                if (semantic == MarsSemantic.NEUTRAL) palette.borderSubtle else palette.accent(semantic),
-                12,
-            )
-        }
-        llmCatalogStatusText?.text = "已收录 ${items.size} 个离线模型"
-        llmCatalogRevisionText?.text =
-            "目录版本 revision ${snapshot.manifest.catalogRevision} · 目录总模型 ${snapshot.manifest.models.size} 个 · 离线 LLM ${items.size} 个"
-
-        if (selectedItem == null) {
-            llmRecommendedBadge?.visibility = View.GONE
-            meta.text = "当前模型目录暂无离线 4B 模型。"
-            llmDownloadButton?.isEnabled = false
-            llmCancelButton?.visibility = View.GONE
-            llmUninstallButton?.visibility = View.GONE
-            llmActivateButton?.visibility = View.GONE
-            llmProgressBar?.visibility = View.GONE
-            return
-        }
-
-        val modelId = selectedItem.modelId
-        val state = snapshot.stateOf(modelId)
-        val installed = state is LocalModelInstallState.Installed ||
-            localModelPackageManager.installedModel(LocalModelCategory.OFFLINE_LLM, modelId) != null
-        llmRecommendedBadge?.visibility = if (selectedItem.recommended) View.VISIBLE else View.GONE
-        val params = if (selectedItem.parameterBillions > 0.0) {
-            String.format(Locale.US, "%.1fB", selectedItem.parameterBillions)
-        } else {
-            "4B"
-        }
-        val ram = if (selectedItem.minRamGb > 0) "建议 ${selectedItem.minRamGb} GB+ 内存机型" else "建议 6 GB+ 内存机型"
-        val size = if (selectedItem.sizeBytes > 0L) "约 ${selectedItem.approxSizeMb()} MB" else "体积待更新"
-        val summaryLine = selectedItem.summary.trim().lineSequence().firstOrNull().orEmpty().take(60)
-        meta.text = "$params · $size · $ram" + if (summaryLine.isNotEmpty()) "\n$summaryLine" else ""
-
-        val progress = llmProgressBar
-        when (state) {
-            is LocalModelInstallState.Downloading -> {
-                progress?.visibility = View.VISIBLE
-                progress?.isIndeterminate = false
-                progress?.progress = state.percent.coerceIn(0, 100)
-            }
-            LocalModelInstallState.Verifying -> {
-                progress?.visibility = View.VISIBLE
-                progress?.isIndeterminate = true
-            }
-            else -> {
-                progress?.visibility = View.GONE
-                progress?.isIndeterminate = false
-            }
-        }
-        progress?.progressTintList = android.content.res.ColorStateList.valueOf(palette.accentPrimary)
-        progress?.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(palette.bgSurfaceAlt)
-
-        val download = llmDownloadButton
-        val cancel = llmCancelButton
-        val uninstall = llmUninstallButton
-        val activate = llmActivateButton
-        when (state) {
-            is LocalModelInstallState.Downloading -> {
-                download?.text = "下载中… ${state.percent}%（支持续传）"
-                download?.isEnabled = false
-                download?.visibility = View.VISIBLE
-                cancel?.visibility = View.VISIBLE
-            }
-            LocalModelInstallState.Verifying -> {
-                download?.text = "正在校验 SHA-256…"
-                download?.isEnabled = false
-                download?.visibility = View.VISIBLE
-                cancel?.visibility = View.GONE
-            }
-            is LocalModelInstallState.Error -> {
-                download?.text = "继续下载（断点续传）"
-                download?.isEnabled = true
-                download?.visibility = View.VISIBLE
-                cancel?.visibility = View.GONE
-            }
-            is LocalModelInstallState.Installed -> {
-                download?.text = "重新下载"
-                download?.isEnabled = true
-                download?.visibility = View.VISIBLE
-                cancel?.visibility = View.GONE
-            }
-            LocalModelInstallState.NotInstalled -> {
-                download?.text = "下载 / 续传"
-                download?.isEnabled = true
-                download?.visibility = View.VISIBLE
-                cancel?.visibility = View.GONE
-            }
-        }
-        download?.let {
-            MarsLegacyPanelStyler.mark(it, Role.PRIMARY_ACTION)
-            MarsLegacyPanelStyler.apply(it, palette)
-        }
-        uninstall?.visibility = if (installed && state !is LocalModelInstallState.Downloading) View.VISIBLE else View.GONE
-        uninstall?.let { MarsLegacyPanelStyler.apply(it, palette) }
-        activate?.visibility = if (installed && activeId != modelId && state !is LocalModelInstallState.Downloading) View.VISIBLE else View.GONE
-        activate?.let { MarsLegacyPanelStyler.apply(it, palette) }
-        cancel?.let { MarsLegacyPanelStyler.apply(it, palette) }
-        llmImportButton?.let { MarsLegacyPanelStyler.apply(it, palette) }
-        llmImportButton?.visibility = View.VISIBLE
-    }
-
-    private fun bindLocalModelListeners() {
-        val lifecycle = (activity as? LifecycleOwner)?.lifecycle
-        if (localModelListener == null) {
-            val l: (LocalModelPackageSnapshot) -> Unit = { snap ->
-                mainHandler.post {
-                    if (!activity.isDestroyed && !activity.isFinishing) {
-                        renderLocalModelPicker(snap)
-                        renderLocalLlmCatalog(snap)
-                        renderOfflineAsrRow()
-                    }
-                }
-            }
-            localModelListener = l
-            localModelPackageManager.addListener(l)
-        }
-        if (offlinePackListener == null) {
-            val l: (OfflineVoicePackSnapshot) -> Unit = { snap ->
-                mainHandler.post {
-                    if (!activity.isDestroyed && !activity.isFinishing) {
-                        renderOfflineAsrRow(snap)
-                        renderLocalModelPicker()
-                    }
-                }
-            }
-            offlinePackListener = l
-            runtime.offlineVoicePackManager.addListener(l)
-        }
-        lifecycle?.addObserver(LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_DESTROY) {
-                localModelListener?.let(localModelPackageManager::removeListener)
-                offlinePackListener?.let(runtime.offlineVoicePackManager::removeListener)
-            }
-        })
-    }
-
-    private fun onLocalModelPrimaryClick(category: LocalModelCategory) {
-        val ui = currentVoiceModelUi ?: return
-        val block = if (category == LocalModelCategory.VOICEPRINT) ui.voiceprint else ui.asr
-        when (val action = block.primaryAction) {
-            is ModelPrimaryAction.DownloadAndActivate, is ModelPrimaryAction.RetryDownload -> {
-                val modelId = block.selectedModelId ?: return
-                localModelPackageManager.startDownload(category, modelId, autoActivate = true) { result ->
-                    mainHandler.post {
-                        if (activity.isDestroyed || activity.isFinishing) return@post
-                        result.onSuccess { installed ->
-                            if (category == LocalModelCategory.VOICEPRINT) {
-                                justUnlockedVoiceprintModelId = installed.item.modelId
-                                runtime.voiceTemplateStore.onActiveVoiceprintModelChanged(installed.item.modelId)
-                                Toast.makeText(
-                                    activity,
-                                    "「${installed.item.displayName}」校验通过，现可录制声纹",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            } else {
-                                Toast.makeText(
-                                    activity,
-                                    "「${installed.item.displayName}」已就绪并设为当前模型",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                            }
-                            renderLocalModelPicker()
-                            renderOfflineAsrRow()
-                        }.onFailure { err ->
-                            val msg = err.message ?: "下载或校验失败"
-                            Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
-                            renderLocalModelPicker()
-                        }
-                    }
-                }
-            }
-            is ModelPrimaryAction.Downloading -> localModelPackageManager.cancelDownload(action.modelId)
-            is ModelPrimaryAction.ActivateInstalled -> {
-                localModelPackageManager.setActiveModel(category, action.modelId)
-                if (category == LocalModelCategory.VOICEPRINT) {
-                    runtime.voiceTemplateStore.onActiveVoiceprintModelChanged(action.modelId)
-                }
-                renderLocalModelPicker()
-            }
-            is ModelPrimaryAction.Verifying, is ModelPrimaryAction.ActiveReady -> Unit
-        }
-    }
-
-    private fun showModelMirrorDialog() {
-        val currentPrefix = MarsControlPrefsStore.load(activity).offlineAsr.modelMirrorPrefix
-        val content = marsOpsDialogContent()
-        content.addView(
-            text("可选自定义镜像前缀（如 https://mirror.example.com/mars-models），留空则按 Mars Ops 地址与默认镜像依次下载。", MarsType.CAPTION_SP, Role.SECONDARY_TEXT),
-        )
-        val input = field(content, "自定义模型镜像前缀", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
-            setText(currentPrefix)
-            hint = "https://your-mirror.example.com/models"
-        }
-        val dialog = MarsLegacyPanelStyler.showDialog(
-            MarsLegacyPanelStyler.dialogBuilder(activity, palette)
-                .setTitle("配置模型镜像前缀")
-                .setView(content)
-                .setNegativeButton("取消", null)
-                .setNeutralButton("清空", null)
-                .setPositiveButton("保存", null),
-            palette,
-        )
-        fun savePrefix(raw: String) {
-            val clean = raw.trim().trimEnd('/')
-            if (clean.isNotEmpty() && LocalModelManifest.normalizeMirrorPrefix(clean) == null) {
-                input.error = "请输入有效的 HTTP/HTTPS 地址"
-                return
-            }
-            val cfg = MarsControlPrefsStore.load(activity)
-            MarsControlPrefsStore.save(
-                activity,
-                cfg.copy(offlineAsr = cfg.offlineAsr.copy(modelMirrorPrefix = clean).normalized()),
-            )
-            dialog.dismiss()
-            Toast.makeText(activity, if (clean.isEmpty()) "已恢复默认模型下载源" else "模型镜像前缀已保存", Toast.LENGTH_SHORT).show()
-        }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { savePrefix(input.text.toString()) }
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { savePrefix("") }
-    }
-
-    private fun authorizeVoiceSettings(title: String, onVerified: () -> Unit) {
+    internal fun authorizeVoiceSettings(title: String, onVerified: () -> Unit) {
         if (activity.isDestroyed || activity.isFinishing) return
         runCatching {
             val builder = BiometricPrompt.Builder(activity).setTitle(title)
@@ -3194,7 +1590,7 @@ internal class SettingsPanelSection(
         }.onFailure { Toast.makeText(activity, "无法启动系统身份确认", Toast.LENGTH_SHORT).show() }
     }
 
-    private fun ensureMicReleasedFromVoiceCall(): Boolean {
+    internal fun ensureMicReleasedFromVoiceCall(): Boolean {
         val callActive = runCatching {
             val orchestrator = runtime.voiceOrchestrator
             orchestrator.currentUiState().isActive || orchestrator.isVoiceAudioActive()
@@ -3204,7 +1600,7 @@ internal class SettingsPanelSection(
         return false
     }
 
-    private fun runVoiceEnrollment() {
+    internal fun runVoiceEnrollment() {
         if (activity.isDestroyed || activity.isFinishing) return
         if (!ensureMicReleasedFromVoiceCall()) return
         val attempt = modelAwareEnrollmentController.beginEnrollment() ?: run {
@@ -3327,733 +1723,15 @@ internal class SettingsPanelSection(
     internal fun startVoiceEnrollmentAfterPermission() = runVoiceEnrollment()
 
     /** Level 2 - Section 3: Eye-care theme, haptics, sidebar & Dynamic Island. */
-    private fun buildAppearanceIslandSection(): LinearLayout = column().apply {
-        val displayCard = card("护眼主题与触觉反馈").apply {
-            addView(text("护眼主题", 13f, Role.SECONDARY_TEXT))
-            themeControl = MarsSegmentedControlView(activity).apply {
-                val options = MarsSettingsOptions.themes
-                setOptions(options.map { it.second }, options.indexOfFirst { it.first == theme.mode }) { index ->
-                    theme.setMode(options[index].first)
-                    refreshHomeSummaries()
-                }
-            }
-            addView(themeControl, spaced())
-            warmSwitch = switchRow("暖夜阅读档", theme.warmNightText) { enabled ->
-                theme.setWarmNightText(enabled)
-                refreshHomeSummaries()
-            }
-            addView(warmSwitch, spaced(4))
-            addView(text("触觉反馈", 13f, Role.SECONDARY_TEXT), spaced(10))
-            val options = MarsSettingsOptions.feedback
-            val selected = options.indexOfFirst { it.first == runtime.feedbackEngine.currentProfile() }.coerceAtLeast(0)
-            addView(MarsSegmentedControlView(activity).apply {
-                setOptions(options.map { it.second }, selected) { index ->
-                    runtime.feedbackEngine.setProfile(options[index].first)
-                    refreshHomeSummaries()
-                }
-            }, spaced())
-            hideIdleSwitch = switchRow("空闲时隐藏侧边栏", false) { enabled ->
-                val current = MarsControlPrefsStore.load(activity)
-                MarsControlPrefsStore.save(activity, current.copy(hideEdgeHandleWhenIdle = enabled))
-            }
-            addView(hideIdleSwitch, spaced(4))
-        }
-        addView(displayCard, cardLayout())
-
-        val islandCard = card("灵动岛外观与通知").apply {
-            islandTuneRow = row("灵动岛位置与尺寸微调", ::showDynamicIslandTunerDialog)
-            addView(islandTuneRow)
-            islandNotifSwitch = switchRow("系统通知走灵动岛", false) { enabled ->
-                updateDynamicIsland { it.copy(notificationsEnabled = enabled) }
-                if (enabled && !DynamicIslandNotificationListenerService.isNotificationAccessEnabled(activity)) {
-                    Toast.makeText(activity, "请点击下方「开启通知使用权」授权 Abel 灵动岛通知。", Toast.LENGTH_LONG).show()
-                }
-                renderDynamicIslandPreferences()
-                refreshHomeSummaries()
-            }
-            addView(islandNotifSwitch)
-            islandMarsAlertsSwitch = switchRow("Abel 自身提醒优先走灵动岛（减少重复横幅）", false) { enabled ->
-                updateDynamicIsland { it.copy(preferIslandForMarsAlerts = enabled) }
-            }
-            addView(islandMarsAlertsSwitch)
-            addView(text(
-                "灵动岛就绪时优先展示工作站完工、审批提醒和普通看屏结果。灵动岛不可用、锁屏、高风险看屏或控机占用时使用系统通知。",
-                12f, Role.HINT,
-            ), spaced(4))
-            islandSensitiveSwitch = switchRow("敏感通知/锁屏隐藏正文", true) { enabled ->
-                updateDynamicIsland { it.copy(hideSensitiveBody = enabled) }
-            }
-            addView(islandSensitiveSwitch)
-            islandNotifAccessStatus = text("", 12f, Role.HINT)
-            addView(islandNotifAccessStatus, spaced(4))
-            islandAccessibilityStatus = text("", 12f, Role.HINT)
-            addView(islandAccessibilityStatus, spaced(4))
-            islandAccessibilityAction = action("开启无障碍服务（系统设置）", Role.SECONDARY_ACTION) {
-                openCareSettingsPage(AccessibilityKeepAliveGuide.Page.ACCESSIBILITY)
-            }
-            addView(islandAccessibilityAction, spaced(6))
-            addView(action("开启通知使用权（系统设置）", Role.SECONDARY_ACTION) {
-                runCatching {
-                    activity.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                }.onFailure {
-                    Toast.makeText(activity, "请前往系统设置 -> 通知使用权开启「Abel 灵动岛通知」。", Toast.LENGTH_LONG).show()
-                }
-            }, spaced(6))
-            addView(text("通知态隐藏急停键（连按音量下键随时急停）；控机进行中保持控机与急停最高优先级。", 12f, Role.HINT), spaced(4))
-        }
-        addView(islandCard, cardLayout())
-    }
 
     /** Level 3 dialog: Live-preview Dynamic Island position & dual-mode size tuner. */
-    private fun showDynamicIslandTunerDialog() {
-        val content = column().apply {
-            setPadding(activity.dp(18), activity.dp(8), activity.dp(18), activity.dp(8))
-        }
-        val topRange = DynamicIslandConfig.MAX_TOP_OFFSET_DP - DynamicIslandConfig.MIN_TOP_OFFSET_DP
-        val widthRange = DynamicIslandConfig.MAX_WIDTH_DP - DynamicIslandConfig.MIN_WIDTH_DP
-        val heightRange = DynamicIslandConfig.MAX_HEIGHT_DP - DynamicIslandConfig.MIN_HEIGHT_DP
-        val expandedWidthRange = DynamicIslandConfig.MAX_EXPANDED_WIDTH_DP - DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP
-        val expandedHeightRange = DynamicIslandConfig.MAX_EXPANDED_MAX_HEIGHT_DP - DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP
-
-        var syncing = false
-        var previewExpanded = false
-        val previewSwitch = switchRow("实时预览灵动岛（拖动滑块即时生效）", false) { enabled ->
-            val service = Mode1AccessibilityService.current
-            if (enabled && service == null) {
-                Toast.makeText(activity, "请先在系统无障碍中开启 Abel 服务。", Toast.LENGTH_SHORT).show()
-            } else {
-                service?.setIslandPreview(enabled, expanded = previewExpanded)
-            }
-        }
-        val previewModeControl = MarsSegmentedControlView(activity).apply {
-            setOptions(listOf("来消息胶囊", "展开消息卡"), 0) { index ->
-                previewExpanded = index == 1
-                val service = Mode1AccessibilityService.current
-                if (service == null) {
-                    Toast.makeText(activity, "请先在系统无障碍中开启 Abel 服务。", Toast.LENGTH_SHORT).show()
-                } else {
-                    if (!previewSwitch.isChecked) previewSwitch.isChecked = true
-                    service.setIslandPreview(true, expanded = previewExpanded)
-                }
-            }
-        }
-        val topLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
-        val widthLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
-        val heightLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
-        val expandedWidthLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
-        val expandedHeightLabel = text("", 12f, Role.SECONDARY_TEXT).apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
-
-        fun updateLabels(cfg: DynamicIslandConfig) {
-            val topSign = if (cfg.topOffsetDp >= 0) "+${cfg.topOffsetDp}" else "${cfg.topOffsetDp}"
-            topLabel.text = "上下位置：$topSign dp（微调对齐挖孔）"
-            widthLabel.text = "胶囊宽度：${cfg.widthDp} dp"
-            heightLabel.text = "胶囊厚度：${cfg.heightDp} dp"
-            expandedWidthLabel.text = "展开宽度：${cfg.expandedWidthDp} dp"
-            expandedHeightLabel.text = "展开高度上限：${cfg.expandedMaxHeightDp} dp"
-        }
-
-        fun makeSlider(max: Int, targetExpanded: Boolean, onChange: (Int) -> Unit) = SeekBar(activity).apply {
-            this.max = max
-            minHeight = activity.dp(MarsDimens.MIN_TOUCH_TARGET_DP)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser && !syncing) {
-                        previewExpanded = targetExpanded
-                        previewModeControl.select(if (targetExpanded) 1 else 0)
-                        onChange(progress)
-                        val service = Mode1AccessibilityService.current
-                        if (service != null) {
-                            if (!previewSwitch.isChecked) previewSwitch.isChecked = true
-                            service.setIslandPreview(true, expanded = targetExpanded)
-                        }
-                        updateLabels(MarsControlPrefsStore.load(activity).dynamicIsland)
-                        renderDynamicIslandPreferences()
-                    }
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-            })
-        }
-
-        val topSeek = makeSlider(topRange, targetExpanded = false) { p ->
-            updateDynamicIsland { it.copy(topOffsetDp = DynamicIslandConfig.MIN_TOP_OFFSET_DP + p) }
-        }
-        val widthSeek = makeSlider(widthRange, targetExpanded = false) { p ->
-            updateDynamicIsland { it.copy(widthDp = DynamicIslandConfig.MIN_WIDTH_DP + p) }
-        }
-        val heightSeek = makeSlider(heightRange, targetExpanded = false) { p ->
-            updateDynamicIsland { it.copy(heightDp = DynamicIslandConfig.MIN_HEIGHT_DP + p) }
-        }
-        val expandedWidthSeek = makeSlider(expandedWidthRange, targetExpanded = true) { p ->
-            updateDynamicIsland { it.copy(expandedWidthDp = DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP + p) }
-        }
-        val expandedHeightSeek = makeSlider(expandedHeightRange, targetExpanded = true) { p ->
-            updateDynamicIsland { it.copy(expandedMaxHeightDp = DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP + p) }
-        }
-
-        fun syncFromStore() {
-            val cfg = MarsControlPrefsStore.load(activity).dynamicIsland
-            syncing = true
-            topSeek.progress = (cfg.topOffsetDp - DynamicIslandConfig.MIN_TOP_OFFSET_DP).coerceAtLeast(0)
-            widthSeek.progress = (cfg.widthDp - DynamicIslandConfig.MIN_WIDTH_DP).coerceAtLeast(0)
-            heightSeek.progress = (cfg.heightDp - DynamicIslandConfig.MIN_HEIGHT_DP).coerceAtLeast(0)
-            expandedWidthSeek.progress = (cfg.expandedWidthDp - DynamicIslandConfig.MIN_EXPANDED_WIDTH_DP).coerceAtLeast(0)
-            expandedHeightSeek.progress = (cfg.expandedMaxHeightDp - DynamicIslandConfig.MIN_EXPANDED_MAX_HEIGHT_DP).coerceAtLeast(0)
-            syncing = false
-            updateLabels(cfg)
-        }
-
-        syncFromStore()
-        content.addView(previewSwitch)
-        content.addView(previewModeControl, spaced(8))
-        content.addView(text("来消息胶囊（紧凑态）", 13f, Role.PRIMARY_TEXT).apply {
-            typeface = Typeface.DEFAULT_BOLD
-        }, spaced(12))
-        content.addView(topLabel, spaced(6))
-        content.addView(topSeek)
-        content.addView(widthLabel, spaced(6))
-        content.addView(widthSeek)
-        content.addView(heightLabel, spaced(6))
-        content.addView(heightSeek)
-        content.addView(text("展开消息卡片（点开态）", 13f, Role.PRIMARY_TEXT).apply {
-            typeface = Typeface.DEFAULT_BOLD
-        }, spaced(12))
-        content.addView(expandedWidthLabel, spaced(6))
-        content.addView(expandedWidthSeek)
-        content.addView(expandedHeightLabel, spaced(6))
-        content.addView(expandedHeightSeek)
-
-        val scroll = ScrollView(activity).apply {
-            addView(content, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ))
-        }
-
-        val builder = MarsLegacyPanelStyler.dialogBuilder(activity, palette)
-            .setTitle("灵动岛位置与尺寸微调")
-            .setView(scroll)
-            .setNeutralButton("恢复默认", null)
-            .setPositiveButton("完成", null)
-        val dialog = MarsLegacyPanelStyler.showDialog(builder, palette)
-        activeIslandPreviewDialog = dialog
-        dialog.setOnDismissListener {
-            Mode1AccessibilityService.current?.setIslandPreview(false)
-            if (activeIslandPreviewDialog === dialog) activeIslandPreviewDialog = null
-            renderDynamicIslandPreferences()
-        }
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-            updateDynamicIsland {
-                it.copy(
-                    topOffsetDp = DynamicIslandConfig.DEFAULT_TOP_OFFSET_DP,
-                    widthDp = DynamicIslandConfig.DEFAULT_WIDTH_DP,
-                    heightDp = DynamicIslandConfig.DEFAULT_HEIGHT_DP,
-                    expandedWidthDp = DynamicIslandConfig.DEFAULT_EXPANDED_WIDTH_DP,
-                    expandedMaxHeightDp = DynamicIslandConfig.DEFAULT_EXPANDED_MAX_HEIGHT_DP,
-                )
-            }
-            syncFromStore()
-            renderDynamicIslandPreferences()
-        }
-    }
-
-    private fun updateDynamicIsland(transform: (DynamicIslandConfig) -> DynamicIslandConfig) {
-        val current = MarsControlPrefsStore.load(activity)
-        val next = transform(current.dynamicIsland).clamped()
-        if (next != current.dynamicIsland) {
-            MarsControlPrefsStore.save(activity, current.copy(dynamicIsland = next))
-        }
-    }
 
     fun onTrimMemory(aggressive: Boolean) {
         cachedStorageBrief = "点击体检 / 0-Token 清理"
         if (aggressive) deferredOtaPromptShowing = false
-        if (::storageInspectorRow.isInitialized) {
+        if (isInitializedOf_storageInspectorRow()) {
             storageInspectorRow.setValue(cachedStorageBrief)
         }
-    }
-
-    private fun renderDynamicIslandPreferences() {
-        if (!::islandTuneRow.isInitialized || !::islandNotifSwitch.isInitialized ||
-            !::islandMarsAlertsSwitch.isInitialized || !::islandSensitiveSwitch.isInitialized ||
-            !::islandNotifAccessStatus.isInitialized || !::islandAccessibilityStatus.isInitialized ||
-            !::islandAccessibilityAction.isInitialized
-        ) return
-        val island = MarsControlPrefsStore.load(activity).dynamicIsland
-        islandTuneRow.setValue(
-            "胶囊 ${island.widthDp}×${island.heightDp} · 展开 ${island.expandedWidthDp}×${island.expandedMaxHeightDp} dp",
-        )
-        islandNotifSwitch.isChecked = island.notificationsEnabled
-        islandMarsAlertsSwitch.isChecked = island.preferIslandForMarsAlerts
-        islandSensitiveSwitch.isChecked = island.hideSensitiveBody
-        val granted = DynamicIslandNotificationListenerService.isNotificationAccessEnabled(activity)
-        val accessibilityBound = Mode1AccessibilityService.current != null
-        islandNotifAccessStatus.text = if (granted) {
-            "通知使用权：已授权 · 建议在系统通知设置中关闭重复悬浮横幅"
-        } else {
-            "通知使用权：未授权（开启后可接管外卖/打车/微信等全系统通知与清除同步）"
-        }
-        islandAccessibilityStatus.text = when {
-            accessibilityBound -> "无障碍服务：已开启（灵动岛转发就绪）"
-            granted -> "无障碍服务：未开启 · 还需开启无障碍服务以展示灵动岛"
-            else -> "无障碍服务：未开启（灵动岛转发依赖无障碍服务）"
-        }
-        islandAccessibilityAction.visibility = if (accessibilityBound) View.GONE else View.VISIBLE
-    }
-
-    private fun renderSpeechSettings() {
-        val mode = runtime.speechPreferences.languageMode()
-        if (::languageRow.isInitialized) {
-            languageRow.setValue(when (mode) {
-                LanguageMode.AUTO -> "自动跟随（全球语言）"
-                is LanguageMode.Fixed -> mode.locale.getDisplayName(mode.locale).ifBlank { mode.storedValue() }
-            })
-        }
-        val voice = activePersona.voice
-        val label = when (voice.provider) {
-            TtsVoiceBinding.Provider.SYSTEM_LOCAL -> voice.voiceId ?: "系统默认"
-            TtsVoiceBinding.Provider.BYOK_EXTERNAL -> voice.voiceId?.let { "外部 · $it" } ?: "外部"
-        }
-        if (::voiceRow.isInitialized) voiceRow.setValue("${activePersona.tone.label} · $label")
-        renderOfflineAsrRow()
-        renderLocalModelPicker()
-    }
-
-    private fun renderLocalModelPicker(snapshot: LocalModelPackageSnapshot = localModelPackageManager.snapshot()) {
-        if (!::voiceprintSpinner.isInitialized || !::asrSpinner.isInitialized ||
-            !::voiceprintStatusText.isInitialized || !::voiceprintProgressBar.isInitialized ||
-            !::voiceprintPrimaryButton.isInitialized || !::voiceprintUninstallButton.isInitialized ||
-            !::asrStatusText.isInitialized || !::asrProgressBar.isInitialized ||
-            !::asrPrimaryButton.isInitialized || !::asrUninstallButton.isInitialized ||
-            !::voiceprintEnrollmentBanner.isInitialized || !::voiceprintGateSwitch.isInitialized ||
-            !::voiceprintEnrollButton.isInitialized
-        ) return
-        val activeVpId = snapshot.activeVoiceprintModelId
-        val activeVpItem = activeVpId?.let { snapshot.manifest.find(LocalModelCategory.VOICEPRINT, it) }
-        val installedVp = activeVpId?.let { localModelPackageManager.installedModel(LocalModelCategory.VOICEPRINT, it) }
-        val templateStatus = activeVpId?.let { id ->
-            runtime.voiceTemplateStore.enrollmentStatusFor(
-                modelId = id,
-                expectedModelSha256 = installedVp?.primaryEntrySha256 ?: activeVpItem?.sha256,
-            )
-        }
-        val ui = VoiceModelPickerStateResolver.resolve(
-            snapshot = snapshot,
-            selectedVoiceprintId = selectedVoiceprintModelId,
-            selectedAsrId = selectedAsrModelId,
-            voiceprintTemplateStatus = templateStatus,
-            justUnlockedModelId = justUnlockedVoiceprintModelId,
-        )
-        currentVoiceModelUi = ui
-        selectedVoiceprintModelId = ui.voiceprint.selectedModelId
-        selectedAsrModelId = ui.asr.selectedModelId
-
-        renderModelBlock(
-            block = ui.voiceprint,
-            spinner = voiceprintSpinner,
-            lastOptionKeys = lastVoiceprintOptionKeys,
-            updateOptionKeys = { lastVoiceprintOptionKeys = it },
-            setSyncing = { syncingVoiceprintSpinner = it },
-            statusText = voiceprintStatusText,
-            progressBar = voiceprintProgressBar,
-            primaryButton = voiceprintPrimaryButton,
-            uninstallButton = voiceprintUninstallButton,
-        )
-        renderModelBlock(
-            block = ui.asr,
-            spinner = asrSpinner,
-            lastOptionKeys = lastAsrOptionKeys,
-            updateOptionKeys = { lastAsrOptionKeys = it },
-            setSyncing = { syncingAsrSpinner = it },
-            statusText = asrStatusText,
-            progressBar = asrProgressBar,
-            primaryButton = asrPrimaryButton,
-            uninstallButton = asrUninstallButton,
-        )
-
-        val enrollment = ui.enrollment
-        voiceprintEnrollmentBanner.text = enrollment.statusBanner
-        styleEnrollmentBanner(enrollment.bannerSemantic)
-
-        syncingVoiceprintSpinner = true
-        try {
-            voiceprintGateSwitch.isChecked = runtime.voiceTemplateStore.isGateEnabled()
-            voiceprintGateSwitch.isEnabled = runtime.voiceTemplateStore.loadConfiguration() != null
-        } finally {
-            syncingVoiceprintSpinner = false
-        }
-
-        voiceprintEnrollButton.text = enrollment.enrollButtonLabel
-        voiceprintEnrollButton.alpha = if (enrollment.canEnroll) 1.0f else 0.72f
-        renderLocalLlmCatalog(snapshot)
-    }
-
-    private fun renderModelBlock(
-        block: VoiceModelPickerBlockState,
-        spinner: Spinner,
-        lastOptionKeys: List<Pair<String, String>>,
-        updateOptionKeys: (List<Pair<String, String>>) -> Unit,
-        setSyncing: (Boolean) -> Unit,
-        statusText: TextView,
-        progressBar: ProgressBar,
-        primaryButton: TextView,
-        uninstallButton: TextView,
-    ) {
-        val nextKeys = block.options.map { it.modelId to it.dropdownLabel }
-        setSyncing(true)
-        try {
-            if (nextKeys != lastOptionKeys) {
-                updateOptionKeys(nextKeys)
-                val labels = block.options.map(VoiceModelDropdownOption::dropdownLabel)
-                spinner.adapter = MarsThemedSpinnerAdapter(
-                    activity,
-                    labels,
-                    palette = palette,
-                    selectedIndex = { spinner.selectedItemPosition },
-                )
-            }
-            if (block.selectedIndex in 0 until block.options.size && spinner.selectedItemPosition != block.selectedIndex) {
-                spinner.setSelection(block.selectedIndex)
-            }
-        } finally {
-            setSyncing(false)
-        }
-
-        statusText.text = block.statusLine
-        val statusRole = when (block.statusSemantic) {
-            MarsSemantic.DANGER -> Role.DANGER_TEXT
-            MarsSemantic.SUCCESS -> Role.SUCCESS_TEXT
-            else -> Role.SECONDARY_TEXT
-        }
-        MarsLegacyPanelStyler.mark(statusText, statusRole)
-        MarsLegacyPanelStyler.apply(statusText, palette)
-
-        when (val pct = block.progressPercent) {
-            null -> {
-                if (block.primaryAction is ModelPrimaryAction.Verifying) {
-                    progressBar.visibility = View.VISIBLE
-                    val animEnabled = android.animation.ValueAnimator.areAnimatorsEnabled()
-                    progressBar.isIndeterminate = animEnabled
-                    if (!animEnabled) progressBar.progress = 100
-                } else {
-                    progressBar.visibility = View.GONE
-                    progressBar.isIndeterminate = false
-                }
-            }
-            else -> {
-                progressBar.visibility = View.VISIBLE
-                progressBar.isIndeterminate = false
-                progressBar.progress = pct.coerceIn(0, 100)
-            }
-        }
-        progressBar.progressTintList = android.content.res.ColorStateList.valueOf(palette.accentPrimary)
-        progressBar.indeterminateTintList = android.content.res.ColorStateList.valueOf(palette.accentPrimary)
-        progressBar.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(palette.bgSurfaceAlt)
-
-        when (val act = block.primaryAction) {
-            is ModelPrimaryAction.DownloadAndActivate -> {
-                primaryButton.text = act.label
-                primaryButton.isEnabled = block.selectedModelId != null
-                primaryButton.isSelected = false
-                MarsLegacyPanelStyler.mark(primaryButton, Role.PRIMARY_ACTION)
-            }
-            is ModelPrimaryAction.RetryDownload -> {
-                primaryButton.text = act.label
-                primaryButton.isEnabled = true
-                primaryButton.isSelected = false
-                MarsLegacyPanelStyler.mark(primaryButton, Role.PRIMARY_ACTION)
-            }
-            is ModelPrimaryAction.Downloading -> {
-                primaryButton.text = "取消"
-                primaryButton.isEnabled = true
-                primaryButton.isSelected = false
-                MarsLegacyPanelStyler.mark(primaryButton, Role.DANGER_ACTION)
-            }
-            is ModelPrimaryAction.Verifying -> {
-                primaryButton.text = "正在校验 SHA-256…"
-                primaryButton.isEnabled = false
-                primaryButton.isSelected = false
-                MarsLegacyPanelStyler.mark(primaryButton, Role.SECONDARY_ACTION)
-            }
-            is ModelPrimaryAction.ActivateInstalled -> {
-                primaryButton.text = act.label
-                primaryButton.isEnabled = true
-                primaryButton.isSelected = false
-                MarsLegacyPanelStyler.mark(primaryButton, Role.PRIMARY_ACTION)
-            }
-            is ModelPrimaryAction.ActiveReady -> {
-                primaryButton.text = act.label
-                primaryButton.isEnabled = false
-                primaryButton.isSelected = true
-                MarsLegacyPanelStyler.mark(primaryButton, Role.PRIMARY_ACTION)
-            }
-        }
-        MarsLegacyPanelStyler.apply(primaryButton, palette)
-
-        uninstallButton.visibility = if (block.canUninstall && !block.isDownloading) View.VISIBLE else View.GONE
-        if (uninstallButton.visibility == View.VISIBLE) {
-            MarsLegacyPanelStyler.apply(uninstallButton, palette)
-        }
-    }
-
-    private fun styleEnrollmentBanner(semantic: MarsSemantic) {
-        if (!::voiceprintEnrollmentBanner.isInitialized) return
-        val bg = palette.badgeContainer(semantic)
-        val stroke = if (semantic == MarsSemantic.NEUTRAL) palette.borderSubtle else palette.accent(semantic)
-        val textColor = if (semantic == MarsSemantic.NEUTRAL) palette.textSecondary else palette.ink(semantic)
-        voiceprintEnrollmentBanner.background = MarsLegacyPanelStyler.rounded(activity, bg, stroke, 12)
-        voiceprintEnrollmentBanner.setTextColor(textColor)
-    }
-
-    internal fun importOfflineAsrZip(packId: String, openStream: () -> InputStream?) {
-        Toast.makeText(activity, "正在校验并导入离线语音模型…", Toast.LENGTH_SHORT).show()
-        runtime.offlineVoicePackManager.importZipAsync(packId, openStream) { result ->
-            mainHandler.post {
-                if (activity.isDestroyed || activity.isFinishing) return@post
-                renderOfflineAsrRow()
-                renderLocalModelPicker()
-                val msg = result.fold(
-                    onSuccess = { pack -> "已导入离线模型：${pack.descriptor.displayName}" },
-                    onFailure = { err -> "导入失败：${err.message ?: "请检查压缩包内容"}" },
-                )
-                Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun renderOfflineAsrRow(snapshot: OfflineVoicePackSnapshot = runtime.offlineVoicePackManager.snapshot()) {
-        if (!::offlineAsrRow.isInitialized) return
-        val downloading = snapshot.packStates.values.filterIsInstance<OfflineVoicePackInstallState.Downloading>().firstOrNull()
-        val verifying = snapshot.packStates.values.any { it is OfflineVoicePackInstallState.Verifying }
-        val active = snapshot.activeInstalledPack
-        val valueText = when {
-            downloading != null -> "正在下载模型… ${downloading.percent}%"
-            verifying -> "正在校验模型完整性…"
-            active != null -> {
-                val installedMb = ((snapshot.packStates[active.id] as? OfflineVoicePackInstallState.Installed)
-                    ?.installedBytes ?: 0L) / (1024L * 1024L)
-                val shortName = when (active.id) {
-                    OfflineVoicePackCatalog.PACK_STREAMING_PARAFORMER -> "Paraformer"
-                    OfflineVoicePackCatalog.PACK_STREAMING_ZIPFORMER -> "Zipformer+标点"
-                    else -> "SenseVoice"
-                }
-                val modeLabel = if (snapshot.routingMode == OfflineAsrRoutingMode.LOCAL_FIRST) "本地优先" else "自动兜底"
-                val refinement = if (snapshot.twoPassEnabled && snapshot.isTwoPassReady) " · 二遍精修" else ""
-                "$modeLabel · $shortName（${installedMb.coerceAtLeast(1)} MB）$refinement"
-            }
-            else -> "未安装（0 MB）· 仅在线"
-        }
-        offlineAsrRow.setValue(valueText)
-    }
-
-    private fun showOfflineAsrManagerDialog() {
-        val manager = runtime.offlineVoicePackManager
-        val container = column()
-        container.addView(
-            text("默认走「自动兜底」：联网正常时用系统语音，断网或遇到系统错误时自动切入已选的本地模型；也可手动改为「优先本地离线」。", 12f, Role.SECONDARY_TEXT),
-            spaced(4),
-        )
-        val routingModes = listOf(OfflineAsrRoutingMode.AUTO_FALLBACK, OfflineAsrRoutingMode.LOCAL_FIRST)
-        val routingControl = MarsSegmentedControlView(activity).apply {
-            applyPalette(palette)
-            val snap = manager.snapshot()
-            setOptions(
-                listOf("自动兜底（默认）", "优先本地离线"),
-                routingModes.indexOf(snap.routingMode).coerceAtLeast(0),
-            ) { index ->
-                val chosen = routingModes[index]
-                manager.setRoutingMode(chosen)
-                renderOfflineAsrRow()
-            }
-        }
-        container.addView(routingControl, spaced(8))
-
-        val initialSnapshot = manager.snapshot()
-        container.addView(switchRow("二遍识别（Paraformer 流式上屏 + SenseVoice 标点精修）", initialSnapshot.twoPassEnabled) { enabled ->
-            manager.setTwoPassEnabled(enabled)
-        }, spaced(4))
-        container.addView(text("双模型同驻峰值内存约 600–850 MB。启用后需同时安装 Paraformer 流式模型与 SenseVoice 小模型。", 12f, Role.HINT), spaced(2))
-        container.addView(switchRow("系统麦克风降噪（NoiseSuppressor）", initialSnapshot.noiseSuppressionEnabled) { enabled ->
-            manager.setNoiseSuppressionEnabled(enabled)
-        }, spaced(4))
-        val correctionButtonRef = arrayOfNulls<TextView>(1)
-        val correctionButton = action(
-            "本地专有名词纠错词表（已配置 ${AsrTextPostProcessor.parseCorrectionRules(initialSnapshot.customCorrectionsRaw).size} 条）",
-            Role.SECONDARY_ACTION,
-        ) {
-            val editor = EditText(activity).apply {
-                setText(manager.currentConfig().customCorrectionsRaw)
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-                minLines = 6
-                maxLines = 12
-                gravity = Gravity.TOP or Gravity.START
-                hint = "错词=正词，每行一条；最多 100 条，# 开头为注释"
-            }
-            val editorContainer = column().apply {
-                setPadding(activity.dp(20), activity.dp(8), activity.dp(20), activity.dp(4))
-                addView(text("格式为 错词=正词，每行一条，最多 100 条，支持 # 注释；右侧正词也会参与模糊拼音纠错和 Zipformer 原生热词。", 12f, Role.HINT))
-                addView(editor, spaced(8))
-            }
-            showMarsOpsDialog(
-                marsOpsDialog("本地专有名词纠错词表")
-                    .setView(editorContainer)
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("保存") { _, _ ->
-                        manager.setCustomCorrectionsRaw(editor.text.toString())
-                        correctionButtonRef[0]?.text = "本地专有名词纠错词表（已配置 ${AsrTextPostProcessor.parseCorrectionRules(editor.text.toString()).size} 条）"
-                    },
-            )
-        }
-        correctionButtonRef[0] = correctionButton
-        container.addView(correctionButton, spaced(4))
-        val twoPassStatus = text("", 12f, Role.HINT)
-        fun updateTwoPassStatus(snap: OfflineVoicePackSnapshot) {
-            val missing = buildList {
-                if (snap.packStates[OfflineVoicePackCatalog.PACK_STREAMING_PARAFORMER] !is OfflineVoicePackInstallState.Installed) add("Paraformer 流式模型")
-                if (snap.packStates[OfflineVoicePackCatalog.PACK_SENSE_VOICE_SMALL] !is OfflineVoicePackInstallState.Installed) add("SenseVoice 小模型")
-            }
-            twoPassStatus.text = if (missing.isEmpty()) "双遍识别所需的两个模型均已安装。" else "二遍识别还缺少：${missing.joinToString("、")}。"
-        }
-        updateTwoPassStatus(initialSnapshot)
-        container.addView(twoPassStatus, spaced(2))
-
-        val cardsContainer = column()
-        container.addView(cardsContainer, spaced(10))
-
-        fun renderPackCards(snap: OfflineVoicePackSnapshot) {
-            cardsContainer.removeAllViews()
-            renderOfflineAsrRow(snap)
-            updateTwoPassStatus(snap)
-            for (pack in manager.catalog()) {
-                cardsContainer.addView(buildOfflinePackCard(pack, snap), spaced(8))
-            }
-        }
-
-        renderPackCards(manager.snapshot())
-        val listener: (OfflineVoicePackSnapshot) -> Unit = { snap ->
-            mainHandler.post {
-                if (!activity.isDestroyed && !activity.isFinishing) {
-                    renderPackCards(snap)
-                }
-            }
-        }
-        manager.addListener(listener)
-
-        val builder = MarsLegacyPanelStyler.dialogBuilder(activity, palette)
-            .setTitle("离线语音模型（sherpa-onnx）")
-            .setView(scrollFields(container))
-            .setPositiveButton("完成", null)
-        val dialog = MarsLegacyPanelStyler.showDialog(builder, palette)
-        dialog.setOnDismissListener {
-            manager.removeListener(listener)
-            renderOfflineAsrRow()
-        }
-    }
-
-    private fun buildOfflinePackCard(
-        pack: OfflineVoicePackDescriptor,
-        snap: OfflineVoicePackSnapshot,
-    ): LinearLayout {
-        val manager = runtime.offlineVoicePackManager
-        val state = snap.packStates[pack.id] ?: OfflineVoicePackInstallState.NotInstalled
-        val isActive = snap.activePackId == pack.id && state is OfflineVoicePackInstallState.Installed
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(activity.dp(12), activity.dp(10), activity.dp(12), activity.dp(10))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(palette.bgSurface)
-                setStroke(activity.dp(1), if (isActive) palette.accentPrimary else palette.borderSubtle)
-                cornerRadius = activity.dp(10).toFloat()
-            }
-        }
-        card.addView(text(pack.displayName, 14f, Role.PRIMARY_TEXT).apply { setTypeface(typeface, Typeface.BOLD) })
-        card.addView(text("${pack.badge} · 约 ${pack.approxDiskMb} MB · 内存 ${pack.approxRamMb}", 12f, Role.HINT), spaced(2))
-        card.addView(text(pack.summary, 12f, Role.SECONDARY_TEXT), spaced(4))
-
-        val statusLine = when (state) {
-            OfflineVoicePackInstallState.NotInstalled -> "状态：未安装（0 MB）"
-            is OfflineVoicePackInstallState.Downloading -> {
-                val dlMb = state.downloadedBytes / (1024L * 1024L)
-                val totMb = (state.totalBytes / (1024L * 1024L)).coerceAtLeast(1L)
-                "状态：下载中（第 ${state.fileIndex}/${state.fileCount} 个文件 · ${state.percent}% · $dlMb/$totMb MB）"
-            }
-            OfflineVoicePackInstallState.Verifying -> "状态：正在校验 SHA-256 摘要…"
-            is OfflineVoicePackInstallState.Installed -> {
-                val mb = (state.installedBytes / (1024L * 1024L)).coerceAtLeast(1L)
-                if (isActive) "状态：已安装（$mb MB）· 当前本地模型 ✓" else "状态：已安装（$mb MB）"
-            }
-            is OfflineVoicePackInstallState.Error -> "状态：失败（${state.message}）"
-        }
-        card.addView(
-            text(
-                statusLine,
-                12f,
-                if (state is OfflineVoicePackInstallState.Error) Role.DANGER_TEXT else Role.PRIMARY_TEXT,
-            ).apply {
-                if (isActive) setTypeface(typeface, Typeface.BOLD)
-            },
-            spaced(6),
-        )
-
-        val btnRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        when (state) {
-            OfflineVoicePackInstallState.NotInstalled, is OfflineVoicePackInstallState.Error -> {
-                btnRow.addView(
-                    action("下载模型", Role.PRIMARY_ACTION) {
-                        manager.startDownload(pack.id)
-                    },
-                    LinearLayout.LayoutParams(0, -2, 1f),
-                )
-                btnRow.addView(
-                    action("导入 .zip", Role.SECONDARY_ACTION) {
-                        openOfflineAsrZip(pack.id)
-                    },
-                    LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(8) },
-                )
-            }
-            is OfflineVoicePackInstallState.Downloading -> {
-                btnRow.addView(
-                    action("取消下载", Role.SECONDARY_ACTION) {
-                        manager.cancelDownload(pack.id)
-                    },
-                    LinearLayout.LayoutParams(-1, -2),
-                )
-            }
-            OfflineVoicePackInstallState.Verifying -> {
-                btnRow.addView(
-                    action("正在校验…", Role.SECONDARY_ACTION) {}.apply { isEnabled = false },
-                    LinearLayout.LayoutParams(-1, -2),
-                )
-            }
-            is OfflineVoicePackInstallState.Installed -> {
-                if (isActive) {
-                    btnRow.addView(
-                        action("当前使用中 ✓", Role.SECONDARY_ACTION) {}.apply { isEnabled = false },
-                        LinearLayout.LayoutParams(0, -2, 1.2f),
-                    )
-                } else {
-                    btnRow.addView(
-                        action("设为本地模型", Role.PRIMARY_ACTION) {
-                            manager.setActivePack(pack.id)
-                            Toast.makeText(activity, "已切换本地离线模型：${pack.displayName}", Toast.LENGTH_SHORT).show()
-                        },
-                        LinearLayout.LayoutParams(0, -2, 1.2f),
-                    )
-                }
-                btnRow.addView(
-                    action("清理", Role.SECONDARY_ACTION) {
-                        manager.deletePack(pack.id)
-                        Toast.makeText(activity, "已清理：${pack.displayName}", Toast.LENGTH_SHORT).show()
-                    },
-                    LinearLayout.LayoutParams(0, -2, 0.8f).apply { marginStart = activity.dp(8) },
-                )
-            }
-        }
-        card.addView(btnRow, spaced(8))
-        return card
     }
 
     private fun chooseLanguage() {
@@ -4102,12 +1780,12 @@ internal class SettingsPanelSection(
     }
 
     private fun choosePersonaVoice() {
-        if (!::voiceRow.isInitialized) return
+        if (!isInitializedOf_voiceRow()) return
         val config = activePersona
         voiceRow.isEnabled = false
         runtime.listSystemVoices { voices ->
             if (activity.isDestroyed || activity.isFinishing) return@listSystemVoices
-            if (::voiceRow.isInitialized) voiceRow.isEnabled = true
+            if (isInitializedOf_voiceRow()) voiceRow.isEnabled = true
             val draft = config.voice
             val content = column()
             val ids = (listOf(null) + voices.map { it.id } + listOfNotNull(
@@ -4295,22 +1973,25 @@ internal class SettingsPanelSection(
         this@addChoice.addView(this)
     }
 
-    private fun scrollFields(content: LinearLayout) = android.widget.ScrollView(activity).apply {
+    private fun scrollFields(content: LinearLayout) = scrollFieldsForDialog(content)
+
+    internal fun scrollFieldsForDialog(content: LinearLayout) = android.widget.ScrollView(activity).apply {
         val padding = (20 * resources.displayMetrics.density).toInt()
-        setPadding(padding, 0, padding, 0)
+        clipToPadding = false
+        setPadding(padding, 0, padding, activity.dp(16))
         addView(content)
     }
 
     private fun personaNotice(message: String) = Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
 
     private fun renderPersona() {
-        if (!::personaRow.isInitialized || !::personaEditor.isInitialized) return
+        if (!isInitializedOf_personaRow() || !isInitializedOf_personaEditor()) return
         personaRow.setValue(if (selectedPersona == activePersona.preference.style) activePersona.name else selectedPersona.label)
         personaEditor.visibility = if (selectedPersona == PersonaStyle.CUSTOM) View.VISIBLE else View.GONE
     }
 
     private fun loadPersona() {
-        if (!::personaRow.isInitialized) return
+        if (!isInitializedOf_personaRow()) return
         personaRow.isEnabled = false
         runtime.runChatIo {
             val loaded = runCatching { runtime.soulDocument.configuration() to runtime.soulDocument.customPersonaText() }
@@ -4319,11 +2000,11 @@ internal class SettingsPanelSection(
                 loaded.onSuccess { (config, customText) ->
                     activePersona = config
                     selectedPersona = config.preference.style
-                    if (::personaInput.isInitialized) personaInput.setText(customText)
+                    if (isInitializedOf_personaInput()) personaInput.setText(customText)
                     renderPersona()
                     renderSpeechSettings()
                 }
-                if (::personaRow.isInitialized) personaRow.isEnabled = true
+                if (isInitializedOf_personaRow()) personaRow.isEnabled = true
             }
         }
     }
@@ -4334,7 +2015,7 @@ internal class SettingsPanelSection(
             activity, palette, "交流风格", options.map(PersonaStyle::label), selectedPersona.ordinal,
         ) { index ->
             val style = options[index]
-            if (style == PersonaStyle.CUSTOM && (!::personaInput.isInitialized || personaInput.text.isBlank())) {
+            if (style == PersonaStyle.CUSTOM && (!isInitializedOf_personaInput() || personaInput.text.isBlank())) {
                 selectedPersona = style
                 renderPersona()
             } else {
@@ -4344,15 +2025,15 @@ internal class SettingsPanelSection(
     }
 
     private fun savePersona(style: PersonaStyle) {
-        if (!::personaSave.isInitialized || !personaSave.isEnabled) return
-        val customText = if (style == PersonaStyle.CUSTOM && ::personaInput.isInitialized) {
+        if (!isInitializedOf_personaSave() || !personaSave.isEnabled) return
+        val customText = if (style == PersonaStyle.CUSTOM && isInitializedOf_personaInput()) {
             personaInput.text.toString()
         } else ""
         if (style == PersonaStyle.CUSTOM) {
             selectedPersona = style
             renderPersona()
         }
-        if (::personaRow.isInitialized) personaRow.isEnabled = false
+        if (isInitializedOf_personaRow()) personaRow.isEnabled = false
         personaSave.isEnabled = false
         runtime.runChatIo {
             val saved = runCatching {
@@ -4361,12 +2042,12 @@ internal class SettingsPanelSection(
             }
             mainHandler.post {
                 if (activity.isDestroyed) return@post
-                if (::personaRow.isInitialized) personaRow.isEnabled = true
-                if (::personaSave.isInitialized) personaSave.isEnabled = true
+                if (isInitializedOf_personaRow()) personaRow.isEnabled = true
+                if (isInitializedOf_personaSave()) personaSave.isEnabled = true
                 saved.onSuccess {
                     activePersona = it
                     selectedPersona = it.preference.style
-                    if (::personaInput.isInitialized) {
+                    if (isInitializedOf_personaInput()) {
                         personaInput.error = null
                         if (selectedPersona == PersonaStyle.CUSTOM) personaInput.setText(it.preference.customText)
                     }
@@ -4375,7 +2056,7 @@ internal class SettingsPanelSection(
                 }.onFailure {
                     val message = (it as? IllegalArgumentException)?.message ?: "交流风格暂时无法保存。"
                     if (style == PersonaStyle.CUSTOM) {
-                        if (::personaInput.isInitialized) personaInput.error = message
+                        if (isInitializedOf_personaInput()) personaInput.error = message
                     } else {
                         android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_SHORT).show()
                     }
@@ -4681,12 +2362,12 @@ internal class SettingsPanelSection(
     }
 
     private fun updateCustomBudgetRowValue() {
-        if (!::customBudgetRow.isInitialized) return
+        if (!isInitializedOf_customBudgetRow()) return
         customBudgetRow.setValue("单次 ${cloud.taskStepLimit}步 · 当日 ${cloud.dailyStepLimit}步")
     }
 
     private fun refreshPermissionRows() {
-        if (!::accessibilityPermRow.isInitialized) return
+        if (!isInitializedOf_accessibilityPermRow()) return
         val accState = runtime.accessibilityHealth.state()
         val acc = accState.label
         val batteryIgnored = runtime.accessibilityHealth.isIgnoringBatteryOptimizations()
@@ -4696,11 +2377,11 @@ internal class SettingsPanelSection(
         val loc = if (activity.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) "已授权" else "未授权"
-        if (::accessibilityPermRow.isInitialized) accessibilityPermRow.setValue(acc)
-        if (::batteryPermRow.isInitialized) {
+        if (isInitializedOf_accessibilityPermRow()) accessibilityPermRow.setValue(acc)
+        if (isInitializedOf_batteryPermRow()) {
             batteryPermRow.setValue(if (batteryIgnored) "不受限制（已放行）" else "受限制（易断无障碍）")
         }
-        if (::keepAliveCheckupRow.isInitialized) {
+        if (isInitializedOf_keepAliveCheckupRow()) {
             keepAliveCheckupRow.setValue(
                 when {
                     !batteryIgnored && recentForceStop != null -> "上次被系统强停 · 待处理"
@@ -4710,78 +2391,17 @@ internal class SettingsPanelSection(
                 },
             )
         }
-        if (::overlayPermRow.isInitialized) overlayPermRow.setValue(overlay)
-        if (::notificationPermRow.isInitialized) notificationPermRow.setValue(notif)
-        if (::locationPermRow.isInitialized) locationPermRow.setValue(loc)
-    }
-
-    fun openBatteryKeepAliveSettings() {
-        val profile = org.mobileagent.v2.app.fastbrain.OemCheckupProfile.forManufacturer(
-            Build.MANUFACTURER.orEmpty(), Build.VERSION.SDK_INT,
-        )
-        val item = OemCheckupNavigator.batteryWhitelistItem(profile, activity.packageName)
-        val outcome = OemCheckupNavigator.launchOnAndroid(activity, item)
-        showCheckupFeedback(outcome.detail)
-        if (!outcome.launched || outcome.fellBackToAppDetails) {
-            Toast.makeText(activity, outcome.detail, Toast.LENGTH_LONG).show()
-        }
-    }
-
-    fun showKeepAliveCheckupDialog() {
-        val profile = org.mobileagent.v2.app.fastbrain.OemCheckupProfile.forManufacturer(
-            Build.MANUFACTURER.orEmpty(), Build.VERSION.SDK_INT,
-        )
-        val accState = runtime.accessibilityHealth.state()
-        val batteryIgnored = runtime.accessibilityHealth.isIgnoringBatteryOptimizations()
-        val recentForceStop = runtime.accessibilityHealth.recentForceStopDiagnosis()
-        val latestExit = runtime.accessibilityHealth.latestExitDiagnosis()
-        val container = column().apply {
-            setPadding(activity.dp(16), activity.dp(8), activity.dp(16), activity.dp(12))
-        }
-        val statusSummary = buildString {
-            appendLine("• 无障碍服务：${accState.label}")
-            appendLine("• 电池优化白名单：${if (batteryIgnored) "不受限制（已放行）" else "受限制（切后台可能被杀）"}")
-            val exitLine = recentForceStop?.let { "上次检测到系统强停 (${it.tag})" }
-                ?: latestExit?.let { "${it.kind.label} (${it.tag})" }
-                ?: "暂无强停记录"
-            append("• 最近退出诊断：$exitLine")
-        }
-        container.addView(text(statusSummary, 13f, Role.PRIMARY_TEXT), spaced(4))
-        if (recentForceStop != null || !batteryIgnored) {
-            container.addView(
-                text(
-                    "检测到系统后台策略曾强停 Abel 或电池仍受限。请按下方顺序点选完成，系统不再强停后无障碍即可长期在线。",
-                    12f, Role.DANGER_ACTION,
-                ),
-                spaced(6),
-            )
-        }
-        val items = OemCheckupNavigator.buildChecklist(profile, activity.packageName)
-        for (item in items) {
-            container.addView(heading(item.title), spaced(10))
-            container.addView(text(item.detail, 12f, Role.HINT), spaced(2))
-            container.addView(
-                action(item.buttonLabel, Role.SECONDARY_ACTION) {
-                    val outcome = OemCheckupNavigator.launchOnAndroid(activity, item)
-                    showCheckupFeedback(outcome.detail)
-                },
-                spaced(6),
-            )
-        }
-        val scroll = ScrollView(activity).apply { addView(container) }
-        val builder = MarsLegacyPanelStyler.dialogBuilder(activity, palette)
-            .setTitle("${OemCheckupNavigator.vendorDisplayName(profile.vendor)} 防断连保活体检")
-            .setView(scroll)
-            .setNegativeButton("关闭", null)
-        MarsLegacyPanelStyler.showDialog(builder, palette)
+        if (isInitializedOf_overlayPermRow()) overlayPermRow.setValue(overlay)
+        if (isInitializedOf_notificationPermRow()) notificationPermRow.setValue(notif)
+        if (isInitializedOf_locationPermRow()) locationPermRow.setValue(loc)
     }
 
     private fun refreshPathwayInlineStatsAsync() {
-        if (!::pathwayStatsInlineText.isInitialized) return
+        if (!isInitializedOf_pathwayStatsInlineText()) return
         runtime.runIo {
             val summary = runCatching { runtime.semanticPathwayStore.stats().formatCompactLine() }.getOrNull()
             mainHandler.post {
-                if (activity.isDestroyed || !::pathwayStatsInlineText.isInitialized) return@post
+                if (activity.isDestroyed || !isInitializedOf_pathwayStatsInlineText()) return@post
                 pathwayStatsInlineText.text = ModelOrchestrationCopy.pathwayStatsText(
                     compactLine = summary,
                     developerMode = isDeveloperModeEnabled(),
@@ -4805,17 +2425,18 @@ internal class SettingsPanelSection(
                 cachedStorageBrief = brief
                 mainHandler.post {
                     if (activity.isDestroyed) return@post
-                    if (::storageInspectorRow.isInitialized) storageInspectorRow.setValue(cachedStorageBrief)
+                    if (isInitializedOf_storageInspectorRow()) storageInspectorRow.setValue(cachedStorageBrief)
                     refreshHomeSummaries()
                 }
             }
         }
     }
 
-    private fun refreshHomeSummaries() {
+    internal fun refreshHomeSummaries() {
         if (categoryRows.isEmpty()) return
+        refreshManagedPhoneRow()
         updateMarsOpsRows()
-        if (::abelWorkTunnelRow.isInitialized) refreshAbelWorkTunnelSummary(rescan = true)
+        if (isInitializedOf_abelWorkTunnelRow()) refreshAbelWorkTunnelSummary(rescan = true)
         val control = MarsControlPrefsStore.load(activity)
         val l3Label = EFFORT_OPTIONS[cloud.reasoningEffort] ?: cloud.reasoningEffort.name
         val l2Resolved = EFFORT_OPTIONS[cloud.resolvedFlashEffort()] ?: cloud.resolvedFlashEffort().name
@@ -4856,37 +2477,40 @@ internal class SettingsPanelSection(
     }
 
     private fun renderFolds() {
-        if (::credentials.isInitialized) {
+        if (isInitializedOf_modelConfigCard()) {
+            MarsMotionKit.beginSpringTransition(modelConfigCard)
+        }
+        if (isInitializedOf_credentials()) {
             credentials.visibility = if (layout.apiCredentialsExpanded) View.VISIBLE else View.GONE
         }
         val saved = !profile.apiKey.isNullOrBlank()
-        if (::credentialsRow.isInitialized) {
+        if (isInitializedOf_credentialsRow()) {
             credentialsRow.setTitle(if (saved) "API 凭据 · 已加密保存" else "API 凭据")
             credentialsRow.setExpanded(layout.apiCredentialsExpanded)
         }
-        if (::missingKeyBanner.isInitialized) {
+        if (isInitializedOf_missingKeyBanner()) {
             missingKeyBanner.visibility = if (ready && !saved) View.VISIBLE else View.GONE
         }
     }
 
-    private fun isDeveloperModeEnabled(): Boolean =
+    internal fun isDeveloperModeEnabled(): Boolean =
         runCatching { MarsControlPrefsStore.load(activity).developerToolsEnabled }.getOrDefault(false)
 
     private fun applyModelOrchestrationCopy(developerMode: Boolean) {
-        if (::effortRow.isInitialized) effortRow.setTitle(ModelOrchestrationCopy.effortRowTitle(developerMode))
-        if (::flashEffortRow.isInitialized) flashEffortRow.setTitle(ModelOrchestrationCopy.flashEffortRowTitle(developerMode))
-        if (::orchestrationHintText.isInitialized) orchestrationHintText.text = ModelOrchestrationCopy.orchestrationHint(developerMode)
-        if (::fastOrchestratorSwitch.isInitialized) fastOrchestratorSwitch.text = ModelOrchestrationCopy.fastOrchestratorSwitchTitle(developerMode)
-        if (::flashModelRow.isInitialized) flashModelRow.setTitle(ModelOrchestrationCopy.flashModelRowTitle(developerMode))
-        if (::pathwayModeRow.isInitialized) pathwayModeRow.setTitle(ModelOrchestrationCopy.pathwayModeRowTitle(developerMode))
+        if (isInitializedOf_effortRow()) effortRow.setTitle(ModelOrchestrationCopy.effortRowTitle(developerMode))
+        if (isInitializedOf_flashEffortRow()) flashEffortRow.setTitle(ModelOrchestrationCopy.flashEffortRowTitle(developerMode))
+        if (isInitializedOf_orchestrationHintText()) orchestrationHintText.text = ModelOrchestrationCopy.orchestrationHint(developerMode)
+        if (isInitializedOf_fastOrchestratorSwitch()) fastOrchestratorSwitch.text = ModelOrchestrationCopy.fastOrchestratorSwitchTitle(developerMode)
+        if (isInitializedOf_flashModelRow()) flashModelRow.setTitle(ModelOrchestrationCopy.flashModelRowTitle(developerMode))
+        if (isInitializedOf_pathwayModeRow()) pathwayModeRow.setTitle(ModelOrchestrationCopy.pathwayModeRowTitle(developerMode))
     }
 
     private fun renderControlPreferences() {
         val control = MarsControlPrefsStore.load(activity)
         applyModelOrchestrationCopy(control.developerToolsEnabled)
         updateMarsOpsRows()
-        if (::shortcutRow.isInitialized) shortcutRow.setValue(EMERGENCY_SHORTCUTS[emergencyShortcutIndex()])
-        if (::autonomyLevelRow.isInitialized) {
+        if (isInitializedOf_shortcutRow()) shortcutRow.setValue(EMERGENCY_SHORTCUTS[emergencyShortcutIndex()])
+        if (isInitializedOf_autonomyLevelRow()) {
             val nowMs = System.currentTimeMillis()
             val effective = control.effectiveAutonomyLevel(nowMs = nowMs, elderCare = runtime.elderCare)
             val summary = when {
@@ -4899,15 +2523,15 @@ internal class SettingsPanelSection(
             }
             autonomyLevelRow.setValue(summary)
         }
-        if (::hideIdleSwitch.isInitialized) hideIdleSwitch.isChecked = control.hideEdgeHandleWhenIdle
-        if (::developerSwitch.isInitialized) developerSwitch.isChecked = control.developerToolsEnabled
-        if (::priceSwitch.isInitialized) {
+        if (isInitializedOf_hideIdleSwitch()) hideIdleSwitch.isChecked = control.hideEdgeHandleWhenIdle
+        if (isInitializedOf_developerSwitch()) developerSwitch.isChecked = control.developerToolsEnabled
+        if (isInitializedOf_priceSwitch()) {
             priceSwitch.isChecked = control.canUsePriceComparison
             priceSwitch.visibility = if (control.developerToolsEnabled) View.VISIBLE else View.GONE
         }
-        if (::fastOrchestratorSwitch.isInitialized) fastOrchestratorSwitch.isChecked = control.fastOrchestratorEnabled
-        if (::localModelSwitch.isInitialized) localModelSwitch.isChecked = control.preferLocalEmbeddedModel
-        if (::pathwayModeRow.isInitialized) {
+        if (isInitializedOf_fastOrchestratorSwitch()) fastOrchestratorSwitch.isChecked = control.fastOrchestratorEnabled
+        if (isInitializedOf_localModelSwitch()) localModelSwitch.isChecked = control.preferLocalEmbeddedModel
+        if (isInitializedOf_pathwayModeRow()) {
             pathwayModeRow.setValue(
                 ModelOrchestrationCopy.pathwayModeLabel(
                     modeName = control.pathwayExecutionMode.name,
@@ -4916,13 +2540,13 @@ internal class SettingsPanelSection(
                 ),
             )
         }
-        if (::localModelStatusText.isInitialized) {
+        if (isInitializedOf_localModelStatusText()) {
             localModelStatusText.text = "端侧本地模型：${runtime.localEmbeddedModelEngine.inspectState().label}"
         }
-        if (::developerDetails.isInitialized) {
+        if (isInitializedOf_developerDetails()) {
             developerDetails.visibility = if (control.developerToolsEnabled) View.VISIBLE else View.GONE
         }
-        if (::storageInspectorRow.isInitialized) storageInspectorRow.setValue(cachedStorageBrief)
+        if (isInitializedOf_storageInspectorRow()) storageInspectorRow.setValue(cachedStorageBrief)
         renderDynamicIslandPreferences()
         refreshHomeSummaries()
     }
@@ -5030,7 +2654,7 @@ internal class SettingsPanelSection(
             .indexOf(KeyBindingAction.EMERGENCY_STOP) + 1
     }
 
-    private fun chooseProvider() {
+    internal fun chooseProvider() {
         val providers = ModelProviderPreset.entries
         MarsLegacyPanelStyler.showSingleChoice(
             activity, palette, "服务商", providers.map { it.label }, profile.provider.ordinal,
@@ -5080,7 +2704,7 @@ internal class SettingsPanelSection(
         }
     }
 
-    private fun editModelId(title: String, current: String, onSave: (String) -> Unit) {
+    internal fun editModelId(title: String, current: String, onSave: (String) -> Unit) {
         val input = EditText(activity).apply {
             setSingleLine(true)
             hint = "模型 ID"
@@ -5108,7 +2732,7 @@ internal class SettingsPanelSection(
         }
     }
 
-    private fun setModel(slot: ModelSlot, id: String, primary: Boolean) {
+    internal fun setModel(slot: ModelSlot, id: String, primary: Boolean) {
         val current = currentProfile()
         val next = when {
             primary -> current.withPrimaryModel(id)
@@ -5126,8 +2750,8 @@ internal class SettingsPanelSection(
     }
 
     private fun syncProfileInputs() {
-        if (::baseUrl.isInitialized) baseUrl.setText(profile.baseUrl)
-        if (::apiKey.isInitialized) {
+        if (isInitializedOf_baseUrl()) baseUrl.setText(profile.baseUrl)
+        if (isInitializedOf_apiKey()) {
             apiKey.text.clear()
             apiKey.hint = if (profile.apiKey.isNullOrBlank()) "输入 API Key" else "留空以保留已保存的 Key"
         }
@@ -5143,19 +2767,20 @@ internal class SettingsPanelSection(
         updateModelRows()
     }
 
-    private fun currentProfile(): ProviderModelSettings = profile.copy(
-        baseUrl = if (::baseUrl.isInitialized) baseUrl.text.toString().trim() else profile.baseUrl,
-        apiKey = if (::apiKey.isInitialized) apiKey.text.toString().trim().ifBlank { null } else profile.apiKey,
+    internal fun currentProfile(): ProviderModelSettings = profile.copy(
+        baseUrl = if (isInitializedOf_baseUrl()) baseUrl.text.toString().trim() else profile.baseUrl,
+        apiKey = if (isInitializedOf_apiKey()) apiKey.text.toString().trim().ifBlank { null } else profile.apiKey,
     )
 
-    private fun saveProfile(
+    internal fun saveProfile(
         draft: ProviderModelSettings = currentProfile(),
         validateInputs: Boolean = false,
         base: EncryptedConfigStore.CloudSettings = cloud,
+        autoCheckAfterSave: Boolean = false,
     ) {
         if (busy) return
         if (runCatching { EncryptedConfigStore.requireHttpsEndpoint(draft.baseUrl) }.isFailure) {
-            if (validateInputs && ::baseUrl.isInitialized) baseUrl.error = "请输入有效的 HTTPS Base URL"
+            if (validateInputs && isInitializedOf_baseUrl()) baseUrl.error = "请输入有效的 HTTPS Base URL"
             showResult("请填写 HTTPS Base URL")
             return
         }
@@ -5188,7 +2813,7 @@ internal class SettingsPanelSection(
                     showProfile(savedProfile)
                 } else {
                     profile = savedProfile
-                    if (::apiKey.isInitialized) {
+                    if (isInitializedOf_apiKey()) {
                         apiKey.text.clear()
                         apiKey.hint = if (saved.apiKey.isNullOrBlank()) "输入 API Key" else "留空以保留已保存的 Key"
                     }
@@ -5198,8 +2823,17 @@ internal class SettingsPanelSection(
                     updateModelRows()
                 }
                 onCloudConfigChanged(saved)
-                showResult("设置已保存")
-            }.onFailure { showResult("保存失败，当前使用 ${cloud.provider.label}", Connection.FAILED) }
+                val shouldAutoCheck = autoCheckAfterSave && !saved.apiKey.isNullOrBlank()
+                if (shouldAutoCheck) {
+                    showResult("已保存，正在自动检测连接并拉取模型…", Connection.CHECKING)
+                    inspectConnection()
+                } else {
+                    showResult("设置已保存")
+                }
+            }.onFailure {
+                if (isInitializedOf_saveAndCheckButton()) saveAndCheckButton.setState(ButtonState.IDLE)
+                showResult("保存失败，当前使用 ${cloud.provider.label}", Connection.FAILED)
+            }
         }
     }
 
@@ -5251,12 +2885,14 @@ internal class SettingsPanelSection(
                 return
             }
             val line = when {
-                healthy && count > 0 -> "连接正常 · 找到 $count 个模型"
+                healthy && count > 0 -> "连接正常 · 找到 $count 个模型 · 点「主力模型」直接选择"
                 healthy -> "模型连接正常"
-                count > 0 -> "找到 $count 个模型 · 请核对所选模型"
+                count > 0 -> "找到 $count 个模型 · 请核对「主力模型」"
                 else -> discoveryHint ?: "连接需检查，请核对地址和凭据"
             }
-            showResult(line, if (healthy || count > 0) Connection.CONNECTED else Connection.FAILED)
+            val ok = healthy || count > 0
+            showResult(line, if (ok) Connection.CONNECTED else Connection.FAILED)
+            applyModelConnectionFinishedState(ok, count)
         }
 
         panelData.checkModels(checkedProfile) { results ->
@@ -5274,29 +2910,29 @@ internal class SettingsPanelSection(
     }
 
     private fun updateModelRows() {
-        if (::providerRow.isInitialized) providerRow.setValue(profile.provider.label)
-        if (::primaryModelRow.isInitialized) primaryModelRow.setValue(profile.primaryModel.ifBlank { "请选择" })
-        if (::slowModelRow.isInitialized) {
+        if (isInitializedOf_providerRow()) providerRow.setValue(profile.provider.label)
+        if (isInitializedOf_primaryModelRow()) primaryModelRow.setValue(profile.primaryModel.ifBlank { "请选择" })
+        if (isInitializedOf_slowModelRow()) {
             slowModelRow.setValue(profile.slowModel.takeUnless { it == profile.primaryModel }.orEmpty().ifBlank { "跟随主力模型" })
         }
-        if (::cascadeModelRow.isInitialized) {
+        if (isInitializedOf_cascadeModelRow()) {
             cascadeModelRow.setValue(profile.cascadeModel.takeUnless { it == profile.primaryModel }.orEmpty().ifBlank { "跟随主力模型" })
         }
         val ws = profile.provider.realtimeWsUrl
         val realtimeVisibility = if (ws != null) View.VISIBLE else View.GONE
-        if (::realtimeModelRow.isInitialized) {
+        if (isInitializedOf_realtimeModelRow()) {
             realtimeModelRow.visibility = realtimeVisibility
             realtimeModelRow.setValue(profile.realtimeModel.ifBlank { "关闭" })
         }
-        if (::realtimeEndpoint.isInitialized) {
+        if (isInitializedOf_realtimeEndpoint()) {
             realtimeEndpoint.visibility = realtimeVisibility
             realtimeEndpoint.text = ws.orEmpty()
         }
-        if (::effortRow.isInitialized) effortRow.setValue(EFFORT_OPTIONS.getValue(cloud.reasoningEffort))
-        if (::flashModelRow.isInitialized) {
+        if (isInitializedOf_effortRow()) effortRow.setValue(EFFORT_OPTIONS.getValue(cloud.reasoningEffort))
+        if (isInitializedOf_flashModelRow()) {
             flashModelRow.setValue(cloud.flashModel.ifBlank { "复用主模型 (${cloud.resolvedFlashModel()})" })
         }
-        if (::flashEffortRow.isInitialized) {
+        if (isInitializedOf_flashEffortRow()) {
             val resolvedLabel = EFFORT_OPTIONS[cloud.resolvedFlashEffort()] ?: cloud.resolvedFlashEffort().name
             val label = if (cloud.flashReasoningEffort == ReasoningEffort.AUTO) {
                 "自动（当前=$resolvedLabel）"
@@ -5306,7 +2942,7 @@ internal class SettingsPanelSection(
             flashEffortRow.setValue(label)
         }
         val host = runCatching { URI(cloud.baseUrl).host }.getOrNull()
-        if (::connectionSummary.isInitialized) {
+        if (isInitializedOf_connectionSummary()) {
             connectionSummary.text = if (!ready) "正在读取设置…" else listOfNotNull(cloud.provider.label, host).joinToString(" · ")
         }
         updateCustomBudgetRowValue()
@@ -5440,48 +3076,61 @@ internal class SettingsPanelSection(
     }
 
     private fun syncTaskTokenControl() {
-        if (::taskTokenControl.isInitialized) {
+        if (isInitializedOf_taskTokenControl()) {
             taskTokenControl.select(cloud.taskTokenBudgetTier.ordinal)
         }
     }
 
     private fun updateConnectionButton() {
-        if (!::checkConnection.isInitialized) return
-        checkConnection.isEnabled = ready && !busy && !inspecting
+        if (isInitializedOf_checkConnection()) checkConnection.isEnabled = ready && !busy && !inspecting
+        applyModelConnectionButtonsEnabled(ready, busy, inspecting)
     }
 
     private fun clearResult() {
         connectionRequest++
         inspecting = false
+        if (isInitializedOf_modelCheckButton() && modelCheckButton.currentState() == ButtonState.LOADING) {
+            modelCheckButton.setState(ButtonState.IDLE)
+        }
         updateConnectionButton()
         showResult("")
     }
 
     private fun showResult(message: String, state: Connection = Connection.UNCHECKED) {
         connection = state
-        if (::connectionResult.isInitialized) {
+        if (isInitializedOf_connectionResult()) {
             connectionResult.text = message
             connectionResult.visibility = if (message.isBlank()) View.GONE else View.VISIBLE
         }
+        applyModelConnectionResult(message, state)
         updateConnectionDot()
     }
 
     private fun updateConnectionDot() {
-        if (!::connectionDot.isInitialized) return
         val color = when (connection) {
             Connection.UNCHECKED -> palette.textHint
             Connection.CHECKING -> palette.accentPrimary
             Connection.CONNECTED -> palette.accentSuccess
             Connection.FAILED -> palette.accentDanger
         }
-        connectionDot.background = MarsLegacyPanelStyler.rounded(activity, color, color, 4)
+        if (isInitializedOf_connectionDot()) {
+            connectionDot.background = MarsLegacyPanelStyler.rounded(activity, color, color, 4)
+        }
     }
 
     fun applyPalette(next: MarsPalette) {
         palette = next
         root.setBackgroundColor(next.bgCanvas)
-        if (::homeView.isInitialized) {
+        if (isInitializedOf_homeView()) {
             applySectionPalette(null, homeView, next)
+        }
+        if (isInitializedOf_modelCheckButton()) modelCheckButton.applyPalette(next)
+        if (isInitializedOf_saveAndCheckButton()) saveAndCheckButton.applyPalette(next)
+        if (isInitializedOf_modelConnectionDot()) {
+            applyModelConnectionResult(
+                if (isInitializedOf_connectionResult()) connectionResult.text.toString() else "",
+                connection,
+            )
         }
         val targets = paletteTracker.onPaletteChanged(layout.activeSection, sectionRegistry.builtKeys())
         targets.forEach { section ->
@@ -5494,7 +3143,7 @@ internal class SettingsPanelSection(
     private fun applySectionPalette(section: MarsSettingsSection?, view: View, next: MarsPalette) {
         MarsLegacyPanelStyler.apply(view, next)
         cardsBySection[section].orEmpty().forEach { card ->
-            if (card === agyAcpCard || card === localModelCard || card === modelPoolCard) {
+            if (card === agyAcpCard || card === localModelCard || card === modelPoolCard || card === localTtsCard) {
                 val matte = MarsMatteSurfacePolicy.resolve(
                     next,
                     reducedMotion = !android.animation.ValueAnimator.areAnimatorsEnabled(),
@@ -5503,7 +3152,7 @@ internal class SettingsPanelSection(
                 card.background = MarsDrawables.roundedRect(activity, matte.surfaceColor, matte.borderColor, 14)
                 card.elevation = 0f
             } else {
-                card.background = MarsDrawables.roundedRect(activity, next.bgSurface, next.borderSubtle, 16)
+                card.background = MarsDrawables.roundedRect(activity, next.bgSurface, next.border, 16)
                 card.elevation = activity.dp(1).toFloat()
             }
         }
@@ -5512,26 +3161,28 @@ internal class SettingsPanelSection(
             null -> {
                 categoryRows.values.forEach { it.applyPalette() }
                 updateCategoryRows.forEach { it.applyPalette() }
-                if (::abelWorkTunnelRow.isInitialized) refreshAbelWorkTunnelSummary()
+                if (isInitializedOf_abelWorkTunnelRow()) refreshAbelWorkTunnelSummary()
                 updateConnectionDot()
             }
             MarsSettingsSection.MODEL_ORCHESTRATION -> {
-                if (::taskTokenControl.isInitialized) taskTokenControl.applyPalette(next)
-                if (::modelPoolProfilesBox.isInitialized) renderModelPoolCard()
+                if (isInitializedOf_taskTokenControl()) taskTokenControl.applyPalette(next)
+                if (isInitializedOf_modelPoolProfilesBox()) renderModelPoolCard()
+                renderLocalTtsCatalog()
             }
             MarsSettingsSection.VOICE_PERSONA -> {
-                if (::voiceprintSpinner.isInitialized) {
+                if (isInitializedOf_voiceprintSpinner()) {
                     lastVoiceprintOptionKeys = emptyList()
                     lastAsrOptionKeys = emptyList()
                     renderLocalModelPicker()
                 }
+                renderLocalTtsCatalog()
             }
             MarsSettingsSection.APPEARANCE_ISLAND -> {
-                if (::themeControl.isInitialized) {
+                if (isInitializedOf_themeControl()) {
                     themeControl.applyPalette(next)
                     themeControl.select(MarsSettingsOptions.themes.indexOfFirst { it.first == theme.mode })
                 }
-                if (::warmSwitch.isInitialized) warmSwitch.isChecked = theme.warmNightText
+                if (isInitializedOf_warmSwitch()) warmSwitch.isChecked = theme.warmNightText
             }
             MarsSettingsSection.SECURITY_STORAGE -> Unit
             MarsSettingsSection.DEVELOPER_DIAGNOSTICS -> workstationRemotePanel?.applyPalette(next)
@@ -5539,11 +3190,11 @@ internal class SettingsPanelSection(
     }
 
     fun showCheckupFeedback(detail: String) {
-        if (::oemCheckupFeedbackText.isInitialized) oemCheckupFeedbackText.text = detail
+        if (isInitializedOf_oemCheckupFeedbackText()) oemCheckupFeedbackText.text = detail
     }
 
     fun setKeyStatus(status: String) {
-        if (::keyStatus.isInitialized) keyStatus.text = status
+        if (isInitializedOf_keyStatus()) keyStatus.text = status
     }
 
     fun refreshAdvanced() {
@@ -5566,7 +3217,7 @@ internal class SettingsPanelSection(
     }
 
     private fun refreshFastBrainCheckupAsync(forceRescan: Boolean) {
-        if (!::fastBrainSummaryText.isInitialized) return
+        if (!isInitializedOf_fastBrainSummaryText()) return
         if (forceRescan) fastBrainSummaryText.text = "正在后台重新扫描本机能力…"
         runtime.runIo {
             val loaded = runCatching {
@@ -5582,7 +3233,7 @@ internal class SettingsPanelSection(
                 summary to OemCheckupNavigator.buildChecklist(snapshot.oemProfile, activity.packageName)
             }
             mainHandler.post {
-                if (activity.isDestroyed || !::fastBrainSummaryText.isInitialized) return@post
+                if (activity.isDestroyed || !isInitializedOf_fastBrainSummaryText()) return@post
                 loaded.onSuccess { (summary, checklist) ->
                     fastBrainSummaryText.text = summary
                     if (forceRescan) showCheckupFeedback("已完成本机能力重新扫描")
@@ -5593,7 +3244,7 @@ internal class SettingsPanelSection(
     }
 
     private fun renderOemCheckupList(items: List<OemCheckupItem>) {
-        if (!::oemCheckupContainer.isInitialized) return
+        if (!isInitializedOf_oemCheckupContainer()) return
         oemCheckupContainer.removeAllViews()
         for (item in items) {
             oemCheckupContainer.addView(heading(item.title))
@@ -5611,6 +3262,14 @@ internal class SettingsPanelSection(
         Mode1AccessibilityService.current?.setIslandPreview(false)
     }
 
+    fun isVisible(): Boolean = root.isShown
+
+    fun refreshAccessibilitySummary() {
+        runtime.refreshAccessibilityBindingState()
+        refreshPermissionRows()
+        refreshHomeSummaries()
+    }
+
     fun refreshHealth() {
         runtime.refreshAccessibilityBindingState()
         if (deferredOtaApk != null && !runtime.mode1ExecutionActive()) {
@@ -5620,7 +3279,7 @@ internal class SettingsPanelSection(
         refreshPermissionRows()
         refreshHomeSummaries()
         if (layout.activeSection != MarsSettingsSection.DEVELOPER_DIAGNOSTICS ||
-            !::developerDetails.isInitialized || developerDetails.visibility != View.VISIBLE
+            !isInitializedOf_developerDetails() || developerDetails.visibility != View.VISIBLE
         ) return
         val accessibility = runtime.refreshAccessibilityBindingState().label
         val overlay = Settings.canDrawOverlays(activity)
@@ -5631,7 +3290,7 @@ internal class SettingsPanelSection(
             1 -> "开启"
             else -> "读取失败"
         }
-        if (::healthText.isInitialized) {
+        if (isInitializedOf_healthText()) {
             healthText.text = "无障碍服务 $accessibility\n" +
                 "悬浮窗权限 ${if (overlay) "已授权" else "未授权"}\n" +
                 "通知 ${if (notifications) "已授权" else "未授权"}\nADB $adbStatus"
@@ -5649,7 +3308,7 @@ internal class SettingsPanelSection(
                 }
             }.getOrDefault("世界模型账本 · 样本数不可用")
             mainHandler.post {
-                if (!activity.isDestroyed && worldStatsRefresh == refresh && ::worldLedgerStatsText.isInitialized) {
+                if (!activity.isDestroyed && worldStatsRefresh == refresh && isInitializedOf_worldLedgerStatsText()) {
                     worldLedgerStatsText.text = text
                 }
             }
@@ -5660,7 +3319,7 @@ internal class SettingsPanelSection(
         val snapshot = EmergencyStopBus.GLOBAL.snapshot()
         val mode1 = runtime.mode1
         if (snapshot.killed && !mode1.runningTask) onSandboxHalted()
-        if (!::emergencyText.isInitialized) return
+        if (!isInitializedOf_emergencyText()) return
         emergencyText.text = if (snapshot.killed) {
             val delay = snapshot.latencyNanos?.let { "%.2f ms".format(it / 1_000_000.0) } ?: "测量中"
             "急停来源 ${snapshot.source}\n最近急停延迟 $delay"
@@ -5675,7 +3334,7 @@ internal class SettingsPanelSection(
         }
     }
 
-    private fun card(title: String, showTitle: Boolean = true) = column().apply {
+    internal fun card(title: String, showTitle: Boolean = true) = column().apply {
         setPadding(activity.dp(16), activity.dp(14), activity.dp(16), activity.dp(14))
         accessibilityPaneTitle = title
         if (showTitle) addView(heading(title).apply { setPadding(0, 0, 0, activity.dp(8)) })
@@ -5688,7 +3347,7 @@ internal class SettingsPanelSection(
     private fun rowsForBuildingSection(): MutableList<SettingRow> =
         rowsBySection.getOrPut(buildingSection) { mutableListOf() }
 
-    private fun showSettingsConfirmation(builder: AlertDialog.Builder) {
+    internal fun showSettingsConfirmation(builder: AlertDialog.Builder) {
         val dialog = MarsLegacyPanelStyler.showDialog(builder, palette)
         val minHeight = activity.dp(SETTINGS_MIN_TOUCH_TARGET_DP)
         for (which in listOf(AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_POSITIVE)) {
@@ -5697,39 +3356,39 @@ internal class SettingsPanelSection(
         }
     }
 
-    private fun dividerView() = View(activity).apply {
+    internal fun dividerView() = View(activity).apply {
         setBackgroundColor(palette.borderSubtle)
     }
 
-    private fun cardLayout() = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = activity.dp(12) }
-    private fun spaced(top: Int = 6) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(top) }
-    private fun column() = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    internal fun cardLayout() = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = activity.dp(12) }
+    internal fun spaced(top: Int = 6) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(top) }
+    internal fun column() = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
-    private fun row(title: String, onClick: () -> Unit) = SettingRow(title, onClick).also(rowsForBuildingSection()::add)
+    internal fun row(title: String, onClick: () -> Unit) = SettingRow(title, onClick).also(rowsForBuildingSection()::add)
 
     private fun updateCategoryRow(title: String, summary: String, onClick: () -> Unit) =
         MenuCategoryRow(title, summary, onClick).also(updateCategoryRows::add)
 
-    private fun text(label: String, sp: Float, role: Role = Role.SECONDARY_TEXT) = TextView(activity).apply {
+    internal fun text(label: String, sp: Float, role: Role = Role.SECONDARY_TEXT) = TextView(activity).apply {
         text = label
         textSize = sp
         MarsLegacyPanelStyler.mark(this, role)
     }
 
-    private fun heading(label: String) = text(label, 16f, Role.PRIMARY_TEXT).apply {
+    internal fun heading(label: String) = text(label, 16f, Role.PRIMARY_TEXT).apply {
         typeface = Typeface.DEFAULT_BOLD
         isAccessibilityHeading = true
         setPadding(0, activity.dp(12), 0, activity.dp(6))
     }
 
-    private fun action(label: String, role: Role, click: () -> Unit) = text(label, 14f, role).apply {
+    internal fun action(label: String, role: Role, click: () -> Unit) = text(label, 14f, role).apply {
         gravity = Gravity.CENTER
         minHeight = activity.dp(52)
         setPaddingRelative(activity.dp(12), activity.dp(6), activity.dp(12), activity.dp(6))
         setOnClickListener { click() }
     }
 
-    private fun switchRow(label: String, checked: Boolean, onChanged: (Boolean) -> Unit) = Switch(activity).apply {
+    internal fun switchRow(label: String, checked: Boolean, onChanged: (Boolean) -> Unit) = Switch(activity).apply {
         text = label
         textSize = 14f
         isChecked = checked
@@ -5737,16 +3396,23 @@ internal class SettingsPanelSection(
         setOnCheckedChangeListener { _, enabled -> onChanged(enabled) }
     }
 
-    private fun field(parent: LinearLayout, label: String, type: Int) = EditText(activity).apply {
-        inputType = type
+    internal fun field(parent: LinearLayout, label: String, type: Int) = EditText(activity).apply {
         setSingleLine(true)
+        inputType = type
+        if (isPasswordInputType(type)) {
+            transformationMethod = PasswordTransformationMethod.getInstance()
+        }
+        val minPx = activity.dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+        minHeight = minPx
+        minimumHeight = minPx
+        minimumWidth = minPx
         id = View.generateViewId()
         val fieldId = id
         parent.addView(text(label, 13f).apply { labelFor = fieldId }, spaced(8))
         parent.addView(this, spaced(4))
     }
 
-    private inner class MenuCategoryRow(
+    internal inner class MenuCategoryRow(
         title: String,
         initialSummary: String,
         click: () -> Unit,
@@ -5790,7 +3456,7 @@ internal class SettingsPanelSection(
         }
     }
 
-    private inner class SettingRow(title: String, click: () -> Unit) : LinearLayout(activity) {
+    internal inner class SettingRow(title: String, click: () -> Unit) : LinearLayout(activity) {
         private val label = text(title, 14f, Role.PRIMARY_TEXT)
         private val value = text("", 13f, Role.SECONDARY_TEXT)
         private val arrow = ImageView(activity)
@@ -5804,7 +3470,7 @@ internal class SettingsPanelSection(
             addView(label, LayoutParams(0, -2, 1f))
             value.apply {
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 visibility = View.GONE
             }
@@ -5833,9 +3499,133 @@ internal class SettingsPanelSection(
         }
     }
 
-    private enum class Connection { UNCHECKED, CHECKING, CONNECTED, FAILED }
+    internal val deferredOtaInstallCheck = object : Runnable {
+        override fun run() {
+            if (deferredOtaApk == null || !canShowMarsOpsUi()) return
+            if (runtime.mode1ExecutionActive()) {
+                mainHandler.postDelayed(this, SettingsPanelSection.DEFERRED_OTA_CHECK_INTERVAL_MS)
+                return
+            }
+            if (deferredOtaPromptShowing) return
+            val apk = deferredOtaApk ?: return
+            deferredOtaPromptShowing = true
+            showMarsOpsDialog(
+                marsOpsDialog("控机任务已结束")
+                    .setMessage("更新已下载。安装会重启 Abel 并暂时断开无障碍服务。")
+                    .setPositiveButton("继续安装") { _, _ ->
+                        deferredOtaPromptShowing = false
+                        deferredOtaApk = null
+                        launchOtaInstaller(apk)
+                    }
+                    .setNegativeButton("稍后") { _, _ ->
+                        deferredOtaPromptShowing = false
+                        deferredOtaApk = null
+                    }
+                    .setCancelable(false),
+            )
+        }
+    }
 
-    private companion object {
+    internal enum class Connection { UNCHECKED, CHECKING, CONNECTED, FAILED }
+
+    internal fun isInitializedOf_abelWorkTunnelRow(): Boolean = ::abelWorkTunnelRow.isInitialized
+    internal fun isInitializedOf_accessibilityPermRow(): Boolean = ::accessibilityPermRow.isInitialized
+    internal fun isInitializedOf_addPoolProfileAction(): Boolean = ::addPoolProfileAction.isInitialized
+    internal fun isInitializedOf_apiKey(): Boolean = ::apiKey.isInitialized
+    internal fun isInitializedOf_asrPrimaryButton(): Boolean = ::asrPrimaryButton.isInitialized
+    internal fun isInitializedOf_asrProgressBar(): Boolean = ::asrProgressBar.isInitialized
+    internal fun isInitializedOf_asrSpinner(): Boolean = ::asrSpinner.isInitialized
+    internal fun isInitializedOf_asrStatusText(): Boolean = ::asrStatusText.isInitialized
+    internal fun isInitializedOf_asrUninstallButton(): Boolean = ::asrUninstallButton.isInitialized
+    internal fun isInitializedOf_autonomyLevelRow(): Boolean = ::autonomyLevelRow.isInitialized
+    internal fun isInitializedOf_baseUrl(): Boolean = ::baseUrl.isInitialized
+    internal fun isInitializedOf_batteryPermRow(): Boolean = ::batteryPermRow.isInitialized
+    internal fun isInitializedOf_cascadeModelRow(): Boolean = ::cascadeModelRow.isInitialized
+    internal fun isInitializedOf_checkConnection(): Boolean = ::checkConnection.isInitialized
+
+    internal fun isInitializedOf_modelConnectionDot(): Boolean = ::modelConnectionDot.isInitialized
+
+    internal fun isInitializedOf_modelConnectionResult(): Boolean = ::modelConnectionResult.isInitialized
+
+    internal fun isInitializedOf_modelCheckButton(): Boolean = ::modelCheckButton.isInitialized
+
+    internal fun isInitializedOf_saveAndCheckButton(): Boolean = ::saveAndCheckButton.isInitialized
+
+    internal fun isInitializedOf_modelConfigCard(): Boolean = ::modelConfigCard.isInitialized
+    internal fun isInitializedOf_connectionDot(): Boolean = ::connectionDot.isInitialized
+    internal fun isInitializedOf_connectionResult(): Boolean = ::connectionResult.isInitialized
+    internal fun isInitializedOf_connectionSummary(): Boolean = ::connectionSummary.isInitialized
+    internal fun isInitializedOf_credentials(): Boolean = ::credentials.isInitialized
+    internal fun isInitializedOf_credentialsRow(): Boolean = ::credentialsRow.isInitialized
+    internal fun isInitializedOf_customBudgetRow(): Boolean = ::customBudgetRow.isInitialized
+    internal fun isInitializedOf_developerDetails(): Boolean = ::developerDetails.isInitialized
+    internal fun isInitializedOf_developerSwitch(): Boolean = ::developerSwitch.isInitialized
+    internal fun isInitializedOf_effortRow(): Boolean = ::effortRow.isInitialized
+    internal fun isInitializedOf_emergencyText(): Boolean = ::emergencyText.isInitialized
+    internal fun isInitializedOf_fastBrainSummaryText(): Boolean = ::fastBrainSummaryText.isInitialized
+    internal fun isInitializedOf_fastOrchestratorSwitch(): Boolean = ::fastOrchestratorSwitch.isInitialized
+    internal fun isInitializedOf_flashEffortRow(): Boolean = ::flashEffortRow.isInitialized
+    internal fun isInitializedOf_flashModelRow(): Boolean = ::flashModelRow.isInitialized
+    internal fun isInitializedOf_healthText(): Boolean = ::healthText.isInitialized
+    internal fun isInitializedOf_hideIdleSwitch(): Boolean = ::hideIdleSwitch.isInitialized
+    internal fun isInitializedOf_homeView(): Boolean = ::homeView.isInitialized
+    internal fun isInitializedOf_islandAccessibilityAction(): Boolean = ::islandAccessibilityAction.isInitialized
+    internal fun isInitializedOf_islandAccessibilityStatus(): Boolean = ::islandAccessibilityStatus.isInitialized
+    internal fun isInitializedOf_islandMarsAlertsSwitch(): Boolean = ::islandMarsAlertsSwitch.isInitialized
+    internal fun isInitializedOf_islandNotifAccessStatus(): Boolean = ::islandNotifAccessStatus.isInitialized
+    internal fun isInitializedOf_islandNotifSwitch(): Boolean = ::islandNotifSwitch.isInitialized
+    internal fun isInitializedOf_islandSensitiveSwitch(): Boolean = ::islandSensitiveSwitch.isInitialized
+    internal fun isInitializedOf_islandTuneRow(): Boolean = ::islandTuneRow.isInitialized
+    internal fun isInitializedOf_keepAliveCheckupRow(): Boolean = ::keepAliveCheckupRow.isInitialized
+    internal fun isInitializedOf_keyStatus(): Boolean = ::keyStatus.isInitialized
+    internal fun isInitializedOf_languageRow(): Boolean = ::languageRow.isInitialized
+    internal fun isInitializedOf_localModelStatusText(): Boolean = ::localModelStatusText.isInitialized
+    internal fun isInitializedOf_localModelSwitch(): Boolean = ::localModelSwitch.isInitialized
+    internal fun isInitializedOf_locationPermRow(): Boolean = ::locationPermRow.isInitialized
+    internal fun isInitializedOf_marsOpsConfigRow(): Boolean = ::marsOpsConfigRow.isInitialized
+    internal fun isInitializedOf_missingKeyBanner(): Boolean = ::missingKeyBanner.isInitialized
+    internal fun isInitializedOf_modelPoolProfilesBox(): Boolean = ::modelPoolProfilesBox.isInitialized
+    internal fun isInitializedOf_modelPoolSlotsBox(): Boolean = ::modelPoolSlotsBox.isInitialized
+    internal fun isInitializedOf_modelPoolStatusText(): Boolean = ::modelPoolStatusText.isInitialized
+    internal fun isInitializedOf_notificationPermRow(): Boolean = ::notificationPermRow.isInitialized
+    internal fun isInitializedOf_oemCheckupContainer(): Boolean = ::oemCheckupContainer.isInitialized
+    internal fun isInitializedOf_oemCheckupFeedbackText(): Boolean = ::oemCheckupFeedbackText.isInitialized
+    internal fun isInitializedOf_offlineAsrRow(): Boolean = ::offlineAsrRow.isInitialized
+    internal fun isInitializedOf_orchestrationHintText(): Boolean = ::orchestrationHintText.isInitialized
+    internal fun isInitializedOf_otaSourceRow(): Boolean = ::otaSourceRow.isInitialized
+    internal fun isInitializedOf_overlayPermRow(): Boolean = ::overlayPermRow.isInitialized
+    internal fun isInitializedOf_pathwayModeRow(): Boolean = ::pathwayModeRow.isInitialized
+    internal fun isInitializedOf_pathwayStatsInlineText(): Boolean = ::pathwayStatsInlineText.isInitialized
+    internal fun isInitializedOf_personaEditor(): Boolean = ::personaEditor.isInitialized
+    internal fun isInitializedOf_personaInput(): Boolean = ::personaInput.isInitialized
+    internal fun isInitializedOf_personaRow(): Boolean = ::personaRow.isInitialized
+    internal fun isInitializedOf_personaSave(): Boolean = ::personaSave.isInitialized
+    internal fun isInitializedOf_priceSwitch(): Boolean = ::priceSwitch.isInitialized
+    internal fun isInitializedOf_primaryModelRow(): Boolean = ::primaryModelRow.isInitialized
+    internal fun isInitializedOf_providerRow(): Boolean = ::providerRow.isInitialized
+    internal fun isInitializedOf_realtimeEndpoint(): Boolean = ::realtimeEndpoint.isInitialized
+    internal fun isInitializedOf_realtimeModelRow(): Boolean = ::realtimeModelRow.isInitialized
+    internal fun isInitializedOf_shortcutRow(): Boolean = ::shortcutRow.isInitialized
+    internal fun isInitializedOf_slowModelRow(): Boolean = ::slowModelRow.isInitialized
+    internal fun isInitializedOf_storageInspectorRow(): Boolean = ::storageInspectorRow.isInitialized
+    internal fun isInitializedOf_taskTokenControl(): Boolean = ::taskTokenControl.isInitialized
+    internal fun isInitializedOf_themeControl(): Boolean = ::themeControl.isInitialized
+    internal fun isInitializedOf_updateRow(): Boolean = ::updateRow.isInitialized
+    internal fun isInitializedOf_uploadDiagnosticsRow(): Boolean = ::uploadDiagnosticsRow.isInitialized
+    internal fun isInitializedOf_voiceRow(): Boolean = ::voiceRow.isInitialized
+    internal fun isInitializedOf_voiceprintEnrollButton(): Boolean = ::voiceprintEnrollButton.isInitialized
+    internal fun isInitializedOf_voiceprintEnrollmentBanner(): Boolean = ::voiceprintEnrollmentBanner.isInitialized
+    internal fun isInitializedOf_voiceprintGateSwitch(): Boolean = ::voiceprintGateSwitch.isInitialized
+    internal fun isInitializedOf_voiceprintPrimaryButton(): Boolean = ::voiceprintPrimaryButton.isInitialized
+    internal fun isInitializedOf_voiceprintProgressBar(): Boolean = ::voiceprintProgressBar.isInitialized
+    internal fun isInitializedOf_voiceprintSpinner(): Boolean = ::voiceprintSpinner.isInitialized
+    internal fun isInitializedOf_voiceprintStatusText(): Boolean = ::voiceprintStatusText.isInitialized
+    internal fun isInitializedOf_voiceprintUninstallButton(): Boolean = ::voiceprintUninstallButton.isInitialized
+    internal fun isInitializedOf_warmSwitch(): Boolean = ::warmSwitch.isInitialized
+    internal fun isInitializedOf_webSearchConfigRow(): Boolean = ::webSearchConfigRow.isInitialized
+    internal fun isInitializedOf_worldLedgerStatsText(): Boolean = ::worldLedgerStatsText.isInitialized
+
+    internal companion object {
         const val DEFERRED_OTA_CHECK_INTERVAL_MS = 1_000L
         val DIAGNOSTIC_CONFIG_ERRORS = setOf(
             MarsOpsDiagnosticsUploader.ErrorKind.INVALID_TOKEN,

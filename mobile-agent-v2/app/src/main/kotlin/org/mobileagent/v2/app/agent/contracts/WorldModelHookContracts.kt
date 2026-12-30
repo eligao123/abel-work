@@ -11,6 +11,8 @@ data class WorldModelAdvice(
     val surpriseScore: Float,
     val predictedRisk: TransitionRisk,
     val shortHint: String? = null,
+    val noOpWarning: String? = null,
+    val confidence: Float = 0f,
 )
 
 data class CasDecisionTriple(
@@ -18,10 +20,22 @@ data class CasDecisionTriple(
     val userAction: String,
     val deltaNextStateHash: String,
     val timestampMs: Long,
+    val riskTag: TransitionRisk = TransitionRisk.LOW,
+    val appVersionCode: Long = 0L,
+    val surfaceChanged: Boolean = true,
 )
 
 interface WorldModelHook {
     fun advise(stateHash: String, candidateOptions: List<String>): WorldModelAdvice
+
+    fun advise(
+        stateHash: String,
+        candidateOptions: List<String>,
+        lastStateHash: String? = null,
+        lastAction: String? = null,
+        appVersionCode: Long = 0L,
+    ): WorldModelAdvice = advise(stateHash, candidateOptions)
+
     fun recordDecision(triple: CasDecisionTriple)
 }
 

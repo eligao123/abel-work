@@ -51,6 +51,19 @@ internal object AbelTunnelProtocol {
     const val TOOL_MCP_LIST_SERVERS = "mcp.list_servers"
     const val TOOL_MCP_LIST_TOOLS = "mcp.list_tools"
     const val TOOL_MCP_CALL_TOOL = "mcp.call_tool"
+    const val TOOL_WATCHER_LIST = "watcher.list"
+    const val TOOL_WATCHER_ALERTS = "watcher.alerts"
+    const val TOOL_WATCHER_UPSERT = "watcher.upsert"
+    const val TOOL_WATCHER_DELETE = "watcher.delete"
+    const val TOOL_WATCHER_RUN_NOW = "watcher.run_now"
+    const val TOOL_AGENT_RUN = "agent.run"
+    const val TOOL_AGENT_STATUS = "agent.status"
+    const val TOOL_AGENT_LIST = "agent.list"
+    const val TOOL_AGENT_CANCEL = "agent.cancel"
+    const val TOOL_OPS_HEALTH = "ops.health"
+    const val TOOL_OPS_OTA_LATEST = "ops.ota_latest"
+    const val TOOL_OPS_OTA_CHUNK = "ops.ota_chunk"
+    const val TOOL_OPS_UPLOAD_DIAGNOSTICS = "ops.upload_diagnostics"
     const val EXT_ID_DESKTOP_EYE = "desktop-eye"
     const val EXT_CAPABILITY_DESKTOP_READ = "desktop_read"
     const val MAX_SLEEP_MS = 60_000L
@@ -227,6 +240,46 @@ internal object AbelMcpErrors {
         MCP_FRAME_TOO_LARGE,
         MCP_PROTOCOL_ERROR,
         MCP_TOOL_ERROR,
+    )
+}
+
+/** Separate watcher error alphabet; keeps [AbelTunnelErrors.ALL_ERROR_CODES] unchanged. */
+internal object AbelWatcherErrors {
+    const val WATCHER_UNAVAILABLE = "WATCHER_UNAVAILABLE"
+    const val WATCHER_INVALID_REQUEST = "WATCHER_INVALID_REQUEST"
+    const val WATCHER_DENIED = "WATCHER_DENIED"
+    const val WATCHER_NOT_FOUND = "WATCHER_NOT_FOUND"
+    const val WATCHER_LIMIT_EXCEEDED = "WATCHER_LIMIT_EXCEEDED"
+    const val WATCHER_BUSY = "WATCHER_BUSY"
+    const val WATCHER_INTERNAL_ERROR = "WATCHER_INTERNAL_ERROR"
+
+    val ALL_ERROR_CODES: List<String> = listOf(
+        WATCHER_UNAVAILABLE,
+        WATCHER_INVALID_REQUEST,
+        WATCHER_DENIED,
+        WATCHER_NOT_FOUND,
+        WATCHER_LIMIT_EXCEEDED,
+        WATCHER_BUSY,
+        WATCHER_INTERNAL_ERROR,
+    )
+}
+
+/** Separate managed CLI agent error alphabet; keeps [AbelTunnelErrors.ALL_ERROR_CODES] unchanged. */
+internal object AbelAgentErrors {
+    const val AGENT_UNAVAILABLE = "AGENT_UNAVAILABLE"
+    const val AGENT_INVALID_REQUEST = "AGENT_INVALID_REQUEST"
+    const val AGENT_DENIED = "AGENT_DENIED"
+    const val AGENT_NOT_FOUND = "AGENT_NOT_FOUND"
+    const val AGENT_LIMIT_EXCEEDED = "AGENT_LIMIT_EXCEEDED"
+    const val AGENT_INTERNAL_ERROR = "AGENT_INTERNAL_ERROR"
+
+    val ALL_ERROR_CODES: List<String> = listOf(
+        AGENT_UNAVAILABLE,
+        AGENT_INVALID_REQUEST,
+        AGENT_DENIED,
+        AGENT_NOT_FOUND,
+        AGENT_LIMIT_EXCEEDED,
+        AGENT_INTERNAL_ERROR,
     )
 }
 
@@ -445,6 +498,7 @@ internal data class AbelHostManifestSnapshot(
     val securityInvariants: Map<String, Boolean>,
     val resolvedPaths: AbelResolvedHostPaths,
     val extensions: List<AbelHostExtensionSummary> = emptyList(),
+    val agentBackends: List<String>? = null,
 ) {
     fun installedTools(): List<String> = tools.filterValues { it }.keys.sorted()
 
@@ -596,6 +650,8 @@ internal data class AbelHostManifestSnapshot(
                     bindAddr = (rawPaths["bind_addr"] as? String).orEmpty(),
                 ),
                 extensions = extensions,
+                agentBackends = ((obj["agent_runner"] as? Map<*, *>)?.get("backends") as? List<*>)
+                    ?.filterIsInstance<String>(),
             )
         }
 

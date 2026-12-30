@@ -45,7 +45,9 @@ internal class MarsSoulArchiveView(
     initialSection: MemoryHubSection? = null,
     workstreamCallbacks: MemoryHubWorkstreamCallbacks? = null,
     handoffContent: View? = null,
+    private val developerMode: Boolean = false,
 ) : LinearLayout(context) {
+    internal val developerModeEnabled: Boolean get() = developerMode
     private val editor = EditText(context)
     private val stats = label("").apply { fontFeatureSettings = MarsType.TABULAR_NUMS }
     private val memory = LinearLayout(context).apply { orientation = VERTICAL }
@@ -62,7 +64,7 @@ internal class MarsSoulArchiveView(
     private val deleteButtons = mutableListOf<TextView>()
     private val callbacks = workstreamCallbacks ?: NoopWorkstreamCallbacks
     private val workstreamPane = MemoryHubWorkstreamPane(context, palette, elderCare, callbacks)
-    private val lessonsPane = MemoryHubLessonsPane(context, palette, elderCare, callbacks)
+    private val lessonsPane = MemoryHubLessonsPane(context, palette, elderCare, callbacks, developerMode)
     private val handoffHost = LinearLayout(context).apply {
         orientation = VERTICAL
         handoffContent?.let { addView(it, LayoutParams(-1, -2)) }

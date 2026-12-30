@@ -61,8 +61,8 @@ class MarsMatteUiRevampTest {
             assertHex("#1E1E1C", palette.bgSurface)
             assertHex("#292927", palette.surfaceContainer)
             assertHex("#F2F2EF", palette.accentPrimary)
-            assertHex("#F2F2EF", palette.accentSuccess)
-            assertHex("#F2F2EF", palette.accentDanger)
+            assertHex("#6FB889", palette.accentSuccess)
+            assertHex("#E07272", palette.accentDanger)
         }
         assertHex("#F2F2EF", dark.textPrimary)
         assertHex("#E5E5E2", warm.textPrimary)
@@ -71,8 +71,8 @@ class MarsMatteUiRevampTest {
         assertHex("#E5E5E2", light.surfaceContainer)
         assertHex("#181817", light.accentPrimary)
         assertHex("#5C5C58", light.accentSecondary)
-        assertHex("#181817", light.accentSuccess)
-        assertHex("#181817", light.accentDanger)
+        assertHex("#2E7D4F", light.accentSuccess)
+        assertHex("#C63B3B", light.accentDanger)
         assertEquals(
             listOf("#91918C", "#63635F", "#3A3A38"),
             MarsThemeTokens.MARS_ATMOSPHERE_GRADIENT.map(MarsColorMath::toHex),
@@ -243,11 +243,28 @@ class MarsMatteUiRevampTest {
             }
             assertTrue(opaquePixels >= 1_200, "$layer must contain visible particle pixels")
         }
-        val required = listOf(0xF2F1EE, 0xD4D2CD, 0xA3A19C, 0x706E6A, 0x454441)
-            .map { MarsColorMath.withAlpha(it, 255) }
-        for (color in required) {
-            assertTrue(color in foregroundColors, "foreground must contain color ${MarsColorMath.toHex(color)}")
-        }
+        val pureBlack = MarsColorMath.withAlpha(0x000000, 255)
+        val pureWhite = MarsColorMath.withAlpha(0xFFFFFF, 255)
+        assertFalse(pureBlack in foregroundColors, "foreground must not contain pure black")
+        assertFalse(pureWhite in foregroundColors, "foreground must not contain pure white")
+        assertTrue(
+            foregroundColors.any { c ->
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                r >= 0xDF && g >= 0xDD && b >= 0xD8
+            },
+            "foreground must contain warm ivory pillar pixels",
+        )
+        assertTrue(
+            foregroundColors.any { c ->
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                r >= 0xC0 && r > g && g > b
+            },
+            "foreground must contain warm amber core pixels",
+        )
     }
 
     @Test
@@ -256,8 +273,8 @@ class MarsMatteUiRevampTest {
         val raw = file.readText()
         assertFalse(raw.contains("#000000", ignoreCase = true))
         assertFalse(raw.contains("#FFFFFF", ignoreCase = true))
-        assertTrue(raw.contains("#171716", ignoreCase = true))
-        assertTrue(raw.contains("#242422", ignoreCase = true))
+        assertTrue(raw.contains("#141413", ignoreCase = true))
+        assertTrue(raw.contains("#262623", ignoreCase = true))
         val document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
         assertEquals("layer-list", document.documentElement.tagName)
         assertEquals(2, document.getElementsByTagName("gradient").length)

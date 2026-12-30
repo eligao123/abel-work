@@ -1,10 +1,14 @@
 package org.mobileagent.v2.app.ui.widget
 
 import org.mobileagent.v2.app.capability.HorizonTool
+import org.mobileagent.v2.app.ui.motion.AmbientSheenDrawable
+import org.mobileagent.v2.app.ui.motion.MarsHeadlineReveal
+import org.mobileagent.v2.app.ui.motion.MarsPerformanceMode
 import android.app.Activity
 import android.animation.ValueAnimator
 import android.graphics.Typeface
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -32,6 +36,10 @@ import org.mobileagent.v2.app.capability.MarsCapabilityCard
 import org.mobileagent.v2.app.chat.ChatAttachmentPreview
 import org.mobileagent.v2.app.swarm.SwarmRunSummaryCodec
 import org.mobileagent.v2.app.chat.ChatCopySanitizer
+import org.mobileagent.v2.app.video.VideoDeliveryCardPayload
+import org.mobileagent.v2.app.video.VideoDeliveryCardView
+import org.mobileagent.v2.app.video.VideoGalleryExporter
+import org.mobileagent.v2.app.video.VideoPlayerDialog
 import org.mobileagent.v2.app.chat.ChatMessage
 import org.mobileagent.v2.app.chat.ChatMessageKind
 import org.mobileagent.v2.app.chat.ChatReadAloud
@@ -92,6 +100,13 @@ import java.util.Date
 import java.util.Locale
 
 private const val TIMELINE_THEME_CROSSFADE_MS = 180L
+
+internal val STARTER_QUICK_PROMPTS: List<String> = listOf(
+    "点外卖 / 比价",
+    "帮我操作手机",
+    "帮我盯消息提醒",
+    "规划一次行程",
+)
 
 internal object TimelinePreviewScrollPolicy {
     fun normalizeTargetY(requestedY: Int): Int = requestedY.coerceAtLeast(0)
@@ -269,6 +284,8 @@ internal class MarsUnifiedTimelineSection(
     private val onRewriteOfficeReply: (ChatMessage) -> Unit = {},
     private val onPrefillPrompt: (String) -> Unit = {},
     private val onRefillUserPrompt: (String) -> Unit = {},
+    private val onFollowUpSuggestionClicked: (String) -> Unit = {},
+    private val onAcceptWellnessProposal: (ChatMessage, org.mobileagent.v2.app.chat.UserWellnessProfileStore.WellnessProposal) -> Unit = { _, _ -> },
     private val onTimelineTapDismissKeyboard: () -> Unit = {},
     private val onHapticCue: (MarsFeedbackCue) -> Unit = {},
     private val onHorizonChromeChanged: (HorizonDaypart, Boolean) -> Unit = { _, _ -> },
@@ -349,6 +366,8 @@ internal class MarsUnifiedTimelineSection(
     private var lastImeBottomInsetPx = 0
     private var homeRailAnchorGapPx = 0
     private val starterPillsBox = LinearLayout(activity)
+    private val starterQuickGrid = LinearLayout(activity)
+    private val starterQuickChips = mutableListOf<TextView>()
     private val timelineStatus = TextView(activity)
     private val pinnedCapsulesHost = LinearLayout(activity)
     private val pinnedCapsulesScroll = HorizontalScrollView(activity)
@@ -448,6 +467,8 @@ internal class MarsUnifiedTimelineSection(
                 setPadding(dp(16), dp(16), dp(16), dp(12))
                 addView(emptyGreeting, matchWrap())
                 addView(emptyHint, matchWrap())
+                buildStarterQuickChips()
+                addView(starterQuickGrid, matchWrap().apply { topMargin = dp(12) })
                 addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
                     if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
                         scheduleSyncHorizonBounds()
@@ -677,6 +698,7 @@ internal class MarsUnifiedTimelineSection(
             scrollView.isEnabled = false
             scrollView.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             starterPillsBox.visibility = View.GONE
+            updateStarterQuickChips()
             jumpToBottomButton.visibility = View.GONE
             horizon.visibility = View.INVISIBLE
             stage.visibility = View.VISIBLE
@@ -691,6 +713,7 @@ internal class MarsUnifiedTimelineSection(
             scrollView.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             scrollView.alpha = 1f
             updateHomeRailVisibility()
+            updateStarterQuickChips()
             if (preserveScroll) {
                 val restoreY = savedScrollYBeforeImmersive
                 scrollView.post {
@@ -783,7 +806,12 @@ internal class MarsUnifiedTimelineSection(
         pinnedCapsulesKey = ""
         scrollView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         container.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-        timelineRoot.setBackgroundColor(next.bgCanvas)
+        emptyStateBox.background = null
+        if (!elderCare && emptyStateBox.visibility == View.VISIBLE && voiceLabel == null) {
+            timelineRoot.background = AmbientSheenDrawable(next, MarsPerformanceMode.isDegraded(activity, elderCare = elderCare))
+        } else {
+            timelineRoot.setBackgroundColor(next.bgCanvas)
+        }
         jumpToBottomButton.setTextColor(next.textPrimary)
         jumpToBottomButton.background = MarsDrawables.matteCapsule(activity, next.surfaceElevated, next.borderSubtle, 1f)
         val statusTextSize = if (runtime.elderCare) 23f else MarsType.BODY_SP
@@ -1138,7 +1166,11 @@ internal class MarsUnifiedTimelineSection(
         rebindLiveTaskCard()
     }
 
+    fun isShowingLiveIntervention(): Boolean =
+        liveInterventionHost.visibility == View.VISIBLE && liveInterventionHost.childCount > 0
+
     fun showLiveIntervention(controls: View, checkout: Boolean = false) {
+        (controls.parent as? android.view.ViewGroup)?.removeView(controls)
         while (liveInterventionHost.childCount > 0) liveInterventionHost.removeViewAt(liveInterventionHost.childCount - 1)
         liveInterventionHost.addView(controls, FrameLayout.LayoutParams(-1, -2))
         liveInterventionHost.visibility = View.VISIBLE
@@ -1147,6 +1179,7 @@ internal class MarsUnifiedTimelineSection(
         }
         rebindLiveTaskCard()
         scrollToLatest()
+        liveInterventionHost.post { scrollToLatest() }
     }
 
     fun clearLiveIntervention(resume: Boolean = true) {
@@ -1323,6 +1356,7 @@ internal class MarsUnifiedTimelineSection(
         applyTimelineSurfaceMask(showEmpty)
         bindPinnedWorkstreamCapsules()
         updateHomeRailVisibility(showEmpty)
+        updateStarterQuickChips(showEmpty)
         if (!showEmpty) emptyStateBox.contentDescription = null
         if (elderCare) {
             emptyGreeting.text = "你好，我是 Abel"
@@ -1433,9 +1467,11 @@ internal class MarsUnifiedTimelineSection(
         else -> false
     }
 
-    private fun bindReusedMessageView(message: ChatMessage, view: View) {
+    private var lastLatestCompletedAssistantId: String? = null
+
+    private fun bindReusedMessageView(message: ChatMessage, view: View, isLatestCompletedAssistant: Boolean = false) {
         when (view) {
-            is MarsMessageBubbleView -> bindBubble(view, message)
+            is MarsMessageBubbleView -> bindBubble(view, message, isLatestCompletedAssistant)
             is MarsVoiceCallSummaryCardView -> bindVoiceCallSummaryCard(view, message)
             is MarsTaskCardView -> bindResearchProgressCard(view, message)
             is MarsL2ApprovalCardView -> bindL2ApprovalCard(view, message)
@@ -1483,11 +1519,25 @@ internal class MarsUnifiedTimelineSection(
         val localeChanged = boundLocale != locale
         boundLocale = locale
         val themeRebind = themePlan?.decision == ThemeApplyDecision.REBIND_IN_PLACE
+        val latestMessage = messages.lastOrNull()
+        val latestCompletedAssistantId = latestMessage
+            ?.takeIf {
+                it.role == ChatRole.ASSISTANT &&
+                    it.kind == ChatMessageKind.TEXT &&
+                    !it.isStreaming &&
+                    it.content.isNotBlank()
+            }
+            ?.messageId
+        val prevLatestId = lastLatestCompletedAssistantId
+        lastLatestCompletedAssistantId = latestCompletedAssistantId
         messages.forEachIndexed { index, message ->
             val bound = renderedMessages[message.messageId]
             val existingBubble = bound?.second as? MarsMessageBubbleView
-            val rebind = localeChanged || rebindResearchCards && (message.kind == ChatMessageKind.WEB_RESEARCH_REPORT ||
+            val latestStatusChanged = (message.messageId == prevLatestId || message.messageId == latestCompletedAssistantId) &&
+                prevLatestId != latestCompletedAssistantId
+            val rebind = localeChanged || latestStatusChanged || rebindResearchCards && (message.kind == ChatMessageKind.WEB_RESEARCH_REPORT ||
                 message.kind == ChatMessageKind.PRICE_TABLE_CARD)
+            val isLatestAssistant = message.messageId == latestCompletedAssistantId
             val view = when {
                 bound != null && themeRebind && bound.first == message && !rebind -> {
                     restyleMessageView(message, bound.second)
@@ -1496,7 +1546,7 @@ internal class MarsUnifiedTimelineSection(
                 bound?.first == message && !rebind -> bound.second
                 existingBubble != null && (message.kind == ChatMessageKind.VOICE_TRANSCRIPT || message.kind == ChatMessageKind.TEXT) &&
                     !isSemanticFailure(message) && capabilityCards(message).isEmpty() ->
-                    existingBubble.also { bindBubble(it, message) }
+                    existingBubble.also { bindBubble(it, message, isLatestAssistant) }
                 else -> {
                     if (bound != null) {
                         clearExecutionTrace(bound.second)
@@ -1507,9 +1557,9 @@ internal class MarsUnifiedTimelineSection(
                     val pooled = takePooledMessageView(message)
                     if (pooled != null) pooled.also {
                         it.visibility = View.VISIBLE
-                        bindReusedMessageView(message, it)
+                        bindReusedMessageView(message, it, isLatestAssistant)
                     }
-                    else buildViewForMessage(message)
+                    else buildViewForMessage(message, isLatestAssistant)
                 }
             }
             renderedMessages[message.messageId] = message to view
@@ -1534,7 +1584,7 @@ internal class MarsUnifiedTimelineSection(
         onInputGuidanceChanged()
     }
 
-    private fun bindBubble(bubble: MarsMessageBubbleView, message: ChatMessage) {
+    private fun bindBubble(bubble: MarsMessageBubbleView, message: ChatMessage, isLatestCompletedAssistant: Boolean = false) {
         val seconds = message.voiceElapsedMs?.let { (it / 1_000).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() }
             ?: extractIntField(message.cardJson, "durationSeconds")
         val text = if (message.role == ChatRole.ASSISTANT && !message.isStreaming) {
@@ -1557,7 +1607,7 @@ internal class MarsUnifiedTimelineSection(
             } else null,
         )
         bubble.onCopyFeedback = { onHapticCue(MarsFeedbackCue.ACK_TICK) }
-        bubble.bindAttachment(if (message.role == ChatRole.USER) ChatAttachmentPreview.decode(message.cardJson) else null, palette)
+        bubble.bindAttachment(ChatAttachmentPreview.decode(message.cardJson), palette)
         bubble.bindSwarmTrace(
             progress = message.swarmProgress,
             summary = if (message.role == ChatRole.ASSISTANT) SwarmRunSummaryCodec.decodeFromCardJson(message.cardJson) else null,
@@ -1582,6 +1632,32 @@ internal class MarsUnifiedTimelineSection(
             onRewrite = if (canSave) { { onRewriteOfficeReply(message) } } else null,
         )
         bubble.bindActionOverflow(palette, elderCare)
+        val wellnessProposal = if (message.role == ChatRole.ASSISTANT && message.kind == ChatMessageKind.TEXT && !message.isStreaming) {
+            org.mobileagent.v2.app.chat.FollowUpSuggestionsCodec.decodeWellnessProposal(message.cardJson)
+        } else null
+        bubble.bindWellnessProposal(
+            proposal = wellnessProposal,
+            palette = palette,
+            elderCare = elderCare,
+            onAccept = { accepted ->
+                onHapticCue(MarsFeedbackCue.ACK_TICK)
+                onAcceptWellnessProposal(message, accepted)
+            },
+        )
+        val followUps = if (isLatestCompletedAssistant && message.role == ChatRole.ASSISTANT &&
+            message.kind == ChatMessageKind.TEXT && !message.isStreaming
+        ) {
+            org.mobileagent.v2.app.chat.FollowUpSuggestionsCodec.decodeSuggestions(message.cardJson)
+        } else emptyList()
+        bubble.bindFollowUpSuggestions(
+            suggestions = followUps,
+            palette = palette,
+            elderCare = elderCare,
+            onSelect = { suggestion ->
+                onHapticCue(MarsFeedbackCue.MICRO_DETENT)
+                onFollowUpSuggestionClicked(suggestion)
+            },
+        )
         if (actions.showRetry) {
             val prompt = originalPromptForRetry(message)
             bubble.bindRetryAction(palette, prompt?.let { raw -> { retryBubbleMessage(message, raw) } })
@@ -1655,14 +1731,14 @@ internal class MarsUnifiedTimelineSection(
         )
     }
 
-    private fun buildViewForMessage(message: ChatMessage): View {
+    private fun buildViewForMessage(message: ChatMessage, isLatestCompletedAssistant: Boolean = false): View {
         val timeLabel = runCatching { timeFormat.format(Date(message.createdAtMs)) }.getOrNull()
         if (isSemanticFailure(message)) return buildSemanticFailure(message)
         val cards = capabilityCards(message)
         if (cards.isNotEmpty()) return CapabilityReplyView(message, cards)
         return when (message.kind) {
             ChatMessageKind.TEXT, ChatMessageKind.VOICE_TRANSCRIPT ->
-                MarsMessageBubbleView(activity).also { bindBubble(it, message) }
+                MarsMessageBubbleView(activity).also { bindBubble(it, message, isLatestCompletedAssistant) }
             ChatMessageKind.VOICE_CALL_SUMMARY -> MarsVoiceCallSummaryCardView(activity).also {
                 bindVoiceCallSummaryCard(it, message)
             }
@@ -1714,6 +1790,23 @@ internal class MarsUnifiedTimelineSection(
                 val payload = WorkstationDeliveryCardPayload.decode(message.cardJson)
                 if (payload != null) buildWorkstationDeliveryCard(payload)
                 else buildFailureNotice("工作站交付详情暂不可用。")
+            }
+            ChatMessageKind.VIDEO_DELIVERY_CARD -> {
+                val payload = VideoDeliveryCardPayload.decode(message.cardJson)
+                if (payload != null) {
+                    VideoDeliveryCardView(
+                        context = activity,
+                        payload = payload,
+                        palette = palette,
+                        elderCare = runtime.elderCare,
+                        onPlay = { file -> VideoPlayerDialog.show(activity, file, payload.title, palette) },
+                        onSaveGallery = { file, title ->
+                            val msg = VideoGalleryExporter.saveToGallery(activity, file, title)
+                                .getOrElse { "保存失败：${it.message}" }
+                            Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                } else buildFailureNotice("视频卡片暂不可用。")
             }
         }
     }
@@ -2756,6 +2849,12 @@ internal class MarsUnifiedTimelineSection(
         val surfaceColor = if (showEmpty) android.graphics.Color.TRANSPARENT else palette.bgCanvas
         scrollView.setBackgroundColor(surfaceColor)
         container.setBackgroundColor(surfaceColor)
+        emptyStateBox.background = null
+        if (showEmpty && voiceLabel == null) {
+            timelineRoot.background = AmbientSheenDrawable(palette, MarsPerformanceMode.isDegraded(activity, elderCare = elderCare))
+        } else {
+            timelineRoot.setBackgroundColor(palette.bgCanvas)
+        }
     }
 
     private fun copyBottomWithinHorizon(): Int {
@@ -2896,12 +2995,87 @@ internal class MarsUnifiedTimelineSection(
         }
         val greeting = voice ?: time.greeting
         val hint = if (voice == null) "今天想做点什么？" else "可以随时打字或挂断"
-        if (emptyGreeting.text != greeting) emptyGreeting.text = greeting
-        if (emptyHint.text != hint) emptyHint.text = hint
+        val degraded = MarsPerformanceMode.isDegraded(activity, elderCare = elderCare)
+        emptyStateBox.background = null
+        if (!elderCare && voice == null && emptyStateBox.visibility == View.VISIBLE) {
+            timelineRoot.background = AmbientSheenDrawable(palette, degraded)
+            MarsHeadlineReveal.animate(emptyGreeting, greeting, delayMs = 0L, degraded = degraded)
+            MarsHeadlineReveal.animate(emptyHint, hint, delayMs = 90L, degraded = degraded)
+        } else {
+            timelineRoot.setBackgroundColor(palette.bgCanvas)
+            if (emptyGreeting.text != greeting) emptyGreeting.text = greeting
+            if (emptyHint.text != hint) emptyHint.text = hint
+        }
         if (elderCare) starterPillsBox.visibility = if (voice == null) View.VISIBLE else View.GONE
         else updateHomeRailVisibility()
+        updateStarterQuickChips()
         fitHomeScene()
         syncHorizonBounds()
+    }
+
+    private fun buildStarterQuickChips() {
+        starterQuickGrid.apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        starterQuickGrid.removeAllViews()
+        starterQuickChips.clear()
+        STARTER_QUICK_PROMPTS.chunked(2).forEachIndexed { rowIndex, rowPrompts ->
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            rowPrompts.forEachIndexed { columnIndex, prompt ->
+                val chip = TextView(activity).apply {
+                    text = prompt
+                    contentDescription = prompt
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setOnClickListener {
+                        onHapticCue(MarsFeedbackCue.MICRO_DETENT)
+                        onPrefillPrompt(prompt)
+                    }
+                }
+                starterQuickChips += chip
+                row.addView(chip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (columnIndex > 0) marginStart = dp(8)
+                })
+            }
+            starterQuickGrid.addView(row, matchWrap().apply {
+                if (rowIndex > 0) topMargin = dp(8)
+            })
+        }
+        bindStarterQuickChips(palette)
+    }
+
+    private fun bindStarterQuickChips(next: MarsPalette) {
+        if (elderCare) return
+        val reducedMotion = Settings.Global.getFloat(
+            activity.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+        val matte = MarsMatteSurfacePolicy.resolve(next, reducedMotion = reducedMotion)
+        starterQuickChips.forEach { chip ->
+            chip.setTextColor(next.textPrimary)
+            chip.background = MarsDrawables.matteCapsule(activity, matte.surfaceColor, matte.borderColor, matte.strokeWidthDp)
+        }
+    }
+
+    private fun updateStarterQuickChips(showEmpty: Boolean = emptyStateBox.visibility == View.VISIBLE) {
+        if (elderCare) return
+        val visible = showEmpty && pageVisible && !immersiveVoiceVisible && voiceLabel == null
+        val target = if (visible) View.VISIBLE else View.GONE
+        if (starterQuickGrid.visibility == target) return
+        starterQuickGrid.visibility = target
+        if (showEmpty) {
+            scheduleSyncHorizonBounds()
+            scene.post { fitHomeScene() }
+        }
     }
 
     private fun bindStarterPillsInPlace(next: MarsPalette) {
@@ -2915,6 +3089,7 @@ internal class MarsUnifiedTimelineSection(
                 }
                 starterPillsBox.addView(HorizonToolSheet(activity, next).favorites(onOpenTool, onAllTools), matchWrap())
             }
+            bindStarterQuickChips(next)
             return
         }
         val prompts = listOf("帮我点一杯咖啡", "帮我查一份资料")

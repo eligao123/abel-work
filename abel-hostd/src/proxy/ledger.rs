@@ -296,6 +296,18 @@ impl Ledger {
         Ok(session)
     }
 
+    /// Irreversibly revokes a proxy session token at `now_ms`.
+    pub fn revoke_session(&self, session_id: &str, now_ms: i64) -> Result<bool, ProxyError> {
+        let conn = self.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE llm_proxy_sessions
+             SET revoked_ms = ?2
+             WHERE session_id = ?1 AND revoked_ms IS NULL",
+            params![session_id, now_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Irreversibly latches a clean session to `LOCAL_ONLY_LATCHED`.
     pub fn latch_session_taint(
         &self,

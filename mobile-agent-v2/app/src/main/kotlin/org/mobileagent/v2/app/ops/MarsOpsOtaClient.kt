@@ -6,6 +6,7 @@ import org.mobileagent.v2.kernel.StrictJsonCodec.JsonNumber
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -48,6 +49,7 @@ class MarsOpsOtaClient(private val maxApkBytes: Long = 250L * 1024 * 1024) {
             val release: OtaRelease,
             val localSha256: String,
             val isVersionCodeDowngrade: Boolean,
+            val pairedDownload: Boolean = false,
         ) : CheckResult
         data class Failure(val kind: ErrorKind, val httpStatus: Int? = null) : CheckResult
     }
@@ -123,17 +125,37 @@ class MarsOpsOtaClient(private val maxApkBytes: Long = 250L * 1024 * 1024) {
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): DownloadResult {
         val normalized = normalizeBaseUrl(baseUrl) ?: return DownloadResult.Failure(ErrorKind.INVALID_URL)
+        val authToken = normalizeToken(token)
+        return withOtaCache(release, otaCacheDir, isCancelled) { target ->
+            downloadFromHttp("$normalized${release.downloadPath}", release, target, isCancelled, authToken, onProgress)
+        }
+    }
+
+    internal fun downloadFromSource(
+        release: OtaRelease,
+        otaCacheDir: File,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit,
+        openStream: () -> InputStream,
+    ): DownloadResult = withOtaCache(release, otaCacheDir, isCancelled) { target ->
+        openStream().use { input -> saveVerified(input, target, release, isCancelled, onProgress, null) }
+    }
+
+    private fun withOtaCache(
+        release: OtaRelease,
+        otaCacheDir: File,
+        isCancelled: () -> Boolean,
+        download: (File) -> DownloadResult,
+    ): DownloadResult {
         if (!hasValidArtifact(release.id, release.sha256, release.sizeBytes, release.downloadPath)) {
             return DownloadResult.Failure(ErrorKind.INVALID_RELEASE)
         }
-        val authToken = normalizeToken(token)
-
         return try {
             checkCancelled(isCancelled)
             val cacheDir = cacheIo { otaCacheDir.canonicalFile }
             if (!activeDownloads.add(cacheDir)) return DownloadResult.Failure(ErrorKind.DOWNLOAD_IN_PROGRESS)
             try {
-                downloadToCache("$normalized${release.downloadPath}", release, cacheDir, isCancelled, authToken, onProgress)
+                downloadToCache(release, cacheDir, isCancelled, download)
             } finally {
                 activeDownloads.remove(cacheDir)
             }
@@ -190,12 +212,10 @@ class MarsOpsOtaClient(private val maxApkBytes: Long = 250L * 1024 * 1024) {
         id > 0 && SHA256.matches(sha256) && size in 1..maxApkBytes && path == "/api/v1/ota/releases/$id/download"
 
     private fun downloadToCache(
-        url: String,
         release: OtaRelease,
         directory: File,
         isCancelled: () -> Boolean,
-        authToken: String?,
-        onProgress: (Long, Long) -> Unit,
+        download: (File) -> DownloadResult,
     ): DownloadResult {
         cacheIo { Files.createDirectories(directory.toPath()) }
         val expectedSha = release.sha256.lowercase()
@@ -215,45 +235,65 @@ class MarsOpsOtaClient(private val maxApkBytes: Long = 250L * 1024 * 1024) {
             if (Files.isDirectory(targetPath, NOFOLLOW_LINKS)) throw IOException("OTA target is a directory")
             Files.deleteIfExists(targetPath)
         }
+        return download(target)
+    }
 
-        return withGet(url, 60_000, authToken) { connection ->
-            val status = connection.responseCode
-            when (status) {
-                200 -> Unit
-                HttpURLConnection.HTTP_UNAUTHORIZED -> return@withGet DownloadResult.Failure(ErrorKind.UNAUTHORIZED, status)
-                404 -> return@withGet DownloadResult.Failure(ErrorKind.RELEASE_SUPERSEDED, status)
-                409 -> return@withGet DownloadResult.Failure(ErrorKind.SERVER_ARTIFACT_CORRUPTED, status)
-                in 300..399 -> return@withGet DownloadResult.Failure(ErrorKind.REDIRECT_REJECTED, status)
-                else -> return@withGet DownloadResult.Failure(ErrorKind.HTTP_ERROR, status)
-            }
-            val checksum = connection.getHeaderField("X-Checksum-SHA256")
-            if (checksum != null && !checksum.equals(expectedSha, ignoreCase = true)) {
-                return@withGet DownloadResult.Failure(ErrorKind.CHECKSUM_MISMATCH, status)
-            }
-            val length = connection.contentLengthLong
-            if (length >= 0 && length != release.sizeBytes) {
-                return@withGet DownloadResult.Failure(ErrorKind.SIZE_MISMATCH, status)
-            }
+    private fun downloadFromHttp(
+        url: String,
+        release: OtaRelease,
+        target: File,
+        isCancelled: () -> Boolean,
+        authToken: String?,
+        onProgress: (Long, Long) -> Unit,
+    ): DownloadResult = withGet(url, 60_000, authToken) { connection ->
+        val status = connection.responseCode
+        when (status) {
+            200 -> Unit
+            HttpURLConnection.HTTP_UNAUTHORIZED -> return@withGet DownloadResult.Failure(ErrorKind.UNAUTHORIZED, status)
+            404 -> return@withGet DownloadResult.Failure(ErrorKind.RELEASE_SUPERSEDED, status)
+            409 -> return@withGet DownloadResult.Failure(ErrorKind.SERVER_ARTIFACT_CORRUPTED, status)
+            in 300..399 -> return@withGet DownloadResult.Failure(ErrorKind.REDIRECT_REJECTED, status)
+            else -> return@withGet DownloadResult.Failure(ErrorKind.HTTP_ERROR, status)
+        }
+        val checksum = connection.getHeaderField("X-Checksum-SHA256")
+        if (checksum != null && !checksum.equals(release.sha256, ignoreCase = true)) {
+            return@withGet DownloadResult.Failure(ErrorKind.CHECKSUM_MISMATCH, status)
+        }
+        val length = connection.contentLengthLong
+        if (length >= 0 && length != release.sizeBytes) {
+            return@withGet DownloadResult.Failure(ErrorKind.SIZE_MISMATCH, status)
+        }
 
+        connection.inputStream.use { input -> saveVerified(input, target, release, isCancelled, onProgress, status) }
+    }
+
+    private fun saveVerified(
+        input: InputStream,
+        target: File,
+        release: OtaRelease,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit,
+        status: Int?,
+    ): DownloadResult {
+        checkCancelled(isCancelled)
+        val directory = checkNotNull(target.parentFile)
+        val part = cacheIo { Files.createTempFile(directory.toPath(), "mars-ota-", ".apk.part").toFile() }
+        try {
+            val result = copyAndVerify(input, part, release.sizeBytes, release.sha256.lowercase(), isCancelled, onProgress)
+            if (result != null) return DownloadResult.Failure(result, status)
             checkCancelled(isCancelled)
-            val part = cacheIo { Files.createTempFile(directory.toPath(), "mars-ota-", ".apk.part").toFile() }
-            try {
-                val result = copyAndVerify(connection, part, release.sizeBytes, expectedSha, isCancelled, onProgress)
-                if (result != null) return@withGet DownloadResult.Failure(result, status)
-                checkCancelled(isCancelled)
-                cacheIo {
-                    publish(part, target)
-                    cleanCache(directory, target)
-                }
-                DownloadResult.Success(target, reusedCache = false)
-            } finally {
-                cacheIo { Files.deleteIfExists(part.toPath()) }
+            cacheIo {
+                publish(part, target)
+                cleanCache(directory, target)
             }
+            return DownloadResult.Success(target, reusedCache = false)
+        } finally {
+            cacheIo { Files.deleteIfExists(part.toPath()) }
         }
     }
 
     private fun copyAndVerify(
-        connection: HttpURLConnection,
+        input: InputStream,
         part: File,
         expectedBytes: Long,
         expectedSha: String,
@@ -264,24 +304,22 @@ class MarsOpsOtaClient(private val maxApkBytes: Long = 250L * 1024 * 1024) {
         val buffer = ByteArray(BUFFER_BYTES)
         val limit = minOf(expectedBytes, maxApkBytes)
         var written = 0L
-        connection.inputStream.use { input ->
-            val output = cacheIo { part.outputStream() }
-            try {
-                while (true) {
-                    checkCancelled(isCancelled)
-                    val remaining = limit - written
-                    val count = input.read(buffer, 0, minOf(buffer.size - 1L, remaining).toInt() + 1)
-                    if (count < 0) break
-                    checkCancelled(isCancelled)
-                    if (count.toLong() > remaining) return ErrorKind.SIZE_MISMATCH
-                    cacheIo { output.write(buffer, 0, count) }
-                    digest.update(buffer, 0, count)
-                    written += count
-                    onProgress(written, expectedBytes)
-                }
-            } finally {
-                cacheIo { output.close() }
+        val output = cacheIo { part.outputStream() }
+        try {
+            while (true) {
+                checkCancelled(isCancelled)
+                val remaining = limit - written
+                val count = input.read(buffer, 0, minOf(buffer.size - 1L, remaining).toInt() + 1)
+                if (count < 0) break
+                checkCancelled(isCancelled)
+                if (count.toLong() > remaining) return ErrorKind.SIZE_MISMATCH
+                cacheIo { output.write(buffer, 0, count) }
+                digest.update(buffer, 0, count)
+                written += count
+                onProgress(written, expectedBytes)
             }
+        } finally {
+            cacheIo { output.close() }
         }
         if (written != expectedBytes) return ErrorKind.SIZE_MISMATCH
         if (digest.digest().toLowerHex() != expectedSha) return ErrorKind.CHECKSUM_MISMATCH

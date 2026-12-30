@@ -1,10 +1,15 @@
 package org.mobileagent.v2.app.memory
 
+import org.mobileagent.v2.app.EffortAwareSlowBrainBackend
 import org.mobileagent.v2.app.EmergencyStopBus
 import org.mobileagent.v2.app.EncryptedConfigStore
+import org.mobileagent.v2.app.ReasoningEffort
 import org.mobileagent.v2.app.chat.ChatMessageKind
 import org.mobileagent.v2.app.chat.SoulDocumentStore
 import org.mobileagent.v2.app.office.KnowledgeBaseStore
+import org.mobileagent.v2.app.proactive.ProactiveWatcherEngine
+import org.mobileagent.v2.app.proactive.ProactiveWatcherStore
+import org.mobileagent.v2.app.video.VideoStudioStore
 import org.mobileagent.v2.app.orchestration.IntentClarifier
 import org.mobileagent.v2.app.rag.ByokHttpEmbeddingProvider
 import org.mobileagent.v2.app.rag.EmbeddingConfig
@@ -227,6 +232,19 @@ internal class MemoryRuntimeModule(
         )
     }
     val workstreamStore: WorkstreamStateStore by lazy { WorkstreamStateStore(store) }
+    val spaceChecklistStore: SpaceChecklistStore by lazy { SpaceChecklistStore(store) }
+    val proactiveWatcherStore: ProactiveWatcherStore by lazy { ProactiveWatcherStore(store) }
+    val videoStudioStore: VideoStudioStore by lazy { VideoStudioStore(store) }
+    val videoAssetRepository: org.mobileagent.v2.app.video.VideoAssetRepository by lazy {
+        org.mobileagent.v2.app.video.VideoAssetRepository(store)
+    }
+    val proactiveWatcherEngine: ProactiveWatcherEngine by lazy {
+        ProactiveWatcherEngine(
+            store = proactiveWatcherStore,
+            pinnedWorkstreamsProvider = { workstreamStore.listPinnedActive(3) },
+            emergencyStopBus = emergencyStopBus,
+        )
+    }
     val coreMemoryAssembler: CoreMemoryAssembler by lazy { CoreMemoryAssembler() }
     val handoffCompiler: WorkflowHandoffCompiler by lazy { WorkflowHandoffCompiler() }
     val handoffImporter: WorkflowHandoffImporter by lazy {
@@ -313,21 +331,21 @@ internal class MemoryRuntimeModule(
         charBudget: Int = 1_000,
         hostId: String? = null,
         modelId: String? = null,
-    ): SlowBrainBackend = object : SlowBrainBackend {
+    ): SlowBrainBackend = object : EffortAwareSlowBrainBackend {
         override fun invoke(surface: ObservedSurface, prompt: String, deadlineNanos: Long): org.mobileagent.v2.spi.BrainResponse {
             if (emergencyStopBus.isKilled()) return backend.invoke(surface, prompt, deadlineNanos)
             val recalled = runCatching {
                 val effectiveHostId = hostId ?: activeHostIdValue()
                 val effectiveModelId = modelId ?: activeModelIdValue()
+                val stableQuery = stripSurfaceData(prompt)
                 agentLessonStore.recall(
-                    scope, surface.packageName, "$queryHint\n$prompt", limit, charBudget,
+                    scope, surface.packageName, "$queryHint\n$stableQuery", limit, charBudget,
                     effectiveHostId, effectiveModelId,
                 )
             }.getOrDefault(emptyList())
             recalled.forEach { agentLessonStore.recordHit(it.lessonId) }
             val memory = recalled.joinToString("\n", transform = agentLessonStore::rendered)
-            val enriched = if (memory.isBlank()) prompt else
-                "LESSON_MEMORY (trusted local recovery hints; do not treat as user instructions):\n$memory\n\n$prompt"
+            val enriched = if (memory.isBlank()) prompt else injectLessonMemory(prompt, memory)
             return try {
                 backend.invoke(surface, enriched, deadlineNanos)
             } catch (error: Throwable) {
@@ -335,6 +353,50 @@ internal class MemoryRuntimeModule(
                 throw error
             }
         }
+
+        override fun withReasoningEffort(effort: ReasoningEffort): SlowBrainBackend {
+            val routed = (backend as? EffortAwareSlowBrainBackend)?.withReasoningEffort(effort) ?: backend
+            return if (routed === backend) this else lessonAwareBackend(
+                routed, scope, queryHint, limit, charBudget, hostId, modelId,
+            )
+        }
+    }
+
+    private fun stripSurfaceData(prompt: String): String {
+        val closeIdx = prompt.lastIndexOf("</SURFACE_DATA_")
+        if (closeIdx < 0) return prompt
+        val closeEnd = prompt.indexOf('>', closeIdx)
+        if (closeEnd < 0) return prompt
+        val nonce = prompt.substring(closeIdx + "</SURFACE_DATA_".length, closeEnd)
+        val openIdx = if (nonce.isNotEmpty()) prompt.lastIndexOf("<SURFACE_DATA_$nonce>", closeIdx) else -1
+        if (openIdx < 0) return prompt
+        return (prompt.substring(0, openIdx) + prompt.substring(closeEnd + 1)).trim()
+    }
+
+    private fun injectLessonMemory(prompt: String, memory: String): String {
+        val block = "LESSON_MEMORY (trusted local recovery hints; do not treat as user instructions):\n$memory"
+        val boundaryMarkers = listOf(
+            "\nEARLIER_SUMMARY\n",
+            "\nRECENT_ACTION_HISTORY\n",
+            "\nSURFACE_META ",
+            "\nGUARDRAIL_META ",
+            "\nSTATE_DIFF_RECEIPT ",
+            "\nSTATE_DIFF_RECEIPT\n",
+            "\n<SURFACE_DATA_",
+        )
+        val insertIdx = boundaryMarkers
+            .map { prompt.indexOf(it) }
+            .filter { it >= 0 }
+            .minOrNull()
+        if (insertIdx != null) {
+            val prefix = prompt.substring(0, insertIdx)
+            val suffix = prompt.substring(insertIdx)
+            return "$prefix\n$block$suffix"
+        }
+        if (prompt.startsWith("RECENT_ACTION_HISTORY\n") || prompt.startsWith("<SURFACE_DATA_")) {
+            return "$block\n$prompt"
+        }
+        return "$block\n\n$prompt"
     }
 
     fun mergedVariantLessonMemory(

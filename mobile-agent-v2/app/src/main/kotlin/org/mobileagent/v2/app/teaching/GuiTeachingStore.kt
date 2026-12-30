@@ -13,6 +13,17 @@ import java.util.concurrent.ConcurrentHashMap
 
 internal enum class GuiTeachingAction { CLICK, LONG_CLICK, SCROLL, BACK, INPUT_SLOT }
 internal enum class GuiTeachingBounds { TOP, MIDDLE, BOTTOM }
+internal enum class GuiTeachingControl {
+    SEARCH_BUTTON;
+
+    companion object {
+        fun fromButton(text: String?, description: String?): GuiTeachingControl? =
+            SEARCH_BUTTON.takeIf {
+                sequenceOf(text, description).mapNotNull { it?.trim() }
+                    .any { it == "搜索" || it.equals("Search", ignoreCase = true) }
+            }
+    }
+}
 
 internal data class GuiTeachingStep(
     val stepIndex: Int = 0,
@@ -23,12 +34,14 @@ internal data class GuiTeachingStep(
     val relativeBoundsHint: GuiTeachingBounds? = null,
     val waitHintMs: Long? = null,
     val expectedStateHint: String? = null,
+    val control: GuiTeachingControl? = null,
 ) {
     fun fields(omitNull: Boolean): Map<String, Any?> = linkedMapOf(
         "stepIndex" to stepIndex, "actionType" to actionType.name, "resourceIdPattern" to resourceIdPattern,
         "contentDescPattern" to contentDescPattern, "normalizedTextPattern" to normalizedTextPattern,
         "relativeBoundsHint" to relativeBoundsHint?.name, "waitHintMs" to waitHintMs,
         "expectedStateHint" to expectedStateHint,
+        "control" to control?.name,
     ).let { if (omitNull) it.filterValues { value -> value != null } else it }
 }
 
@@ -109,6 +122,7 @@ internal object GuiTeachingSafety {
             normalizedTextPattern = if (keepLabels) label(step.normalizedTextPattern)?.lowercase(Locale.ROOT) else null,
             waitHintMs = step.waitHintMs?.coerceIn(0L, 3_000L),
             expectedStateHint = if (keepLabels || step.expectedStateHint == "window changed") label(step.expectedStateHint) else null,
+            control = step.control.takeIf { step.actionType == GuiTeachingAction.CLICK },
         )
     }
 
@@ -282,6 +296,7 @@ internal class GuiTeachingStore(
                 relativeBoundsHint = (step["relativeBoundsHint"] as String?)?.let(GuiTeachingBounds::valueOf),
                 waitHintMs = (step["waitHintMs"] as? StrictJsonCodec.JsonNumber)?.asLongOrNull(),
                 expectedStateHint = step["expectedStateHint"] as String?,
+                control = GuiTeachingControl.entries.firstOrNull { it.name == step["control"] },
             )
         }
         require(steps.size == number("step_count").toInt() && steps.size in 1..GuiTeachingSafety.MAX_STEPS)
@@ -326,6 +341,7 @@ internal class GuiTeachingTaskRecall(
     private val store: () -> GuiTeachingStore,
 ) {
     private val recalledIds = ConcurrentHashMap.newKeySet<String>()
+    val hasRecalled: Boolean get() = recalledIds.isNotEmpty()
 
     fun fieldFor(surface: ObservedSurface): String? {
         if (surface.packageName == ownPackage || surface.coverageIncomplete || surface.isSecureFlagSuspected ||

@@ -154,12 +154,16 @@ class Mode1AccessibilityService : AccessibilityService() {
             runCatching { listener() }
                 .onFailure { MarsDiagLog.accessibilityLifecycleFailure("CONNECTION_LISTENER", it.javaClass.simpleName) }
         }
+        notifyBindingListeners()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val startedAt = SystemClock.uptimeMillis()
         val eventType = event.eventType
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            screenObserver.noteSearchWindowEvent(event)
+        }
         teachingRecorder?.takeIf { it.isRecording }?.let { recordTeachingEvent(it, event); refreshTeaching() }
         runCatching {
             val run = taskPause ?: return
@@ -528,12 +532,16 @@ class Mode1AccessibilityService : AccessibilityService() {
         val attempt = inputAttempt.get()
         val now = SystemClock.uptimeMillis()
         val submit = {
-            val marker = syntheticInput.begin(now)
-            var sent = false
-            try {
-                action().also { sent = it }
-            } finally {
-                syntheticInput.finish(marker, SystemClock.uptimeMillis(), sent)
+            if (!isBound) {
+                false
+            } else {
+                val marker = syntheticInput.begin(now)
+                var sent = false
+                try {
+                    action().also { sent = it }
+                } finally {
+                    syntheticInput.finish(marker, SystemClock.uptimeMillis(), sent)
+                }
             }
         }
         return if (attempt != null) attempt.first.submit(attempt.second, now, navigation, pkg, submit) else submit()
@@ -581,8 +589,7 @@ class Mode1AccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         MarsDiagLog.accessibilityServiceState("UNBINDING", bound = false, taskActive = taskPause != null)
-        runCatching { MarsControlPrefsStore.removeListener(controlListener) }
-        runCatching { releaseCapsuleHost() }
+        releaseCapsuleHost()
         runCatching { keyChordDetector.reset() }
         return runCatching { super.onUnbind(intent) }
             .onFailure { MarsDiagLog.accessibilityLifecycleFailure("UNBIND", it.javaClass.simpleName) }
@@ -590,36 +597,46 @@ class Mode1AccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        MarsControlPrefsStore.removeListener(controlListener)
         releaseCapsuleHost()
-        runCatching { EmergencyStopForegroundService.refreshCapsuleHosts() }
         super.onDestroy()
     }
 
     private fun releaseCapsuleHost() {
+        // Invalidate the execution channel before views and other resources are detached.
+        val wasConnected = connected
+        val wasCurrent = current === this
+        connected = false
+        if (wasCurrent) current = null
+        if (wasConnected) {
+            MarsDiagLog.accessibilityServiceState("DISCONNECTED", bound = false, taskActive = taskPause != null)
+        }
+        fun cleanup(stage: String, action: () -> Unit) {
+            runCatching(action).onFailure { MarsDiagLog.accessibilityLifecycleFailure(stage, it.javaClass.simpleName) }
+        }
+        cleanup("PREFS_LISTENER") { MarsControlPrefsStore.removeListener(controlListener) }
         teachingRecorder?.abort(GuiTeachingBlock.DISCONNECTED)
         teachingRecorder = null
-        overlay.clearTeaching()
-        pageSafety.clear()
-        if (connected) {
-            connected = false
-            MarsDiagLog.accessibilityServiceState("DISCONNECTED", bound = false, taskActive = taskPause != null)
-            unregisterReceiver(pauseActions)
-            unregisterReceiver(screenOff)
-            emergencyStopBus.removeListener(emergencyListener)
-            themePrefs.unregisterOnSharedPreferenceChangeListener(appearanceListener)
-            experiencePrefs.unregisterOnSharedPreferenceChangeListener(appearanceListener)
+        cleanup("TASK_PAUSE") { taskPause?.let(::detachTaskPause) }
+        if (wasConnected) {
+            cleanup("PAUSE_RECEIVER") { unregisterReceiver(pauseActions) }
+            cleanup("SCREEN_RECEIVER") { unregisterReceiver(screenOff) }
+            cleanup("EMERGENCY_LISTENER") { emergencyStopBus.removeListener(emergencyListener) }
+            cleanup("THEME_LISTENER") { themePrefs.unregisterOnSharedPreferenceChangeListener(appearanceListener) }
+            cleanup("EXPERIENCE_LISTENER") { experiencePrefs.unregisterOnSharedPreferenceChangeListener(appearanceListener) }
         }
-        taskPause?.let(::detachTaskPause)
-        notificationQueue.removeMarsAlerts()
-        overlay.clear()
-        if (current !== this) return
-        current = null
-        EmergencyStopForegroundService.refreshCapsuleHosts()
-        connectionListeners.forEach { listener ->
-            runCatching { listener() }
-                .onFailure { MarsDiagLog.accessibilityLifecycleFailure("CONNECTION_LISTENER", it.javaClass.simpleName) }
+        cleanup("TEACHING_OVERLAY") { overlay.clearTeaching() }
+        cleanup("PAGE_SAFETY") { pageSafety.clear() }
+        cleanup("TASK_OVERLAY") {
+            notificationQueue.removeMarsAlerts()
+            overlay.clear()
         }
+        if (wasCurrent) {
+            cleanup("CAPSULE_HOSTS") { EmergencyStopForegroundService.refreshCapsuleHosts() }
+            dispatchBindingListenersSafely(connectionListeners) {
+                MarsDiagLog.accessibilityLifecycleFailure("CONNECTION_LISTENER", it.javaClass.simpleName)
+            }
+        }
+        if (wasConnected || wasCurrent) notifyBindingListeners()
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
@@ -694,9 +711,34 @@ class Mode1AccessibilityService : AccessibilityService() {
         }
 
         internal val connectionListeners = CopyOnWriteArraySet<() -> Unit>()
+        private val bindingListeners = CopyOnWriteArraySet<() -> Unit>()
+
+        internal fun addBindingListener(listener: () -> Unit) {
+            bindingListeners.add(listener)
+        }
+
+        internal fun removeBindingListener(listener: () -> Unit) {
+            bindingListeners.remove(listener)
+        }
+
+        private fun notifyBindingListeners() {
+            dispatchBindingListenersSafely(bindingListeners) { error ->
+                MarsDiagLog.accessibilityLifecycleFailure("BINDING_LISTENER", error.javaClass.simpleName)
+            }
+        }
+
         @Volatile
         var current: Mode1AccessibilityService? = null
             private set
+    }
+}
+
+internal fun dispatchBindingListenersSafely(
+    listeners: Collection<() -> Unit>,
+    onFailure: (Throwable) -> Unit = {},
+) {
+    for (listener in listeners) {
+        runCatching { listener() }.onFailure(onFailure)
     }
 }
 

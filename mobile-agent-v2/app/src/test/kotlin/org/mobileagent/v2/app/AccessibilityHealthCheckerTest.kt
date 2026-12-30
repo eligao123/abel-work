@@ -61,6 +61,8 @@ class AccessibilityHealthCheckerTest {
 
         val lowMem = AccessibilityHealthChecker.classifyProcessExit(3, 0, "low memory")
         assertEquals(ProcessExitKind.LOW_MEMORY, lowMem.kind)
+        val userStopped = AccessibilityHealthChecker.classifyProcessExit(11, 0, "user stopped")
+        assertEquals(ProcessExitKind.NORMAL_OR_UNKNOWN, userStopped.kind)
 
         val crash = AccessibilityHealthChecker.classifyProcessExit(4, 0, "fatal crash")
         assertEquals(ProcessExitKind.NATIVE_OR_SELF_EXIT, crash.kind)
@@ -132,7 +134,7 @@ class AccessibilityHealthCheckerTest {
             previouslyEnabled = true,
         )
         assertNotNull(previouslyEnabled)
-        assertTrue(previouslyEnabled!!.text.contains("上次被系统后台强停导致无障碍关闭"))
+        assertTrue(previouslyEnabled!!.text.contains("最近一次进程退出记录为强停"))
         assertTrue(previouslyEnabled.compactText.contains("强停"))
 
         val previouslyEnabledButNotForceStopped = AccessibilityRecoveryBarState().banner(

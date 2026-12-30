@@ -58,6 +58,7 @@ class PurchaseIntentClassifierTest {
             Intent.PURCHASE_PREPARATION,
             "点咖啡，付款前停下", "买杯奶茶，先不要付款",
             "帮我在美团下单买咖啡，不要直接付款", "点外卖但不要免密支付",
+            "在美团外卖选一杯普通美式咖啡。打开确认订单页后停下。不要提交订单。不要付款。",
         )
     }
 

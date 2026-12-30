@@ -27,12 +27,14 @@ import java.util.zip.ZipInputStream
 private fun LocalModelCategory.requiresStrictRemoteChecksum(): Boolean =
     this == LocalModelCategory.EMBEDDING ||
         this == LocalModelCategory.OFFLINE_LLM ||
-        this == LocalModelCategory.KNOWLEDGE_BASE
+        this == LocalModelCategory.KNOWLEDGE_BASE ||
+        this == LocalModelCategory.TTS
 
 data class ActiveLocalModelIds(
     val voiceprintModelId: String? = null,
     val asrModelId: String? = null,
     val offlineLlmModelId: String? = null,
+    val activeTtsModelId: String? = null,
 )
 
 data class RemoteStreamResponse(
@@ -121,6 +123,7 @@ data class LocalModelPackageSnapshot(
     val states: Map<String, LocalModelInstallState>,
     val manifest: LocalModelManifest,
     val activeOfflineLlmModelId: String? = null,
+    val activeTtsModelId: String? = null,
 ) {
     fun stateOf(modelId: String): LocalModelInstallState =
         states[modelId] ?: LocalModelInstallState.NotInstalled
@@ -131,6 +134,7 @@ data class LocalModelPackageSnapshot(
         LocalModelCategory.OFFLINE_LLM -> activeOfflineLlmModelId
         LocalModelCategory.EMBEDDING -> null
         LocalModelCategory.KNOWLEDGE_BASE -> null
+        LocalModelCategory.TTS -> activeTtsModelId
     }
 
     fun isInstalled(modelId: String): Boolean =
@@ -179,6 +183,7 @@ class LocalModelPackageManager internal constructor(
                 voiceprintModelId = offlineAsr.activeVoiceprintModelId,
                 asrModelId = offlineAsr.activePackId,
                 offlineLlmModelId = offlineAsr.activeOfflineLlmModelId,
+                activeTtsModelId = offlineAsr.activeTtsModelId,
             )
         },
         saveActiveIds = { ids ->
@@ -191,6 +196,7 @@ class LocalModelPackageManager internal constructor(
                         activeVoiceprintModelId = ids.voiceprintModelId,
                         activePackId = ids.asrModelId,
                         activeOfflineLlmModelId = ids.offlineLlmModelId,
+                        activeTtsModelId = ids.activeTtsModelId,
                     ).normalized(),
                 ),
             )
@@ -333,6 +339,7 @@ class LocalModelPackageManager internal constructor(
             states = states,
             manifest = manifestSnapshot,
             activeOfflineLlmModelId = consistentActive.offlineLlmModelId,
+            activeTtsModelId = consistentActive.activeTtsModelId,
         )
     }
 
@@ -349,8 +356,28 @@ class LocalModelPackageManager internal constructor(
             LocalModelCategory.OFFLINE_LLM -> activeIds.offlineLlmModelId
             LocalModelCategory.EMBEDDING -> null
             LocalModelCategory.KNOWLEDGE_BASE -> null
+            LocalModelCategory.TTS -> activeIds.activeTtsModelId
         } ?: return null
         return installedModel(category, activeId)
+    }
+
+    /**
+     * Returns the installed directory for the active offline neural TTS package, falling back to
+     * the first installed TTS package when the active id is unset or stale, or null when none is installed.
+     */
+    fun activeInstalledTtsDirectory(): File? {
+        val manifestSnapshot = currentManifest
+        val activeTtsId = resolveConsistentActiveIds(manifestSnapshot).activeTtsModelId
+        if (activeTtsId != null) {
+            val activeItem = manifestSnapshot.find(LocalModelCategory.TTS, activeTtsId)
+            if (activeItem != null) {
+                detectInstalledModel(activeItem)?.let { return it.directory }
+            }
+        }
+        val fallback = manifestSnapshot.modelsFor(LocalModelCategory.TTS)
+            .firstOrNull { detectInstalledModel(it) != null }
+            ?: return null
+        return detectInstalledModel(fallback)?.directory
     }
 
     fun setActiveModel(category: LocalModelCategory, modelId: String): Boolean {
@@ -363,6 +390,7 @@ class LocalModelPackageManager internal constructor(
             LocalModelCategory.OFFLINE_LLM -> if (current.offlineLlmModelId == item.modelId) current else current.copy(offlineLlmModelId = item.modelId)
             LocalModelCategory.EMBEDDING -> current
             LocalModelCategory.KNOWLEDGE_BASE -> current
+            LocalModelCategory.TTS -> if (current.activeTtsModelId == item.modelId) current else current.copy(activeTtsModelId = item.modelId)
         }
         if (updated != current) {
             val previous = when (category) {
@@ -371,6 +399,7 @@ class LocalModelPackageManager internal constructor(
                 LocalModelCategory.OFFLINE_LLM -> current.offlineLlmModelId
                 LocalModelCategory.EMBEDDING -> null
                 LocalModelCategory.KNOWLEDGE_BASE -> null
+                LocalModelCategory.TTS -> current.activeTtsModelId
             }
             onBeforeModelMutated(category, previous ?: item.modelId)
             saveActiveIds(updated)
@@ -786,6 +815,7 @@ class LocalModelPackageManager internal constructor(
             LocalModelCategory.OFFLINE_LLM -> current.offlineLlmModelId
             LocalModelCategory.EMBEDDING -> null
             LocalModelCategory.KNOWLEDGE_BASE -> null
+            LocalModelCategory.TTS -> current.activeTtsModelId
         }
         if (activeForCategory == item.modelId) {
             val fallback = currentManifest.modelsFor(category)
@@ -797,6 +827,7 @@ class LocalModelPackageManager internal constructor(
                 LocalModelCategory.OFFLINE_LLM -> current.copy(offlineLlmModelId = fallback)
                 LocalModelCategory.EMBEDDING -> current
                 LocalModelCategory.KNOWLEDGE_BASE -> current
+                LocalModelCategory.TTS -> current.copy(activeTtsModelId = fallback)
             }
             saveActiveIds(updated)
         }
@@ -1294,10 +1325,16 @@ class LocalModelPackageManager internal constructor(
             ?: manifest.modelsFor(LocalModelCategory.OFFLINE_LLM)
                 .firstOrNull { detectInstalledModel(it) != null }
                 ?.modelId
+        val tts = raw.activeTtsModelId
+            ?.takeIf { id -> manifest.find(LocalModelCategory.TTS, id)?.let(::detectInstalledModel) != null }
+            ?: manifest.modelsFor(LocalModelCategory.TTS)
+                .firstOrNull { detectInstalledModel(it) != null }
+                ?.modelId
         return ActiveLocalModelIds(
             voiceprintModelId = voiceprint,
             asrModelId = asr,
             offlineLlmModelId = offlineLlm,
+            activeTtsModelId = tts,
         )
     }
 
@@ -1321,6 +1358,11 @@ class LocalModelPackageManager internal constructor(
             }
             LocalModelCategory.EMBEDDING -> current
             LocalModelCategory.KNOWLEDGE_BASE -> current
+            LocalModelCategory.TTS -> {
+                val activeValid = current.activeTtsModelId != null &&
+                    installedModel(LocalModelCategory.TTS, current.activeTtsModelId) != null
+                if (forceActivate || !activeValid) current.copy(activeTtsModelId = modelId) else current
+            }
         }
         if (updated != current) {
             saveActiveIds(updated)
@@ -1362,6 +1404,7 @@ class LocalModelPackageManager internal constructor(
             LocalModelCategory.EMBEDDING -> null
             LocalModelCategory.OFFLINE_LLM -> null
             LocalModelCategory.KNOWLEDGE_BASE -> null
+            LocalModelCategory.TTS -> null
         }
     }
 

@@ -29,7 +29,12 @@ internal fun interface EmbeddedNodeClient {
     fun research(query: String, urls: List<String>, limit: Int): EmbeddedResearchResult
 
     @WorkerThread
-    fun adviseWorldModel(stateHash: String, candidateOptions: List<String>): WorldModelAdvice? = null
+    fun adviseWorldModel(
+        stateHash: String,
+        candidateOptions: List<String>,
+        lastStateHash: String? = null,
+        lastAction: String? = null,
+    ): WorldModelAdvice? = null
 
     @WorkerThread
     fun recordWorldDecision(triple: CasDecisionTriple): Boolean = false
@@ -93,10 +98,20 @@ internal class DefaultEmbeddedNodeClient(
     }
 
     @WorkerThread
-    override fun adviseWorldModel(stateHash: String, candidateOptions: List<String>): WorldModelAdvice? {
+    override fun adviseWorldModel(
+        stateHash: String,
+        candidateOptions: List<String>,
+        lastStateHash: String?,
+        lastAction: String?,
+    ): WorldModelAdvice? {
         val active = getOrStart() ?: return null
         val body = StrictJsonCodec.encode(
-            mapOf("state_hash" to stateHash, "candidate_options" to candidateOptions),
+            buildMap<String, Any?> {
+                put("state_hash", stateHash)
+                put("candidate_options", candidateOptions)
+                if (!lastStateHash.isNullOrBlank()) put("last_state_hash", lastStateHash)
+                if (!lastAction.isNullOrBlank()) put("last_action", lastAction)
+            },
         )
         val response = try {
             request(
@@ -123,6 +138,7 @@ internal class DefaultEmbeddedNodeClient(
                 "user_action" to triple.userAction,
                 "delta_next_state_hash" to triple.deltaNextStateHash,
                 "timestamp_ms" to triple.timestampMs,
+                "risk_tag" to triple.riskTag.name,
             ),
         )
         val response = try {

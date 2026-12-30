@@ -23,6 +23,7 @@ internal class WorldTransitionRecorder(
     private val gate1: Gate1TaintScanner,
     private val firewall: DehydrationFirewall,
     private val warn: (String) -> Unit,
+    private val onTransitionRecorded: ((WorldTransitionRecord) -> Unit)? = null,
 ) {
     class Step(val index: Int, val monotonicNanos: Long) {
         var before: Mode1Capture? = null
@@ -93,7 +94,12 @@ internal class WorldTransitionRecorder(
         try {
             executor.execute {
                 try {
-                    store.append(record(transition, afterCapture))
+                    val saved = store.append(record(transition, afterCapture))
+                    // Feed listeners asynchronously on this background executor; failures must never
+                    // affect the world transition ledger write or its pending-write accounting.
+                    runCatching {
+                        (onTransitionRecorded ?: store.onRecorded)?.invoke(saved)
+                    }
                 } catch (failure: Exception) {
                     warnWriteFailed(failure)
                 } finally {

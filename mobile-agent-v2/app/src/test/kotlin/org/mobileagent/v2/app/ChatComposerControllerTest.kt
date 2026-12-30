@@ -10,6 +10,18 @@ import org.mobileagent.v2.app.ui.widget.ConversationInputGuidance
 
 class ChatComposerControllerTest {
     @Test
+    fun explicitAbelAddressExtractsCodingGoalWithoutMatchingOrdinaryQuestions() {
+        assertEquals("修复登录单测并跑一遍", abelCodingGoal("请让电脑上的 Abel 修复登录单测并跑一遍"))
+        assertEquals("修复登录单测", abelCodingGoal("让 Abel 在已配对的电脑上：修复登录单测"))
+        assertEquals("fix the README test", abelCodingGoal("Use Abel on my paired computer to fix the README test"))
+        assertEquals("fix the README test", abelCodingGoal("On my paired computer please use Abel to fix the README test"))
+        assertEquals(null, abelCodingGoal("电脑上的 Abel 能写代码吗？"))
+        assertEquals(null, abelCodingGoal("帮我解读这条失败的测试"))
+        assertEquals(null, abelCodingGoal("让电脑上的 Abel"))
+        assertEquals(null, abelCodingGoal("让电脑上的 Abel："))
+    }
+
+    @Test
     fun thinkingModeCycleAndResetCoverAllExistingTiers() {
         assertEquals(ReasoningEffort.LOW, ChatComposerPolicy.nextThinkingMode(ReasoningEffort.DEFAULT))
         assertEquals(ReasoningEffort.LOW, ChatComposerPolicy.nextThinkingMode(ReasoningEffort.AUTO))

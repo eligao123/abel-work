@@ -139,12 +139,10 @@ object VoiceprintParticlePolicy {
     }
 
     /** Plan C muted ring neutral gray (chroma <= 5, zero pure B/W). */
-    fun mutedRingColor(palette: MarsPalette): Int =
-        if (palette.isDark) 0xFF7A7A75.toInt() else 0xFF8A8A85.toInt()
+    fun mutedRingColor(palette: MarsPalette): Int = palette.textHint
 
     /** Plan C mute-active button fill (surface3). */
-    fun muteActiveFillColor(palette: MarsPalette): Int =
-        if (palette.isDark) 0xFF343431.toInt() else 0xFFD4D4D0.toInt()
+    fun muteActiveFillColor(palette: MarsPalette): Int = palette.borderSubtle
 
     /** Audits every Plan C surface, ink, button and ring color for zero pure B/W and chroma <= 8. */
     fun auditPalette(palette: MarsPalette): List<String> {

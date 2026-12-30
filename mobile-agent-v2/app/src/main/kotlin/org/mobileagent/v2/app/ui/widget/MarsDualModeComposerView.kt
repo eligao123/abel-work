@@ -32,6 +32,7 @@ import org.mobileagent.v2.app.feedback.MarsFeedbackCue
 import org.mobileagent.v2.app.R
 import org.mobileagent.v2.app.chat.ChatAttachment
 import org.mobileagent.v2.app.chat.ChatAttachmentPreview
+import org.mobileagent.v2.app.ui.composer.ComposerDraftLayoutPolicy
 import org.mobileagent.v2.app.ui.composer.ComposerEffect
 import org.mobileagent.v2.app.ui.composer.ComposerErrorColors
 import org.mobileagent.v2.app.ui.composer.ComposerEvent
@@ -49,6 +50,7 @@ import org.mobileagent.v2.app.ui.composer.TypingControl
 import org.mobileagent.v2.app.ui.composer.TypingStopAction
 import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsEasing
+import org.mobileagent.v2.app.ui.theme.MarsEstopTokens
 import org.mobileagent.v2.app.ui.theme.MarsMatteSurfacePolicy
 import org.mobileagent.v2.app.ui.theme.MarsMotion
 import org.mobileagent.v2.app.ui.theme.MarsPalette
@@ -69,7 +71,7 @@ import org.mobileagent.v2.app.ui.theme.MarsType
 class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : LinearLayout(context) {
     private val density = resources.displayMetrics.density
     private val sizing = ComposerLayout(elderCare)
-    private val touchTarget = dp(sizing.touchDp)
+    private val touchTarget = dp(maxOf(sizing.touchDp, MarsDimens.MIN_TOUCH_TARGET_DP))
     private val pillContainer = LinearLayout(context)
     private val remoteRow = LinearLayout(context)
     private val remoteStrip = HorizontalScrollView(context).apply {
@@ -136,7 +138,9 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
     private val muteButton = TextView(context)
     private val waveformView = MarsVoiceWaveformView(context)
     private val liveCaptionView = TextView(context)
-    private val keypadButton = actionIcon(R.drawable.horizon_keyboard, "通话中键盘混合输入") { dispatch(ComposerEvent.ToggleKeypad) }
+    private val keypadButton = actionIcon(R.drawable.horizon_keyboard, "打字") { dispatch(ComposerEvent.ToggleKeypad) }
+    private val keypadLabel = TextView(context)
+    private val keypadControl = LinearLayout(context)
     private val hangUpButton = TextView(context)
 
     private var palette: MarsPalette = MarsThemeTokens.EYE_CARE_DARK
@@ -230,7 +234,7 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
 
         pillContainer.apply {
             orientation = VERTICAL
-            minimumHeight = dp(MarsDimens.COMPOSER_HEIGHT_DP - 4)
+            minimumHeight = dp(ComposerDraftLayoutPolicy.MIN_CAPSULE_HEIGHT_DP)
             setPadding(dp(8), dp(2), dp(8), dp(2))
             background = pillRing
             outlineProvider = object : ViewOutlineProvider() {
@@ -268,7 +272,35 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
         centerVoiceBox.addView(liveCaptionView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         voiceRow.addView(centerVoiceBox, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
 
-        voiceRow.addView(keypadButton, LayoutParams(touchTarget, touchTarget))
+        keypadControl.apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumWidth = touchTarget
+            minimumHeight = touchTarget
+            isClickable = true
+            isFocusable = true
+            contentDescription = "打字"
+            pressFeedback()
+            setOnClickListener { dispatch(ComposerEvent.ToggleKeypad) }
+        }
+        keypadButton.apply {
+            minimumWidth = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            minimumHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        keypadLabel.apply {
+            text = "打字"
+            textSize = if (elderCare) sizing.bodySp else MarsType.TABLE_SP
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            setPadding(dp(2), 0, dp(4), 0)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        keypadControl.addView(keypadButton, LayoutParams(dp(40), LayoutParams.MATCH_PARENT))
+        keypadControl.addView(keypadLabel, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        voiceRow.addView(keypadControl, LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget))
 
         hangUpButton.apply {
             text = "挂断"
@@ -318,9 +350,13 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
             background = null
             textSize = sizing.bodySp
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            maxLines = 4
+            maxLines = ComposerDraftLayoutPolicy.MAX_VISIBLE_LINES
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             setHorizontallyScrolling(false)
+            isVerticalScrollBarEnabled = true
+            scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isScrollContainer = true
             minHeight = touchTarget
             imeOptions = EditorInfo.IME_ACTION_SEND
             setPadding(dp(6), dp(2), dp(6), dp(2))
@@ -815,6 +851,7 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
         if (open) hideInlineSlashSuggestions()
         if (plusPanelOpenState == open) return
         plusPanelOpenState = open
+        org.mobileagent.v2.app.ui.motion.MarsMotionKit.beginSpringTransition(pillContainer)
         if (open) {
             context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
             renderPlusActions()
@@ -1001,12 +1038,13 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
         waveformView.barColor = next.accentPrimary
         liveCaptionView.setTextColor(next.textSecondary)
         keypadButton.imageTintList = android.content.res.ColorStateList.valueOf(next.textSecondary)
+        keypadLabel.setTextColor(next.textSecondary)
         stylePill(hangUpButton, next.dangerFill)
         hangUpButton.setTextColor(next.onFill)
         for (button in listOf(typingStop, voiceStop)) {
             val icon = button.getChildAt(0) as ImageView
             icon.background = MarsDrawables.estopCapsule(context, next)
-            icon.setImageDrawable(context.marsIcon(R.drawable.horizon_stop, next.onFill, 18))
+            icon.setImageDrawable(context.marsIcon(R.drawable.horizon_stop, MarsEstopTokens.onFill(next), 18))
         }
         val errorColors = ComposerErrorColors.from(next)
         voiceErrorRow.background = MarsDrawables.roundedRect(context, errorColors.fill, next.accentDanger)
@@ -1141,7 +1179,7 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
         val typing = ComposerMorphMachine.visual(state).showTextField
         val typingControls = ComposerMorphMachine.typingControls(showEmergencyStop, showStopGeneration)
         typingStop.visibility = if (TypingControl.EMERGENCY_STOP in typingControls && typing) View.VISIBLE else View.GONE
-        voiceStop.visibility = if (showEmergencyStop && !typing) View.VISIBLE else View.GONE
+        voiceStop.visibility = if (showEmergencyStop && !typing && !sizing.elderCare) View.VISIBLE else View.GONE
         when (ComposerMorphMachine.typingStopAction(showEmergencyStop, showStopGeneration)) {
             TypingStopAction.STOP_GENERATION -> {
                 typingStop.contentDescription = "停止生成"
@@ -1176,10 +1214,13 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
 
     private fun renderState(animate: Boolean) {
         val visual = ComposerMorphMachine.visual(state)
-        pillContainer.minimumHeight = dp(
-            if (visual.showTextField && state.draft.isBlank()) MarsDimens.COMPOSER_HEIGHT_DP - 4
-            else MarsDimens.COMPOSER_HEIGHT_DP,
-        )
+        pillContainer.minimumHeight = dp(ComposerDraftLayoutPolicy.MIN_CAPSULE_HEIGHT_DP)
+        inputField.maxLines = ComposerDraftLayoutPolicy.MAX_VISIBLE_LINES
+        inputField.overScrollMode = if (ComposerDraftLayoutPolicy.needsInternalScroll(state.draft)) {
+            View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        } else {
+            View.OVER_SCROLL_NEVER
+        }
         renderEmergencyStop()
         clearDraftButton.visibility = if (visual.showTextField && state.draft.length >= 18) View.VISIBLE else View.GONE
         voiceErrorRow.visibility = if (state.lastError != null) View.VISIBLE else View.GONE
@@ -1209,10 +1250,11 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
         }
         muteButton.isEnabled = state.mode != ComposerMode.VOICE_CONNECTING
 
-        keypadButton.visibility = if (visual.showKeypadToggle) View.VISIBLE else View.GONE
+        keypadControl.visibility = if (visual.showKeypadToggle) View.VISIBLE else View.GONE
         keypadButton.imageTintList = android.content.res.ColorStateList.valueOf(
             if (state.mode == ComposerMode.VOICE_LIVE_KEYPAD) palette.inkPrimary else palette.textSecondary,
         )
+        keypadLabel.setTextColor(if (state.mode == ComposerMode.VOICE_LIVE_KEYPAD) palette.inkPrimary else palette.textSecondary)
         refreshRemoteStrip()
         plusButton.visibility = if (state.mode == ComposerMode.TYPING) View.VISIBLE else View.GONE
         renderDictationButton()
@@ -1422,8 +1464,9 @@ class MarsDualModeComposerView(context: Context, elderCare: Boolean = false) : L
         ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER
             setImageResource(resource)
-            minimumWidth = touchTarget
-            minimumHeight = touchTarget
+            val minTouch = maxOf(touchTarget, dp(MarsDimens.MIN_TOUCH_TARGET_DP))
+            minimumWidth = minTouch
+            minimumHeight = minTouch
             contentDescription = description
             isFocusable = true
             pressFeedback()

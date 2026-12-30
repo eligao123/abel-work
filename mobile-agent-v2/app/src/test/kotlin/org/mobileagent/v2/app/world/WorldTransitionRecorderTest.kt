@@ -53,6 +53,54 @@ class WorldTransitionRecorderTest {
         }
     }
 
+    @Test
+    fun onTransitionRecordedReceivesSavedRowAndCallbackFailureDoesNotAffectLedger() {
+        JdbcSqliteStore.openUrl("jdbc:sqlite::memory:").use { sqlite ->
+            val world = WorldTransitionCasStore(sqlite)
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val delivered = java.util.concurrent.LinkedBlockingQueue<WorldTransitionRecord>()
+                val warnings = mutableListOf<String>()
+                val recorder = WorldTransitionRecorder(
+                    world, executor, "session", "task",
+                    Gate1TaintScanner(), DehydrationFirewall(), warnings::add,
+                    onTransitionRecorded = { record ->
+                        delivered.offer(record)
+                        throw IllegalStateException("callback boom")
+                    },
+                )
+                recorder.finish(step(), frame(), null, false, awaitNextObservation = false)
+
+                assertTrue(WorldTransitionRecorder.flushPending(2_000))
+                val saved = delivered.poll(2, TimeUnit.SECONDS)
+                assertTrue(saved != null)
+                assertEquals("session", saved!!.sessionId)
+                assertEquals(0L, recorder.failedWriteCount)
+                assertTrue(warnings.isEmpty())
+                assertEquals(saved, world.listForSessions(listOf("session")).single())
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun storeAttachedListenerIsUsedWhenRecorderCallbackIsAbsent() {
+        JdbcSqliteStore.openUrl("jdbc:sqlite::memory:").use { sqlite ->
+            val base = WorldTransitionCasStore(sqlite)
+            val delivered = mutableListOf<WorldTransitionRecord>()
+            val wired = base.withOnRecorded { delivered += it }
+            val recorder = WorldTransitionRecorder(
+                wired, Executor(Runnable::run), "session", "task",
+                Gate1TaintScanner(), DehydrationFirewall(), {},
+            )
+            recorder.finish(step(), frame(), null, false, awaitNextObservation = false)
+            assertEquals(1, delivered.size)
+            assertEquals("session", delivered.single().sessionId)
+            assertEquals(1, base.listForSessions(listOf("session")).size)
+        }
+    }
+
     private fun recorder(
         store: WorldTransitionCasStore,
         executor: Executor,

@@ -18,6 +18,7 @@ enum class LocalModelCategory(
     EMBEDDING("embedding", "EMBEDDING", "端侧向量模型"),
     OFFLINE_LLM("llm", "OFFLINE_LLM", "离线百科大模型"),
     KNOWLEDGE_BASE("kb", "KNOWLEDGE_BASE", "离线百科知识库"),
+    TTS("tts", "TTS", "离线神经配音"),
     ;
 
     companion object {
@@ -470,6 +471,8 @@ object DefaultLocalModelManifest {
     const val MODEL_QWEN3_4B_Q4_K_M = "qwen3-4b-instruct-q4_k_m"
     const val MODEL_GEMMA3_4B_Q4_K_M = "gemma-3-4b-it-q4_k_m"
     const val MODEL_KB_ZH_EMERGENCY_FULL = "kb-zh-emergency-full"
+    const val MODEL_TTS_MATCHA_ZH_BAKER = "matcha-zh-baker"
+    const val MODEL_TTS_VITS_MELO_ZH_EN = "vits-melo-zh-en"
     const val QWEN3_4B_GGUF_FILE = "qwen3-4b-instruct-q4_k_m.gguf"
     const val GEMMA3_4B_GGUF_FILE = "gemma-3-4b-it-q4_k_m.gguf"
     const val KNOWLEDGE_BASE_DB_FILE = "kb_zh.db"
@@ -502,7 +505,7 @@ object DefaultLocalModelManifest {
         category = LocalModelCategory.VOICEPRINT,
         displayName = "CAM++ 中英多语标准（16k）",
         quantization = "FP32 · 中英混合 16k",
-        sizeBytes = 29_600_000L,
+        sizeBytes = 28_281_165L,
         sha256 = "",
         downloadUrls = listOf(
             "$DEFAULT_LOCAL_MARS_OPS_MODELS_BASE/voiceprint/$MODEL_CAMPP_MULTI_STD/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
@@ -512,7 +515,7 @@ object DefaultLocalModelManifest {
         entryFiles = listOf("3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
         version = "v1",
         summary = "中英混合 16kHz 高阶声纹提取模型，适配双语口令与跨语种说话人验证。",
-        embeddingDim = 512,
+        embeddingDim = 192,
         marsOpsRelativePath = "voiceprint/$MODEL_CAMPP_MULTI_STD/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
     )
 
@@ -573,7 +576,7 @@ object DefaultLocalModelManifest {
         ),
         entryFiles = listOf(EMBEDDING_MODEL_FILE, EMBEDDING_VOCAB_FILE),
         version = "v1",
-        summary = "端侧离线 Embedding（512 维、512 上下文、CLS 池化）。默认描述符不伪造校验和与体积：model_quantized.onnx 与 vocab.txt 的 SHA-256 及大小必须由模型目录或签发清单提供。",
+        summary = "端侧中文记忆向量模型，离线搜索更懂你的意思。",
         embeddingDim = 512,
         fileArtifacts = listOf(
             LocalModelFileArtifact(EMBEDDING_MODEL_FILE, 0L, ""),
@@ -596,7 +599,7 @@ object DefaultLocalModelManifest {
         ),
         entryFiles = listOf(QWEN3_4B_GGUF_FILE),
         version = "v1",
-        summary = "4B 级中文推荐离线大语言模型（GGUF Q4_K_M），用于断网场景的离线问答与本地推理。模型体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+        summary = "中文推荐离线大模型，断网也能问答，可下载或从文件导入。",
         contextLength = 4096,
         minRamGb = 6,
         parameterBillions = 4.0,
@@ -617,7 +620,7 @@ object DefaultLocalModelManifest {
         ),
         entryFiles = listOf(GEMMA3_4B_GGUF_FILE),
         version = "v1",
-        summary = "4B 级多语备选离线大语言模型（GGUF Q4_K_M），用于断网场景的多语种本地推理。模型体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+        summary = "多语种离线大模型，断网也能问答，可下载或从文件导入。",
         contextLength = 4096,
         minRamGb = 6,
         parameterBillions = 4.0,
@@ -638,8 +641,44 @@ object DefaultLocalModelManifest {
         ),
         entryFiles = listOf(KNOWLEDGE_BASE_DB_FILE),
         version = "v1",
-        summary = "断网应急百科完整知识库（SQLite FTS5 单文件）。文件体积与 SHA-256 由远端签名目录或本地导入时计算，内置描述符不伪造校验和。",
+        summary = "断网应急百科知识库，可下载或从文件导入。",
         tags = listOf("百科", "离线", "应急"),
+    )
+
+    val TTS_MATCHA_ZH_BAKER = LocalModelPackageItem(
+        modelId = MODEL_TTS_MATCHA_ZH_BAKER,
+        category = LocalModelCategory.TTS,
+        displayName = "Matcha 中文女声（推荐）",
+        quantization = "中文自然女声",
+        sizeBytes = 0L,
+        sha256 = "",
+        downloadUrls = listOf(
+            "$DEFAULT_LOCAL_MARS_OPS_MODELS_BASE/tts/$MODEL_TTS_MATCHA_ZH_BAKER/$MODEL_TTS_MATCHA_ZH_BAKER.zip",
+        ),
+        entryFiles = listOf("model-steps-3.onnx", "vocos-22khz-univ.onnx", "tokens.txt", "lexicon.txt"),
+        version = "v1",
+        summary = "断网也能给视频配出自然中文女声，可下载或从文件导入。",
+        marsOpsRelativePath = "tts/$MODEL_TTS_MATCHA_ZH_BAKER/$MODEL_TTS_MATCHA_ZH_BAKER.zip",
+        recommended = true,
+        tags = listOf("配音", "中文", "离线", "自然"),
+    )
+
+    val TTS_VITS_MELO_ZH_EN = LocalModelPackageItem(
+        modelId = MODEL_TTS_VITS_MELO_ZH_EN,
+        category = LocalModelCategory.TTS,
+        displayName = "MeloTTS 中英双语",
+        quantization = "中英双语 · 轻量",
+        sizeBytes = 0L,
+        sha256 = "",
+        downloadUrls = listOf(
+            "$DEFAULT_LOCAL_MARS_OPS_MODELS_BASE/tts/$MODEL_TTS_VITS_MELO_ZH_EN/$MODEL_TTS_VITS_MELO_ZH_EN.zip",
+        ),
+        entryFiles = listOf("model.int8.onnx", "tokens.txt", "lexicon.txt"),
+        version = "v1",
+        summary = "中英混读轻量本地配音包，可下载或从文件导入。",
+        marsOpsRelativePath = "tts/$MODEL_TTS_VITS_MELO_ZH_EN/$MODEL_TTS_VITS_MELO_ZH_EN.zip",
+        recommended = false,
+        tags = listOf("配音", "中英", "离线", "INT8"),
     )
 
     val OFFLINE_LLM_MODELS: List<LocalModelPackageItem> = listOf(
@@ -664,8 +703,10 @@ object DefaultLocalModelManifest {
 
     val EMBEDDING_MODELS: List<LocalModelPackageItem> = listOf(BGE_SMALL_ZH_V1_5_INT8)
 
+    val TTS_MODELS: List<LocalModelPackageItem> = listOf(TTS_MATCHA_ZH_BAKER, TTS_VITS_MELO_ZH_EN)
+
     val MANIFEST = LocalModelManifest(
         schemaVersion = 1,
-        models = VOICEPRINT_MODELS + ASR_MODELS + EMBEDDING_MODELS + OFFLINE_LLM_MODELS + KNOWLEDGE_BASE_MODELS,
+        models = VOICEPRINT_MODELS + ASR_MODELS + EMBEDDING_MODELS + OFFLINE_LLM_MODELS + KNOWLEDGE_BASE_MODELS + TTS_MODELS,
     )
 }

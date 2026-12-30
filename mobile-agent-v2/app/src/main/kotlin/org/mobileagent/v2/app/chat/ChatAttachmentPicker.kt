@@ -8,18 +8,26 @@ import android.os.Build
 import android.os.ext.SdkExtensions
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ThreadLocalRandom
 import org.mobileagent.v2.app.office.AndroidOfficePdfBridge
 import org.mobileagent.v2.app.office.OfficeDocumentReader
 import org.mobileagent.v2.app.office.OfficeFileFormat
 import org.mobileagent.v2.app.office.OfficeReadResult
 
 internal enum class ChatAttachmentPicker(val label: String, private val kind: ChatAttachmentCodec.Kind) {
+    CAMERA("拍照", ChatAttachmentCodec.Kind.IMAGE),
     IMAGE("选择图片", ChatAttachmentCodec.Kind.IMAGE),
     FILE("选择文件", ChatAttachmentCodec.Kind.TEXT);
 
     fun accepts(name: String): Boolean = ChatAttachmentCodec.kindOf(name) == kind
 
     fun intent(): Intent = when (this) {
+        CAMERA -> Intent(MediaStore.ACTION_IMAGE_CAPTURE)
         IMAGE -> if (canUsePhotoPicker()) {
             Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*")
         } else {
@@ -85,5 +93,30 @@ internal enum class ChatAttachmentPicker(val label: String, private val kind: Ch
         fun imageFallbackIntent(): Intent = Intent(Intent.ACTION_GET_CONTENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
             .setType("image/*")
+
+        fun buildCameraFilename(
+            nowMs: Long = System.currentTimeMillis(),
+            randomLetters: String = buildString {
+                val rng = ThreadLocalRandom.current()
+                repeat(4) { append(('a' + rng.nextInt(26))) }
+            },
+        ): String {
+            val stamp = SimpleDateFormat("HHmm", Locale.US).format(Date(nowMs))
+            val suffix = randomLetters.lowercase(Locale.ROOT).filter { it in 'a'..'z' }.padEnd(4, 'x').take(4)
+            return "photo-$suffix-$stamp.jpg"
+        }
+
+        fun createCameraCaptureTarget(context: Context): Pair<File, Uri> {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val file = File(dir, buildCameraFilename())
+            if (!file.exists()) file.createNewFile()
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            return file to uri
+        }
+
+        fun cameraIntent(outputUri: Uri): Intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            putExtra(MediaStore.EXTRA_OUTPUT, outputUri)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
     }
 }

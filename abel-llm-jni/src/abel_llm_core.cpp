@@ -1,7 +1,11 @@
 #include "abel_llm_core.hpp"
 #include "utf8_stream.hpp"
 
+#if __has_include("llama.h")
 #include "llama.h"
+#else
+#include "llama_stub.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -38,6 +42,17 @@ int64_t monotonic_nanos() {
     }
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
 }
+
+int64_t monotonic_millis() {
+    return monotonic_nanos() / 1000000LL;
+}
+
+struct LastUsedGuard {
+    int64_t& last_used_ms;
+    ~LastUsedGuard() {
+        last_used_ms = monotonic_millis();
+    }
+};
 
 int32_t choose_threads(bool for_batch) {
     const unsigned hw = std::thread::hardware_concurrency();
@@ -167,6 +182,7 @@ bool AbelLlmCore::load(const std::string& model_path, int32_t context_tokens) {
     ctx_ = loaded_ctx;
     vocab_ = loaded_vocab;
     n_ctx_ = clamped_ctx;
+    last_used_ms_ = monotonic_millis();
     return true;
 }
 
@@ -186,11 +202,51 @@ void AbelLlmCore::unload_locked() {
     }
     vocab_ = nullptr;
     n_ctx_ = 0;
+    last_used_ms_ = 0;
 }
 
 bool AbelLlmCore::is_loaded() const {
     std::lock_guard<std::mutex> guard(mutex_);
     return model_ != nullptr && ctx_ != nullptr && vocab_ != nullptr;
+}
+
+int64_t AbelLlmCore::last_used_ms() const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (model_ == nullptr || ctx_ == nullptr || vocab_ == nullptr) {
+        return 0;
+    }
+    return last_used_ms_;
+}
+
+int64_t AbelLlmCore::idle_duration_ms(int64_t now_ms) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (model_ == nullptr || ctx_ == nullptr || vocab_ == nullptr ||
+        now_ms <= last_used_ms_) {
+        return 0;
+    }
+    return now_ms - last_used_ms_;
+}
+
+bool AbelLlmCore::evict_if_idle(int64_t now_ms, int64_t max_idle_ms) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (model_ == nullptr || ctx_ == nullptr || vocab_ == nullptr ||
+        max_idle_ms < 0 || now_ms < last_used_ms_) {
+        return false;
+    }
+    const uint64_t idle_ms = static_cast<uint64_t>(now_ms - last_used_ms_);
+    if (idle_ms < static_cast<uint64_t>(max_idle_ms)) {
+        return false;
+    }
+    unload_locked();
+    return true;
+}
+
+bool AbelLlmCore::trim_memory() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const bool had_resources =
+        model_ != nullptr || ctx_ != nullptr || vocab_ != nullptr;
+    unload_locked();
+    return had_resources;
 }
 
 std::u16string AbelLlmCore::generate_streaming(
@@ -203,6 +259,8 @@ std::u16string AbelLlmCore::generate_streaming(
     if (model_ == nullptr || ctx_ == nullptr || vocab_ == nullptr) {
         return {};
     }
+    last_used_ms_ = monotonic_millis();
+    LastUsedGuard touch_on_exit{last_used_ms_};
     if (past_deadline(deadline_nanos)) {
         return {};
     }

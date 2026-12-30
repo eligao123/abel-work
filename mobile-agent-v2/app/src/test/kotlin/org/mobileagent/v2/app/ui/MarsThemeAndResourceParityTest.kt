@@ -40,23 +40,48 @@ class MarsThemeAndResourceParityTest {
     }
 
     @Test
-    fun themeAndParticlePalettesAreNeutralMonochromeWithoutExtremeColors() {
+    fun themeAndParticlePalettesKeepNeutralCanvasWithDistinctSemanticAccents() {
         val palettes = listOf(
             "DARK" to MarsThemeTokens.EYE_CARE_DARK,
             "DARK_WARM" to MarsThemeTokens.EYE_CARE_DARK_WARM,
             "LIGHT" to MarsThemeTokens.EYE_CARE_LIGHT,
         )
         for ((name, palette) in palettes) {
-            for (color in palette.allColors() + palette.dropdownColors().allColors()) {
+            val neutralSlots = listOf(
+                palette.bgCanvas, palette.bgSurface, palette.bgSurfaceAlt, palette.bgUserBubble,
+                palette.surfaceInput, palette.surfaceElevated, palette.primaryActionFill,
+                palette.borderSubtle, palette.border,
+                palette.textPrimary, palette.textSecondary, palette.textHint,
+                palette.accentPrimary, palette.inkPrimary, palette.accentSecondary, palette.inkSecondary,
+                palette.onFill, palette.scrim, palette.disabledFill, palette.disabledBorder, palette.disabledText,
+            ) + palette.atmosphereGradient + palette.dropdownColors().allColors()
+            for (color in neutralSlots) {
                 val rgb = color and 0xFFFFFF
                 val r = (rgb shr 16) and 0xFF
                 val g = (rgb shr 8) and 0xFF
                 val b = rgb and 0xFF
                 val chroma = maxOf(r, g, b) - minOf(r, g, b)
-                assertTrue(chroma <= 5, "$name colour ${MarsColorMath.toHex(color)} must stay in the neutral monochrome ramp (chroma=$chroma)")
+                assertTrue(chroma <= 5, "$name neutral colour ${MarsColorMath.toHex(color)} must stay in the neutral monochrome ramp (chroma=$chroma)")
                 assertNotEquals(0, rgb, "$name must never use pure black")
                 assertNotEquals(0xFFFFFF, rgb, "$name must never use pure white")
             }
+            val semanticSlots = listOf(
+                palette.accentSuccess, palette.inkSuccess,
+                palette.accentWarning, palette.inkWarning,
+                palette.accentDanger, palette.inkDanger, palette.dangerFill,
+            )
+            for (color in semanticSlots) {
+                val rgb = color and 0xFFFFFF
+                assertNotEquals(0, rgb, "$name semantic colour must never use pure black")
+                assertNotEquals(0xFFFFFF, rgb, "$name semantic colour must never use pure white")
+            }
+            assertNotEquals(palette.accentSuccess, palette.accentWarning, "$name success and warning must be visually distinct")
+            assertNotEquals(palette.accentWarning, palette.accentDanger, "$name warning and danger must be visually distinct")
+            assertNotEquals(palette.accentSuccess, palette.accentDanger, "$name success and danger must be visually distinct")
+            assertNotEquals(palette.accentSuccess, palette.textPrimary, "$name success accent must differ from textPrimary")
+            assertNotEquals(palette.accentWarning, palette.textPrimary, "$name warning accent must differ from textPrimary")
+            assertNotEquals(palette.accentDanger, palette.textPrimary, "$name danger accent must differ from textPrimary")
+
             val spec = HorizonParticlePaletteSpec.resolve(palette)
             val particleColors = listOf(
                 spec.farColor, spec.midColor, spec.crestColor, spec.accentColor,

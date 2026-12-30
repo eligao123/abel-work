@@ -833,4 +833,22 @@ class Mode1HumanInterventionTest {
             request.copy(question = "$question Bearer secret12345"),
         ))
     }
+
+    @Test
+    fun `body placeholder skeleton check never triggers on checkout auth or modal screens`() {
+        val blankBlocks = List(8) { i ->
+            PrunedNode("block-$i", className = "android.widget.TextView", bounds = RectPx(40, 600 + i * 120, 900, 660 + i * 120))
+        }
+        for (marker in listOf("确认订单", "立即支付", "短信验证码", "登录", "取消")) {
+            val modalSurface = surface(
+                nodes = listOf(PrunedNode("title", text = marker, bounds = RectPx(40, 140, 500, 220))) + blankBlocks,
+            )
+            assertFalse(PostActionSurfaceWaiter.isBodyPlaceholderSkeleton(modalSurface), "marker=$marker")
+        }
+        val protectedSurface = surface(
+            securityState = WindowSecurityState.SUSPECTED_PROTECTED,
+            nodes = blankBlocks,
+        )
+        assertFalse(PostActionSurfaceWaiter.isBodyPlaceholderSkeleton(protectedSurface))
+    }
 }

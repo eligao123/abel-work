@@ -75,7 +75,8 @@ internal object TextConversationIntent {
     )
     private val deviceCommand = Regex(
         """^$POLITE_PREFIX(?:(?:现在|马上|立刻|直接|先)\s*)*(?:${listOf(
-            """(?:打开|启动|进入|open\s+)(?:.{0,30}(?:app\b|应用)|(?:手机)?设置|手电筒|相机|录音机|拨号盘|通知栏|快捷面板|快捷设置)""",
+            """(?:打开|启动|进入|open\s+)(?:.{0,30}(?:app\b|应用)|(?:手机|系统)?设置|时钟|闹钟|日历|浏览器|通讯录|联系人|短信|信息|计算器|备忘录|文件管理|图库|相册|手电筒|相机|录音机|拨号盘|通知栏|快捷面板|快捷设置)""",
+            """(?:新建|设置|设个|定个|创建|添加)(?:[^，,。！？?!]{0,24})闹钟|(?:设置|开启|定个)(?:[^，,。！？?!]{0,16})倒计时""",
             """点击|点按|滑动|上滑|下滑|锁屏|返回(?:桌面|上一页)?$|回桌面|截[屏图]|拍(?:照|一?张照)|关闭手电筒""",
             """(?:开启|关闭|切换)(?:飞行模式|蜂窝数据|移动数据)|查(?:电量|音量|已装应用)|还[有剩]多少电$""",
             """(?:调大|调小|提高|降低)音量|播放音乐|暂停播放|下一首|上一首|导航到|地图搜索|新建日程|(?:复制到|读取)剪贴板""",
@@ -173,6 +174,9 @@ internal object TextConversationIntent {
 
     fun requestsDeviceControl(input: String): Boolean =
         deviceCommand.containsMatchIn(Normalizer.normalize(input.trim(), Normalizer.Form.NFKC).trimEnd('。', '！', '!', '.'))
+
+    fun hasExplicitActionIntent(input: String): Boolean =
+        explicitActionIntent.containsMatchIn(Normalizer.normalize(input.trim(), Normalizer.Form.NFKC))
 
     fun isGreeting(input: String): Boolean = greeting.matches(Normalizer.normalize(input.trim(), Normalizer.Form.NFKC))
 }

@@ -17,8 +17,11 @@ import org.mobileagent.v2.app.ui.theme.MarsShape
 import org.mobileagent.v2.app.ui.theme.MarsThemeTokens
 import org.mobileagent.v2.app.ui.theme.MarsType
 import org.mobileagent.v2.app.variant.MarsSeedVariants
+import org.mobileagent.v2.app.variant.MarsVariantManifest
 import org.mobileagent.v2.app.variant.PromotedVariantRecord
 import org.mobileagent.v2.app.variant.VariantPromotionSuggestion
+import org.mobileagent.v2.app.variant.VariantResolutionReason
+import org.mobileagent.v2.app.variant.VariantRiskCap
 import org.mobileagent.v2.app.variant.VariantSecretGuard
 import org.mobileagent.v2.app.variant.VariantUiSnapshot
 
@@ -49,6 +52,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
     var onRetryRefresh: (() -> Unit)? = null
 
     private val titleView = TextView(context)
+    private val subtitleView = TextView(context)
     private val originBadgeView = TextView(context)
     private val loadingView = TextView(context)
     private val errorContainer = LinearLayout(context)
@@ -106,8 +110,17 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         })
         addView(headerRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
+        subtitleView.apply {
+            text = "按你当前要做的事，自动匹配最顺手的工具和安全范围"
+            textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
+            setLineSpacing(0f, MarsType.BODY_LINE_SPACING_MULT)
+        }
+        addView(subtitleView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(2)
+        })
+
         loadingView.apply {
-            text = "正在同步变体状态与运行时能力…"
+            text = "正在读取助手模式…"
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.BODY_SP, elderCare)
             setPadding(0, dp(10), 0, dp(10))
             visibility = View.GONE
@@ -125,7 +138,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             ellipsize = TextUtils.TruncateAt.END
         }
         retryButton.apply {
-            text = "重试刷新"
+            text = "重试"
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -180,7 +193,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             setOnClickListener { onToggleLock?.invoke(!snapshot.locked) }
         }
         resetGeneralButton.apply {
-            text = "切回通用"
+            text = "恢复通用"
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -216,7 +229,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             gravity = if (elderCare) Gravity.FILL_HORIZONTAL else Gravity.END or Gravity.CENTER_VERTICAL
         }
         confirmPromotionButton.apply {
-            text = "确认固化为常驻"
+            text = "保存为常用模式"
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -250,7 +263,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         })
 
         quickSeedSectionTitle.apply {
-            text = "内置专精切换"
+            text = "一键切换场景"
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
             typeface = Typeface.DEFAULT_BOLD
         }
@@ -272,7 +285,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         })
 
         promotedHeaderView.apply {
-            text = "已固化常驻变体"
+            text = "常用固定模式"
             textSize = if (elderCare) 18f else MarsType.TITLE_SP
             typeface = Typeface.DEFAULT_BOLD
         }
@@ -280,7 +293,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             topMargin = dp(14)
         })
         promotedEmptyView.apply {
-            text = "暂无已固化变体。当高频瞬时专精稳定运行后，将在此提示固化。"
+            text = "高频使用某个场景后，会自动收藏在这里方便一键切换。"
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
             setLineSpacing(0f, MarsType.BODY_LINE_SPACING_MULT)
         }
@@ -325,10 +338,11 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         )
         val badgeColors = VariantBadgePolicy.resolveColors(palette, visual, matte)
 
-        titleView.text = VariantSheetFormatter.formatSummaryLine(active.manifest)
+        titleView.text = "助手模式"
         titleView.setTextColor(palette.textPrimary)
+        subtitleView.setTextColor(palette.textSecondary)
 
-        originBadgeView.text = VariantSheetFormatter.formatOrigin(active.origin)
+        originBadgeView.text = friendlyBadge(active.manifest)
         originBadgeView.setTextColor(badgeColors.text)
         originBadgeView.background = MarsDrawables.matteCapsule(context, badgeColors.fill, badgeColors.border, matte.strokeWidthDp)
 
@@ -379,13 +393,13 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             radiusDp = MarsShape.TABLE_RADIUS_DP,
         )
         val detailText = buildString {
-            append("装配依据：").append(active.resolutionReason.labelZh).append('\n')
-            append("模型槽位：").append(active.modelSlot.labelZh)
-            append(" · 推理：").append(active.reasoningEffort.displayLabel).append('\n')
-            append("风险封顶：").append(active.maxRiskCap.labelZh).append('\n')
-            append("生效工具：").append(VariantSheetFormatter.formatTools(active.effectiveTools, active.prunedTools)).append('\n')
-            append("记忆空间：").append(VariantSheetFormatter.sanitizeCopy(active.memoryNamespace)).append('\n')
-            append("运行指标：").append(VariantSheetFormatter.formatStats(snapshot.activeStats))
+            append("自动切换：").append(plainVariantResolutionReason(active.resolutionReason)).append('\n')
+            append("模式策略：").append(active.modelSlot.labelZh)
+            append(" · 思考强度：").append(active.reasoningEffort.displayLabel).append('\n')
+            append("安全范围：").append(plainVariantRiskCap(active.maxRiskCap)).append('\n')
+            append("可用能力：").append(plainVariantTools(VariantSheetFormatter.formatTools(active.effectiveTools, active.prunedTools))).append('\n')
+            append("记忆分组：").append(plainVariantNamespace(active.memoryNamespace)).append('\n')
+            append("使用情况：").append(plainVariantStats(VariantSheetFormatter.formatStats(snapshot.activeStats)))
         }
         detailRowsView.text = detailText
         detailRowsView.setTextColor(palette.textPrimary)
@@ -395,7 +409,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         lockToggleButton.isEnabled = interactive
         resetGeneralButton.isEnabled = canReset
 
-        lockToggleButton.text = if (snapshot.locked) "解锁自动切换" else "锁定当前专精"
+        lockToggleButton.text = if (snapshot.locked) "取消固定" else "固定此模式"
         lockToggleButton.setTextColor(if (snapshot.locked) palette.inkPrimary else palette.textPrimary)
         lockToggleButton.background = MarsDrawables.roundedRect(
             context,
@@ -436,7 +450,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             stroke = palette.accentSuccess,
             radiusDp = MarsShape.TABLE_RADIUS_DP,
         )
-        suggestionTitle.text = "固化建议：${VariantSheetFormatter.formatSummaryLine(suggestion.candidateManifest)}"
+        suggestionTitle.text = "固定建议：${friendlyBadge(suggestion.candidateManifest)}"
         suggestionTitle.setTextColor(palette.inkSuccess)
         suggestionBody.text = VariantSheetFormatter.sanitizeCopy(suggestion.rationaleZh)
         suggestionBody.setTextColor(palette.textSecondary)
@@ -537,7 +551,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             setPadding(0, dp(4), 0, dp(4))
         }
         val title = TextView(context).apply {
-            text = VariantSheetFormatter.formatSummaryLine(record.manifest)
+            text = friendlyBadge(record.manifest)
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.BODY_SP, elderCare)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
@@ -545,7 +559,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
             setTextColor(palette.textPrimary)
         }
         val meta = TextView(context).apply {
-            text = VariantSheetFormatter.sanitizeCopy(VariantSheetFormatter.formatPromotedMeta(record))
+            text = friendlyPromotedMeta(record)
             textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
             fontFeatureSettings = MarsType.TABULAR_NUMS
             maxLines = 2
@@ -558,7 +572,7 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         }
         if (record.canRollback) {
             val rollbackBtn = TextView(context).apply {
-                text = "回滚上一版"
+                text = "恢复到上一版"
                 textSize = MarsWorkbenchLayout.textSizeSp(MarsType.CAPTION_SP, elderCare)
                 gravity = Gravity.CENTER
                 minHeight = touchMinHeight
@@ -605,8 +619,52 @@ class MarsVariantControlSheetView(context: Context) : LinearLayout(context) {
         }
     }
 
+    private fun friendlyBadge(manifest: MarsVariantManifest): String =
+        VariantSheetFormatter.sanitizeCopy(manifest.displayBadge).ifBlank { "通用" }
+
+    private fun friendlyPromotedMeta(record: PromotedVariantRecord): String = plainPromotedVariantMeta(record)
+
     private fun isReducedMotion(): Boolean =
         Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
 
     private fun dp(value: Int): Int = (value * density + 0.5f).toInt()
 }
+
+internal fun plainVariantResolutionReason(reason: VariantResolutionReason): String = when (reason) {
+    VariantResolutionReason.GENERAL_DEFAULT -> "默认通用模式"
+    VariantResolutionReason.USER_LOCKED -> "已固定为你选的模式"
+    VariantResolutionReason.USER_RESET_GENERAL -> "已恢复通用模式"
+    VariantResolutionReason.IDLE_RESET_GENERAL -> "闲置后已自动恢复通用模式"
+    VariantResolutionReason.NEW_SESSION_RESET -> "新对话已自动恢复通用模式"
+    VariantResolutionReason.SEED_MATCH -> "已匹配到合适的内置场景"
+    VariantResolutionReason.PROMOTED_MATCH -> "已匹配到常用固定模式"
+    VariantResolutionReason.STICKY_FOLLOW_UP -> "继续沿用当前模式"
+    VariantResolutionReason.DOMAIN_DRIFT_SWITCH -> "话题变了，已自动切换模式"
+    VariantResolutionReason.AD_HOC_SYNTHESIZED -> "已按当前任务临时匹配"
+    VariantResolutionReason.AD_HOC_FALLBACK_GENERAL -> "已回退到通用模式"
+    VariantResolutionReason.AUTONOMOUS_ACTIVATION -> "已自动启用合适模式"
+}
+
+internal fun plainVariantRiskCap(cap: VariantRiskCap): String = when (cap) {
+    VariantRiskCap.READ_ONLY -> "只读，不会改动数据"
+    VariantRiskCap.AUDITED_EXTERNAL -> "外部操作会留下记录"
+}
+
+internal fun plainVariantTools(text: String): String = text
+    .replace("无（纯对话只读）", "仅对话，不改动手机")
+    .replace("（已裁剪：", "（本模式未启用：")
+
+internal fun plainVariantStats(text: String): String = if (text.contains("尚无运行统计")) {
+    "还没用过"
+} else {
+    text.replace("触发 ", "使用 ").replace("异常/纠偏", "需纠正")
+}
+
+internal fun plainVariantNamespace(raw: String): String {
+    val cleaned = VariantSheetFormatter.sanitizeCopy(raw)
+    return if (cleaned.isBlank() || cleaned.equals("ns_general", ignoreCase = true)) "通用" else cleaned
+}
+
+internal fun plainPromotedVariantMeta(record: PromotedVariantRecord): String =
+    VariantSheetFormatter.sanitizeCopy(VariantSheetFormatter.formatPromotedMeta(record))
+        .replace("ns_general", "通用")

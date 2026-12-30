@@ -76,6 +76,36 @@ class EmbeddedNodeWorldModelHookTest {
             assertEquals("打开", body["user_action"])
             assertEquals("after", body["delta_next_state_hash"])
             assertEquals(StrictJsonCodec.JsonNumber("1700000000000"), body["timestamp_ms"])
+            assertEquals("LOW", body["risk_tag"])
+        }
+    }
+
+    @Test
+    fun forwardsLastStepContextAndRiskTagThroughTheWireProtocol() {
+        LoopbackServer(
+            Reply(200, """{"is_deterministic_skip":false,"surprise_score":0.4,"predicted_risk":"UNEXPECTED_POPUP","short_hint":"页面异常，说跳过或取消"}"""),
+            Reply(200, """{"ok":true,"total_transitions":1}"""),
+        ).use { server ->
+            val native = FakeNative(server.port)
+            val hook = EmbeddedNodeWorldModelHook(DefaultEmbeddedNodeClient(filesDir, native))
+
+            hook.advise(
+                "state-b", listOf("继续"),
+                lastStateHash = "state-a", lastAction = "打开", appVersionCode = 7L,
+            )
+            hook.recordDecision(
+                CasDecisionTriple(
+                    "state-a", "打开", "state-b", 1_700_000_000_001L,
+                    riskTag = TransitionRisk.HIGH_RISK_GATE2, appVersionCode = 7L, surfaceChanged = true,
+                ),
+            )
+
+            val adviseFields = StrictJsonCodec().parseObject(server.requests.remove().body)
+            assertEquals("state-b", adviseFields["state_hash"])
+            assertEquals("state-a", adviseFields["last_state_hash"])
+            assertEquals("打开", adviseFields["last_action"])
+            val recordFields = StrictJsonCodec().parseObject(server.requests.remove().body)
+            assertEquals("HIGH_RISK_GATE2", recordFields["risk_tag"])
         }
     }
 

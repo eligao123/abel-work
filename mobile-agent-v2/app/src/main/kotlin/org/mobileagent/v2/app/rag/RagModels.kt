@@ -39,6 +39,7 @@ data class RagHit(
     val score: Double,
     val engine: RagEngine,
     val chunkKey: String = docId,
+    val updatedAtMs: Long = 0L,
 ) {
     companion object {
         const val SOURCE_PHONE_MEMORY = RAG_SOURCE_PHONE_MEMORY

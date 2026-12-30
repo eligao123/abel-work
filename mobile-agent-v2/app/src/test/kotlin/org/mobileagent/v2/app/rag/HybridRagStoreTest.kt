@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mobileagent.v2.kernel.JdbcSqliteStore
+import org.mobileagent.v2.spi.SqliteStore
+import org.mobileagent.v2.spi.SqliteTransaction
 
 class HybridRagStoreTest {
 
@@ -529,5 +531,80 @@ class HybridRagStoreTest {
         assertEquals(0, countStats.embedded)
         assertEquals("vector_count_mismatch", countStats.failedReason)
         assertEquals(0, countRows(db, "rag_embeddings"))
+    }
+
+    private class SqlFailureInjector(
+        private val delegate: JdbcSqliteStore,
+        private val fails: (String) -> Boolean,
+    ) : SqliteStore {
+        override fun <T> transaction(block: SqliteTransaction.() -> T): T =
+            delegate.transaction {
+                block(object : SqliteTransaction {
+                    override fun execute(sql: String, args: List<Any?>): Int {
+                        if (fails(sql)) throw IllegalStateException("injected sqlite failure")
+                        return this@transaction.execute(sql, args)
+                    }
+
+                    override fun query(sql: String, args: List<Any?>): List<Map<String, Any?>> {
+                        if (fails(sql)) throw IllegalStateException("injected sqlite failure")
+                        return this@transaction.query(sql, args)
+                    }
+                })
+            }
+    }
+
+    @Test
+    fun fts5UnsupportedKeepsBaseTablesInitializedAndSearchFallsBackToLike() {
+        val db = JdbcSqliteStore.openUrl("jdbc:sqlite::memory:")
+        val noFts5 = SqlFailureInjector(db) { sql ->
+            sql.contains("fts5", ignoreCase = true) || sql.contains("rag_chunks_fts", ignoreCase = true)
+        }
+        val store = HybridRagStore(noFts5)
+        assertFalse(store.fts5Available)
+        val tableCount = db.transaction {
+            query("SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN ('rag_chunks', 'rag_embeddings')")
+                .first()["cnt"].let { (it as? Number)?.toInt() ?: 0 }
+        }
+        assertEquals(2, tableCount)
+
+        val stats = store.upsertChunks(
+            listOf(
+                RagChunk(
+                    chunkKey = "fallback:0",
+                    sourceType = RagSourceType.KB,
+                    sourceId = "fallback-doc",
+                    title = "无 FTS5 也能用",
+                    text = "旧版 SQLite 走 LIKE 兜底检索",
+                ),
+            ),
+        )
+        assertEquals(1, stats.written)
+        val result = store.search("兜底检索")
+        assertEquals(RagEngine.FALLBACK_LIKE, result.engine)
+        assertEquals("no_provider", result.degradedReason)
+        assertEquals(listOf("fallback-doc"), result.hits.map { it.docId })
+    }
+
+    @Test
+    fun fts5QueryFailureDegradesToLikeAndReportsActualEngine() {
+        val db = JdbcSqliteStore.openUrl("jdbc:sqlite::memory:")
+        val failingMatch = SqlFailureInjector(db) { sql -> sql.contains(" MATCH ?", ignoreCase = true) }
+        val store = HybridRagStore(failingMatch)
+        assertTrue(store.fts5Available)
+        store.upsertChunks(
+            listOf(
+                RagChunk(
+                    chunkKey = "degrade:0",
+                    sourceType = RagSourceType.KB,
+                    sourceId = "degrade-doc",
+                    title = "回退",
+                    text = "MATCH 查询失败后仍能搜索关键词",
+                ),
+            ),
+        )
+        val result = store.search("关键词")
+        assertFalse(store.fts5Available)
+        assertEquals(RagEngine.FALLBACK_LIKE, result.engine)
+        assertEquals(listOf("degrade-doc"), result.hits.map { it.docId })
     }
 }

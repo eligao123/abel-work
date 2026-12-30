@@ -10,7 +10,11 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -300,23 +304,55 @@ class TaskPanels(
                 }
                 val freeReply = EditText(activity).apply {
                     hint = "或输入您的自定义回复"
+                    contentDescription = "自定义回复输入框"
                     inputType = InputType.TYPE_CLASS_TEXT
+                    imeOptions = EditorInfo.IME_ACTION_SEND
                     setSingleLine()
+                    minimumHeight = dp(48)
                     setTextColor(palette.textPrimary)
                     setHintTextColor(palette.textHint)
+                    background = MarsLegacyPanelStyler.inputBackground(activity, palette)
                 }
-                interventionControls.addView(freeReply)
-                val actions = column()
-                actions.addView(button("提交回复", Role.PRIMARY_ACTION) {
+                val submitFreeReply = {
                     val reply = freeReply.text.toString().trim()
                     if (reply.isEmpty()) {
                         freeReply.error = "请填写或选择一个选项"
                     } else {
                         onDecision(Mode1InterventionDecision.ClarificationAnswer(reply))
                     }
+                }
+                freeReply.setOnEditorActionListener { _, actionId, event ->
+                    val isSend = actionId == EditorInfo.IME_ACTION_SEND ||
+                        actionId == EditorInfo.IME_ACTION_DONE ||
+                        (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                    if (isSend) {
+                        submitFreeReply()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                interventionControls.addView(freeReply)
+                val actions = column()
+                actions.addView(button("提交回复", Role.PRIMARY_ACTION) {
+                    submitFreeReply()
                 })
                 actions.addView(interventionEndButton(onDecision))
                 interventionControls.addView(actions)
+                if (request.options.isNotEmpty()) {
+                    interventionControls.isFocusable = true
+                    interventionControls.isFocusableInTouchMode = true
+                    interventionControls.descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+                    freeReply.clearFocus()
+                    interventionControls.requestFocus()
+                    interventionControls.post {
+                        activity.getSystemService(InputMethodManager::class.java)
+                            ?.hideSoftInputFromWindow(
+                                interventionControls.windowToken ?: activity.window?.decorView?.windowToken,
+                                0,
+                            )
+                    }
+                }
             }
             is Mode1InterventionRequest.PaymentAuthHandoff -> {
                 request.checkoutSummary?.let(::showCheckoutSummary)

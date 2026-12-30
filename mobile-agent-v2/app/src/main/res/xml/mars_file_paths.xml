@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="ota_apks" path="ota/" />
+    <cache-path name="camera_captures" path="camera/" />
+    <files-path name="video_studio" path="video_studio/" />
 </paths>

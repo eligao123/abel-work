@@ -72,6 +72,21 @@ internal class MarsOpsDiagnosticsUploader(
         INVALID_RESPONSE("Mars Ops 返回的诊断报告响应无效或超限。"),
     }
 
+    /** Builds a redacted snapshot map sized to fit inside the 256 KiB Iroh tunnel frame budget. */
+    internal fun buildTunnelSnapshot(userNote: String? = null): Map<String, Any?>? {
+        val payload = try {
+            snapshot(userNote, token = "")
+        } catch (_: RuntimeException) {
+            return null
+        }
+        val encodedSize = try {
+            StrictJsonCodec.encode(payload).toByteArray(Charsets.UTF_8).size
+        } catch (_: RuntimeException) {
+            return null
+        }
+        return if (encodedSize <= MAX_TUNNEL_PAYLOAD_BYTES) payload else null
+    }
+
     fun upload(baseUrl: String, token: String?, userNote: String? = null): Result {
         val authToken = token?.trim()?.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
             ?: return Result.Failure(ErrorKind.INVALID_TOKEN)
@@ -266,10 +281,12 @@ internal class MarsOpsDiagnosticsUploader(
 
     private fun Boolean.asInt(): Int = if (this) 1 else 0
 
-    private fun String?.withoutToken(token: String): String? = this?.replace(token, "[已脱敏]")
+    private fun String?.withoutToken(token: String): String? =
+        if (token.isEmpty()) this else this?.replace(token, "[已脱敏]")
 
     private companion object {
         const val MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
+        const val MAX_TUNNEL_PAYLOAD_BYTES = 180 * 1024
         const val MAX_RESPONSE_BYTES = 1024 * 1024
         val NON_ERROR_STATUSES = setOf("SUCCEEDED", "DONE", "COMPLETED", "RUNNING")
     }

@@ -20,6 +20,7 @@ use dsh::DshAdapter;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
+    Abel,
     ClaudeCode,
     Codex,
     Dsh,
@@ -28,6 +29,7 @@ pub enum BackendKind {
 impl BackendKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Abel => "abel",
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
             Self::Dsh => "dsh",
@@ -36,6 +38,7 @@ impl BackendKind {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "abel" => Some(Self::Abel),
             "claude_code" | "claude-code" | "claude" => Some(Self::ClaudeCode),
             "codex" => Some(Self::Codex),
             "dsh" => Some(Self::Dsh),
@@ -57,6 +60,19 @@ pub enum AdapterError {
     Config(String),
     Io(String),
     Parse(String),
+}
+
+impl AdapterError {
+    /// Stable machine-readable code for structured error reporting.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedBackend(_) => "ADAPTER_UNSUPPORTED_BACKEND",
+            Self::InvalidArgument(_) => "ADAPTER_INVALID_ARGUMENT",
+            Self::Config(_) => "ADAPTER_CONFIG",
+            Self::Io(_) => "ADAPTER_IO",
+            Self::Parse(_) => "ADAPTER_PARSE",
+        }
+    }
 }
 
 impl fmt::Display for AdapterError {
@@ -200,16 +216,49 @@ pub trait BackendAdapter {
 /// Convenience factory for the built-in adapter implementations.
 pub fn adapter_for(kind: BackendKind) -> Box<dyn BackendAdapter> {
     match kind {
+        BackendKind::Abel => Box::new(AbelAdapter),
         BackendKind::ClaudeCode => Box::new(ClaudeCodeAdapter::new()),
         BackendKind::Codex => Box::new(CodexAdapter::new()),
         BackendKind::Dsh => Box::new(DshAdapter::new()),
     }
 }
 
+struct AbelAdapter;
+
+impl BackendAdapter for AbelAdapter {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Abel
+    }
+
+    fn build_launch_spec(
+        &self,
+        request: &AdapterLaunchRequest,
+    ) -> Result<AdapterLaunchSpec, AdapterError> {
+        validate_request(request)?;
+        Ok(AdapterLaunchSpec {
+            backend: self.kind(),
+            program: request.abel_hostd_bin.to_string_lossy().into_owned(),
+            args: vec!["__abel-agent".into(), request.prompt.clone()],
+            env: vec![
+                (
+                    "OPENAI_BASE_URL".into(),
+                    format!("http://127.0.0.1:{}/proxy/abel/v1", request.bridge_port),
+                ),
+                ("OPENAI_API_KEY".into(), request.session_token.clone()),
+            ],
+            artifacts: Vec::new(),
+        })
+    }
+
+    fn parse_event_line(&self, line: &str) -> AdapterEvent {
+        serde_json::from_str(line).unwrap_or(AdapterEvent::RawIgnored)
+    }
+}
+
 pub(crate) fn validate_request(request: &AdapterLaunchRequest) -> Result<(), AdapterError> {
-    if request.bridge_port == 0 {
+    if request.bridge_port == 0 || request.bridge_port == 1 {
         return Err(AdapterError::InvalidArgument(
-            "bridge_port must be non-zero".to_string(),
+            "bridge_port must be an allocated loopback port (not 0 or 1)".to_string(),
         ));
     }
     if request.prompt.is_empty() || request.prompt.chars().any(|ch| ch == '\0') {

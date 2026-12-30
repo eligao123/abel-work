@@ -11,6 +11,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import org.mobileagent.v2.app.ui.theme.MarsLegacyPanelStyler
+import org.mobileagent.v2.app.ui.theme.MarsEstopTokens
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsThemeTokens
 import org.mobileagent.v2.app.ui.widget.MarsDrawables
@@ -32,12 +33,46 @@ internal object ElderCareLayoutPolicy {
     const val MIN_BUTTON_HEIGHT_DP = 56
     const val MAX_BUTTON_LINES = 2
     const val STACK_ACTION_ROW_WIDTH_DP = 320f
+    const val WARM_PAPER_CANVAS = 0xFFFAF6F0.toInt()
+    const val ESTOP_STOP_HINT = "停止后需请家人解除，别担心"
 
     fun shouldStackQuickActionRow(availableWidthDp: Float, fontScale: Float): Boolean =
         availableWidthDp < STACK_ACTION_ROW_WIDTH_DP && fontScale >= 1.5f
 
     fun resolveButtonMinHeightDp(elderCare: Boolean, fontScale: Float): Int =
         if (!elderCare) MIN_TOUCH_DP else if (fontScale >= 1.5f) 64 else MIN_BUTTON_HEIGHT_DP
+}
+
+/** Bounded ASR retry contract: stop after 2 consecutive unavailable errors and surface plain copy. */
+internal object ElderVoiceRetryPolicy {
+    const val MAX_CONSECUTIVE_UNAVAILABLE = 2
+    const val BASE_RETRY_DELAY_MS = 3_500L
+    const val MAX_RETRY_DELAY_MS = 14_000L
+    const val UNAVAILABLE_COPY = "语音暂不可用 · 点此重试或文字对话"
+    private val unavailableMarkers = listOf(
+        "ASR_SERVICE_UNAVAILABLE", "ASR_ERR_5", "ASR_ERR_3", "ASR_ERR_8",
+        "语音暂不可用", "暂时无法连接", "语音引擎不可用",
+    )
+
+    fun isUnavailableError(error: String?): Boolean {
+        val text = error.orEmpty()
+        return unavailableMarkers.any { text.contains(it, ignoreCase = true) }
+    }
+
+    fun shouldRetry(consecutiveUnavailable: Int, error: String?): Boolean =
+        consecutiveUnavailable < MAX_CONSECUTIVE_UNAVAILABLE
+
+    /** Exponential backoff (3.5s -> 7s -> 14s cap) so a dead service is not hammered. */
+    fun retryDelayMs(attempt: Int): Long {
+        val shift = attempt.coerceIn(0, 2)
+        return minOf(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS shl shift)
+    }
+
+    fun micLabel(active: Boolean, notice: String): String = when {
+        active -> "正在听，点此停止"
+        isUnavailableError(notice) -> UNAVAILABLE_COPY
+        else -> "点我说话"
+    }
 }
 
 internal class ElderCareHomeView(
@@ -52,7 +87,7 @@ internal class ElderCareHomeView(
 ) {
     private enum class ButtonRole { PRIMARY, SURFACE, STOP }
 
-    private var palette: MarsPalette = MarsThemeTokens.EYE_CARE_LIGHT
+    private var palette: MarsPalette = MarsThemeTokens.ELDER_CARE_PAPER
     private val mic = button("点我说话", 25f, ButtonRole.PRIMARY, onMic).apply {
         minimumHeight = activity.dp(144)
         minWidth = activity.dp(188)
@@ -84,16 +119,21 @@ internal class ElderCareHomeView(
     }
     private val chat = button("文字对话", 19f, onClick = onToggleChat)
     val header = row().apply {
-        setPadding(activity.dp(8), activity.dp(4), activity.dp(8), activity.dp(4))
+        setPadding(activity.dp(8), activity.dp(8), activity.dp(8), activity.dp(8))
         addView(chat, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = activity.dp(8) })
         addView(button("子女配置", 19f, onClick = onChildSettings), LinearLayout.LayoutParams(0, -2, 1f))
     }
     private val stop = button("紧急停止", 25f, ButtonRole.STOP, onStop)
+    private val stopHint = text(ElderCareLayoutPolicy.ESTOP_STOP_HINT, 19f, secondary = true).apply {
+        gravity = Gravity.CENTER
+        visibility = View.GONE
+    }
     private val reset = button("解除急停", 19f, onClick = onResetStop).apply { visibility = View.GONE }
     val footer = column().apply {
         setPadding(activity.dp(10), activity.dp(2), activity.dp(10), activity.dp(8))
         addView(reset, spaced(4))
         addView(stop, spaced(4))
+        addView(stopHint, spaced(4))
     }
     val confirmation = column().apply { visibility = View.GONE }
     val quickPrompt = column().apply { visibility = View.GONE }
@@ -105,11 +145,13 @@ internal class ElderCareHomeView(
     }
 
     fun applyPalette(next: MarsPalette) {
-        palette = next
-        for (view in listOf(home, header, footer)) view.setBackgroundColor(next.bgCanvas)
-        for (view in listOf(confirmation, quickPrompt, handoff)) view.setBackgroundColor(next.bgSurface)
+        // Elder Care always lands on warm paper in light mode; dark mode keeps the night palette.
+        val resolved = if (next.isDark) next else MarsThemeTokens.ELDER_CARE_PAPER
+        palette = resolved
+        for (view in listOf(home, header, footer)) view.setBackgroundColor(resolved.bgCanvas)
+        for (view in listOf(confirmation, quickPrompt, handoff)) view.setBackgroundColor(resolved.bgSurface)
         for (view in listOf(home, header, footer, confirmation, quickPrompt, handoff)) styleContents(view)
-        mic.setCompoundDrawablesRelative(null, activity.marsIcon(R.drawable.ic_mars_mic, next.onFill, 54), null, null)
+        mic.setCompoundDrawablesRelative(null, activity.marsIcon(R.drawable.ic_mars_mic, resolved.onFill, 54), null, null)
     }
 
     fun showingConversation(showing: Boolean) {
@@ -118,7 +160,7 @@ internal class ElderCareHomeView(
     }
 
     fun renderVoice(active: Boolean, notice: String) {
-        mic.text = if (active) "正在听，点此停止" else "点我说话"
+        mic.text = ElderVoiceRetryPolicy.micLabel(active, notice)
         showCaption(notice)
     }
 
@@ -130,6 +172,7 @@ internal class ElderCareHomeView(
     fun renderEmergency(stopped: Boolean) {
         stop.text = if (stopped) "已紧急停止" else "紧急停止"
         reset.visibility = if (stopped) View.VISIBLE else View.GONE
+        stopHint.visibility = if (stopped) View.VISIBLE else View.GONE
     }
 
     fun renderConfirmation(request: ElderCareConfirmation?, voiceStatus: String? = null) {
@@ -279,12 +322,21 @@ internal class ElderCareHomeView(
         val fill = when (role) {
             ButtonRole.PRIMARY -> palette.accentPrimary
             ButtonRole.SURFACE -> palette.bgSurface
-            ButtonRole.STOP -> palette.dangerFill
+            ButtonRole.STOP -> MarsEstopTokens.fill(palette)
         }
-        val stroke = if (role == ButtonRole.STOP) palette.accentDanger else palette.borderSubtle
+        val stroke = when (role) {
+            ButtonRole.STOP -> MarsEstopTokens.fill(palette)
+            else -> palette.border
+        }
         button.backgroundTintList = null
         button.background = MarsLegacyPanelStyler.ripple(palette, MarsDrawables.roundedRect(activity, fill, stroke, 18))
-        button.setTextColor(if (role == ButtonRole.SURFACE) palette.textPrimary else palette.onFill)
+        button.setTextColor(
+            when (role) {
+                ButtonRole.SURFACE -> palette.textPrimary
+                ButtonRole.STOP -> MarsEstopTokens.onFill(palette)
+                ButtonRole.PRIMARY -> palette.onFill
+            },
+        )
         button.setPadding(activity.dp(8), activity.dp(8), activity.dp(8), activity.dp(8))
     }
 }

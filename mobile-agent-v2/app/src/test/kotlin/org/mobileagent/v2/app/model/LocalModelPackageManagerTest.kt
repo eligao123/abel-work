@@ -75,7 +75,11 @@ class LocalModelPackageManagerTest {
 
         // Default manifest includes campp-zh-lite, campp-multi-std, and sensevoice-small-int8.
         assertNotNull(DefaultLocalModelManifest.MANIFEST.find(LocalModelCategory.VOICEPRINT, DefaultLocalModelManifest.MODEL_CAMPP_ZH_LITE))
-        assertNotNull(DefaultLocalModelManifest.MANIFEST.find(LocalModelCategory.VOICEPRINT, DefaultLocalModelManifest.MODEL_CAMPP_MULTI_STD))
+        val multilingual = requireNotNull(DefaultLocalModelManifest.MANIFEST.find(
+            LocalModelCategory.VOICEPRINT, DefaultLocalModelManifest.MODEL_CAMPP_MULTI_STD,
+        ))
+        assertEquals(192, multilingual.embeddingDim)
+        assertEquals(28_281_165L, multilingual.sizeBytes)
         assertNotNull(DefaultLocalModelManifest.MANIFEST.find(LocalModelCategory.ASR, OfflineVoicePackCatalog.PACK_SENSE_VOICE_SMALL))
 
         // Invalid SHA-256 or unsafe entry path fails closed.

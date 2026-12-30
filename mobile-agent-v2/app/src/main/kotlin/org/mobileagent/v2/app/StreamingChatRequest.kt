@@ -38,6 +38,7 @@ internal class StreamingChatRequest(
             "prompt_cache_key" -> fields.remove("prompt_cache_key")
             "response_format" -> fields.remove("response_format")
             "reasoning_effort" -> fields.remove("reasoning_effort")
+            "enable_search", "web_search_options", "google" -> fields.remove(field)
             "cache_control" -> removeNestedField(fields, field)
         }
     }
@@ -161,7 +162,16 @@ internal class StreamingChatRequest(
                 data.append(line.drop(5).removePrefix(" "))
             }
         }
-        if (!done) acceptEvent()
+        if (!done) {
+            acceptEvent()
+        } else {
+            // Drain chunked EOF terminator / trailing blank lines so HttpURLConnection can keep-alive.
+            var drained = 0
+            while (!isCancelled() && drained < 8) {
+                reader.readLine() ?: break
+                drained++
+            }
+        }
         if (isCancelled()) throw SocketTimeoutException("cloud request stopped")
         val resultFinish = finish ?: "incomplete"
         val message = linkedMapOf<String, Any?>("role" to "assistant", "content" to text.toString(), "refusal" to if (refused) true else null)

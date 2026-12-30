@@ -71,7 +71,7 @@ class DeterministicRuleIntentClassifier(
         }
 
         // 3. L0 device status queries
-        classifyL0StatusQuery(lower)?.let { queryKind ->
+        classifyL0StatusQuery(input, lower)?.let { queryKind ->
             return ruleHit(
                 schemaVersion = request.schemaVersion,
                 intentId = FastBrainIntentIds.QUERY_DEVICE_STATUS,
@@ -120,12 +120,17 @@ class DeterministicRuleIntentClassifier(
         else -> null
     }
 
-    private fun classifyL0StatusQuery(lower: String): String? = when {
-        L0_QUERY_APPS_REGEX.containsMatchIn(lower) -> QUERY_KIND_INSTALLED_APPS
-        L0_BATTERY_REGEX.containsMatchIn(lower) -> QUERY_KIND_BATTERY
-        L0_VOLUME_QUERY_REGEX.containsMatchIn(lower) -> QUERY_KIND_VOLUME
-        L0_STORAGE_MEM_THERMAL_REGEX.containsMatchIn(lower) -> QUERY_KIND_STORAGE_MEMORY_THERMAL
-        else -> null
+    private fun classifyL0StatusQuery(input: String, lower: String): String? {
+        if (EXPLICIT_SETTINGS_OPEN_REGEX.containsMatchIn(input) ||
+            DETAILED_INSPECTION_REGEX.containsMatchIn(input)
+        ) return null
+        return when {
+            L0_QUERY_APPS_REGEX.containsMatchIn(lower) -> QUERY_KIND_INSTALLED_APPS
+            L0_BATTERY_REGEX.containsMatchIn(lower) -> QUERY_KIND_BATTERY
+            L0_VOLUME_QUERY_REGEX.containsMatchIn(lower) -> QUERY_KIND_VOLUME
+            L0_STORAGE_MEM_THERMAL_REGEX.containsMatchIn(lower) -> QUERY_KIND_STORAGE_MEMORY_THERMAL
+            else -> null
+        }
     }
 
     private fun classifyL1SystemPrimitive(input: String, lower: String): Pair<String, Map<String, String>>? {
@@ -317,7 +322,9 @@ class DeterministicRuleIntentClassifier(
         private val L0_QUERY_APPS_REGEX = Regex("(?:查已装应用|已安装应用|有哪些应用|安装的应用|installed\\s+apps)")
         private val L0_BATTERY_REGEX = Regex("(?:查电量|还有多少电|还剩多少电|电池状态|充电状态|battery\\s+status|check\\s+battery)")
         private val L0_VOLUME_QUERY_REGEX = Regex("(?:查音量|当前音量|现在音量|volume\\s+status)")
-        private val L0_STORAGE_MEM_THERMAL_REGEX = Regex("(?:剩余存储|存储空间|内存状态|手机温度|温控状态|storage\\s+status|thermal\\s+status)")
+        private val L0_STORAGE_MEM_THERMAL_REGEX = Regex("(?:剩余存储|存储空间|内存状态|手机温度|温控状态|storage\\s+status|thermal\\s+status|还有多少(?:内存|存储|空间)|还剩多少(?:内存|存储|空间)|(?:内存|存储|空间)(?:还剩多少|还有多少|剩多少)|剩余内存|可用内存|可用存储|剩余空间)")
+        private val EXPLICIT_SETTINGS_OPEN_REGEX = Regex("(?:打开|进入|前往|启动).{0,6}(?:手机|系统)?设置")
+        private val DETAILED_INSPECTION_REGEX = Regex("逐项检查|电池使用情况|耗电排行|存储详情|详细查看|详细检查")
 
         // L1 system primitive matchers
         private val L1_TORCH_ON_REGEX = Regex("(?:打开|开启|开)(?:手电筒|闪光灯)|turn\\s+on\\s+(?:flashlight|torch)")

@@ -1,6 +1,7 @@
 package org.mobileagent.v2.app
 
 import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -59,8 +60,11 @@ internal class AccessibilityHealthChecker(context: Context) {
 
     fun noteInitialCaptureFailure() = recoveryBar.noteInitialCaptureFailure()
 
-    fun recoveryBanner(foreground: Boolean, connectionChanged: Boolean): AccessibilityRecoveryBarState.Banner? {
-        val currentState = state()
+    fun recoveryBanner(
+        foreground: Boolean,
+        connectionChanged: Boolean,
+        currentState: State = state(),
+    ): AccessibilityRecoveryBarState.Banner? {
         return recoveryBar.banner(
             state = currentState,
             foreground = foreground,
@@ -93,7 +97,7 @@ internal class AccessibilityHealthChecker(context: Context) {
     }.getOrDefault(true)
 
     fun recentForceStopDiagnosis(): ProcessExitDiagnosis? =
-        loadRecentProcessExits().firstOrNull { it.kind == ProcessExitKind.FORCE_STOPPED }
+        latestExitDiagnosis()?.takeIf { it.kind == ProcessExitKind.FORCE_STOPPED }
 
     fun latestExitDiagnosis(): ProcessExitDiagnosis? =
         loadRecentProcessExits().firstOrNull()
@@ -113,14 +117,14 @@ internal class AccessibilityHealthChecker(context: Context) {
                                 0
                             } else 0
                             classifyProcessExit(info.reason, sub, info.description, info.timestamp)
-                        }
+                        }.sortedByDescending(ProcessExitDiagnosis::timestampMs)
                 }.getOrDefault(emptyList())
             } else {
                 emptyList()
             }
             cachedRecentExits = exits
             exitCacheLoaded = true
-            val notable = exits.firstOrNull { it.kind == ProcessExitKind.FORCE_STOPPED } ?: exits.firstOrNull()
+            val notable = exits.firstOrNull()
             if (notable != null) {
                 MarsDiagLog.processExitSummary(
                     kind = notable.kind.name,
@@ -137,7 +141,7 @@ internal class AccessibilityHealthChecker(context: Context) {
         DISABLED("未开启", "帮您操作其他应用前，需要打开 Abel 无障碍服务。"),
         ZOMBIE_UNBOUND(
             "已开启，连接中断",
-            "服务开关仍开启但当前未绑定。请检查系统辅助功能开关，先关闭再重新打开，并检查 Abel 电池限制与后台自启动设置。",
+            "服务开关仍开启但未绑定。请检查辅助功能，先关闭再重新打开，并确认电池与自启动设置。",
         );
 
         fun rejectionFor(task: OrchestrationTask?): OrchestrationRejection? =
@@ -182,22 +186,24 @@ internal class AccessibilityHealthChecker(context: Context) {
         ): ProcessExitDiagnosis {
             val desc = description.orEmpty().lowercase(Locale.ROOT)
             return when {
-                (reason == 10 && subreason == 21) || "rk-aron" in desc || "force stop" in desc -> ProcessExitDiagnosis(
+                (reason == ApplicationExitInfo.REASON_USER_REQUESTED && subreason == 21) ||
+                    "rk-aron" in desc || "force stop" in desc -> ProcessExitDiagnosis(
                     kind = ProcessExitKind.FORCE_STOPPED,
                     tag = if ("rk-aron" in desc) "RK_ARON" else "FORCE_STOP",
                     timestampMs = timestampMs,
                 )
-                reason == 16 || "killduetopackageupdate" in desc -> ProcessExitDiagnosis(
+                reason == ApplicationExitInfo.REASON_PACKAGE_UPDATED || "killduetopackageupdate" in desc -> ProcessExitDiagnosis(
                     kind = ProcessExitKind.PACKAGE_UPDATED,
                     tag = "PACKAGE_UPDATED",
                     timestampMs = timestampMs,
                 )
-                reason == 1 || reason == 4 || reason == 5 -> ProcessExitDiagnosis(
+                reason == ApplicationExitInfo.REASON_EXIT_SELF || reason == ApplicationExitInfo.REASON_CRASH ||
+                    reason == ApplicationExitInfo.REASON_CRASH_NATIVE -> ProcessExitDiagnosis(
                     kind = ProcessExitKind.NATIVE_OR_SELF_EXIT,
-                    tag = if (reason == 1) "EXIT_SELF" else "CRASH",
+                    tag = if (reason == ApplicationExitInfo.REASON_EXIT_SELF) "EXIT_SELF" else "CRASH",
                     timestampMs = timestampMs,
                 )
-                reason == 3 || reason == 11 -> ProcessExitDiagnosis(
+                reason == ApplicationExitInfo.REASON_LOW_MEMORY -> ProcessExitDiagnosis(
                     kind = ProcessExitKind.LOW_MEMORY,
                     tag = "LOW_MEMORY",
                     timestampMs = timestampMs,
@@ -216,6 +222,10 @@ internal class AccessibilityRecoveryBarState {
     companion object {
         /** Keeps a two-line compact banner from touching the first list row below it. */
         const val COMPACT_BANNER_BOTTOM_MARGIN_DP: Int = 7
+
+        /** Elder-care recovery banner breathing room so the third line never crowds the border. */
+        const val ELDER_BANNER_VERTICAL_PADDING_DP: Int = 9
+        const val ELDER_BANNER_LINE_SPACING_EXTRA_DP: Int = 3
     }
 
     enum class RecoveryAction {
@@ -255,9 +265,9 @@ internal class AccessibilityRecoveryBarState {
                 lastForceStopSuspected && previouslyEnabled
             val message = when {
                 forceStopAttributed ->
-                    "上次被系统后台强停导致无障碍关闭；请先设电池「不受限制」再开启无障碍。"
+                    "最近一次进程退出记录为强停。请重新开启 Abel 无障碍服务，并检查电池设置。"
                 state == AccessibilityHealthChecker.State.DISABLED && !batteryOptimizationIgnored ->
-                    "${state.recoveryMessage}（建议同时设电池「不受限制」防断开）"
+                    "${state.recoveryMessage}（建议同时关闭电池优化）"
                 else -> checkNotNull(state.recoveryMessage)
             }
             val full = "$message\n打开无障碍设置"
@@ -270,7 +280,7 @@ internal class AccessibilityRecoveryBarState {
         }
         if (!batteryOptimizationIgnored) {
             return Banner(
-                "电池优化尚未设为「不受限制」，切后台后系统可能自动关闭无障碍。\n点此一键设为不受限制",
+                "电池优化未设为「不受限制」，切后台可能断开无障碍。\n点此一键设为不受限制",
                 RecoveryAction.BATTERY_KEEP_ALIVE,
             )
         }

@@ -11,6 +11,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import org.mobileagent.v2.app.teaching.GuiTeachingAction
+import org.mobileagent.v2.app.teaching.GuiTeachingControl
 import org.mobileagent.v2.app.teaching.GuiTeachingBlock
 import org.mobileagent.v2.app.teaching.GuiTeachingBounds
 import org.mobileagent.v2.app.teaching.GuiTeachingFrame
@@ -50,6 +51,42 @@ class Mode1AccessibilityObserver(
 
     @Volatile
     internal var shoppingHomepageAdStripEnabled: Boolean = false
+
+    private data class SearchWindow(val id: Int, val pkg: String, val activity: String)
+
+    @Volatile
+    private var searchWindow: SearchWindow? = null
+
+    internal fun noteSearchWindowEvent(event: AccessibilityEvent) {
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
+            event.windowChanges and AccessibilityEvent.WINDOWS_CHANGE_REMOVED != 0 &&
+            searchWindow?.id == event.windowId
+        ) searchWindow = null
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || event.windowId < 0) return
+        val pkg = event.packageName?.toString() ?: return
+        val className = event.className?.toString() ?: return
+        if (!MeituanSearchVerification.isMeituan(pkg) || !className.endsWith("Activity")) return
+        val activity = if (className.startsWith(".")) pkg + className else className
+        searchWindow = SearchWindow(event.windowId, pkg, activity)
+    }
+
+    @Synchronized
+    internal fun verifyMeituanSearch(verification: MeituanSearchVerification, gate1: Gate1TaintScanner): Boolean {
+        val window = searchWindow ?: return false
+        val root = service.rootInActiveWindow ?: return false
+        if (root.windowId != window.id || root.packageName?.toString() != window.pkg ||
+            root.window?.type != AccessibilityWindowInfo.TYPE_APPLICATION
+        ) return false
+        val capture = capture(root, rememberTargets = false)
+        return try {
+            val active = service.rootInActiveWindow
+            active?.windowId == window.id && active.packageName?.toString() == window.pkg &&
+                searchWindow === window && gate1.scan(capture.surface, capture.rawTextBytes).slowBrainInvocationsAllowed &&
+                verification.verify(capture.surface, window.activity)
+        } finally {
+            capture.rawTextBytes.fill(0)
+        }
+    }
 
     override fun observe(): ObservedSurface = observeCapture().surface
 
@@ -425,7 +462,8 @@ class Mode1AccessibilityObserver(
         if (node.windowId != event.windowId || node.packageName?.toString() != surface.packageName ||
             !node.isVisibleToUser
         ) return null
-        val editable = node.isEditable || action == GuiTeachingAction.INPUT_SLOT
+        val editable = node.isEditable || node.className?.toString() == "android.widget.EditText"
+        if (action == GuiTeachingAction.INPUT_SLOT && !editable) return null
         // The text-change value is never read, including via event.text/beforeText.
         val resource = node.viewIdResourceName
         val description = if (editable) node.hintText?.toString() else node.contentDescription?.toString()
@@ -443,10 +481,15 @@ class Mode1AccessibilityObserver(
         val clean = GuiTeachingSafety.cleanStep(
             GuiTeachingStep(actionType = action, resourceIdPattern = resource,
                 contentDescPattern = description.takeUnless { editable }, normalizedTextPattern = label,
-                relativeBoundsHint = region), index = 0,
+                relativeBoundsHint = region,
+                control = if (action == GuiTeachingAction.CLICK && node.isEnabled && node.isClickable && !editable &&
+                    (node.className?.toString() == "android.widget.Button" ||
+                        MeituanSearchVerification.isMeituan(surface.packageName) && center in 1..(surface.viewportHeightPx / 3).toLong())
+                ) GuiTeachingControl.fromButton(label, description) else null,
+            ), index = 0,
         )
         return GuiTeachingInteraction(action, atMs, clean.resourceIdPattern, clean.contentDescPattern,
-            clean.normalizedTextPattern, clean.relativeBoundsHint)
+            clean.normalizedTextPattern, clean.relativeBoundsHint, clean.control)
     }
 
     private class TeachingCaptureBlocked(val reason: GuiTeachingBlock) : RuntimeException()
@@ -489,7 +532,10 @@ class Mode1AccessibilityObserver(
         val viewportWidth = viewport.width()
         val viewportHeight = viewport.height()
         val androidNodes = IdentityHashMap<AccessibilityTreePruner.Node, AccessibilityNodeInfo>()
-        val snapped = snapshot(root, androidNodes, viewportWidth, viewportHeight, teaching)
+        val snapped = snapshot(
+            root, androidNodes, viewportWidth, viewportHeight, teaching,
+            accessibilityTreeCaptureBudgetMillis(packageName, teaching),
+        )
         val pruned = pruner.prune(
             root = snapped.root,
             viewportWidthPx = viewportWidth,
@@ -536,6 +582,7 @@ class Mode1AccessibilityObserver(
         viewportWidth: Int,
         viewportHeight: Int,
         teaching: Boolean,
+        timeBudgetMillis: Long,
     ): SnapshotResult {
         val snapshotStartedAt = SystemClock.elapsedRealtime()
         var remainingText = AccessibilityTreePruner.MAX_RAW_TEXT_BYTES
@@ -546,11 +593,11 @@ class Mode1AccessibilityObserver(
             getChild = AccessibilityNodeInfo::getChild,
             nativeNodes = androidNodes,
             hasAdditionalSemantics = AccessibilityNodeInfo::hasAdditionalSemantics,
-            maxDurationMillis = TREE_CAPTURE_BUDGET_MS,
+            maxDurationMillis = timeBudgetMillis,
         ) { node, children ->
             val className = node.className?.toString()
             if (teaching && node.isPassword) throw TeachingCaptureBlocked(GuiTeachingBlock.SENSITIVE)
-            val teachingEditable = teaching && node.isEditable
+            val teachingEditable = teaching && (node.isEditable || className == "android.widget.EditText")
             val originalText = if (teachingEditable) node.hintText?.toString() else node.text?.toString()
             val originalDescription = node.contentDescription?.toString()
             if (teachingEditable) {
@@ -611,7 +658,7 @@ class Mode1AccessibilityObserver(
         }
         if (captured.coverageIncomplete) {
             MarsDiagLog.accessibilityCaptureOutcome(
-                "TREE_DEGRADED",
+                if (captured.timedOut) "TREE_CAPTURE_TIMEOUT" else "TREE_DEGRADED",
                 SystemClock.elapsedRealtime() - snapshotStartedAt,
             )
         }
@@ -622,6 +669,7 @@ class Mode1AccessibilityObserver(
 internal data class CapturedAccessibilityTree(
     val root: AccessibilityTreePruner.Node,
     val coverageIncomplete: Boolean,
+    val timedOut: Boolean,
 )
 
 internal fun <Source : Any> captureAccessibilityTree(
@@ -643,10 +691,12 @@ internal fun <Source : Any> captureAccessibilityTree(
     val candidates = mutableListOf<Candidate>()
     val deadlineNanos = nowNanos() + TimeUnit.MILLISECONDS.toNanos(maxDurationMillis.coerceAtLeast(1L))
     var coverageIncomplete = false
+    var timedOut = false
     pending.addLast(Pending(root, roots))
     while (pending.isNotEmpty()) {
         if (nowNanos() >= deadlineNanos) {
             coverageIncomplete = true
+            timedOut = true
             break
         }
         val (source, destination) = pending.removeLast()
@@ -676,6 +726,7 @@ internal fun <Source : Any> captureAccessibilityTree(
             if (nowNanos() >= deadlineNanos) {
                 allChildrenRead = false
                 coverageIncomplete = true
+                timedOut = true
                 break
             }
             val child = runCatching { getChild(source, index) }.getOrElse {
@@ -686,13 +737,12 @@ internal fun <Source : Any> captureAccessibilityTree(
             if (child == null) allChildrenRead = false
             else pending.addLast(Pending(child, children))
         }
-        val hasSemantics = runCatching { hasAdditionalSemantics(source) }.getOrElse {
-            coverageIncomplete = true
-            true
-        }
         val discardWhenEmpty = source !== root && allChildrenRead && !node.password &&
             ((!node.retainInSurface && !node.retainRawText) ||
-                (node.isEmptyDecoration() && !hasSemantics))
+                (node.isEmptyDecoration() && !runCatching { hasAdditionalSemantics(source) }.getOrElse {
+                    coverageIncomplete = true
+                    true
+                }))
         if (discardWhenEmpty && count == 0) continue
         destination += node
         if (node.retainInSurface) nativeNodes[node] = source
@@ -706,13 +756,18 @@ internal fun <Source : Any> captureAccessibilityTree(
             nativeNodes.remove(node)
         }
     }
-    return CapturedAccessibilityTree(roots.single(), coverageIncomplete)
+    return CapturedAccessibilityTree(roots.single(), coverageIncomplete, timedOut)
 }
 
 private const val TREE_CAPTURE_BUDGET_MS = 500L
+internal const val MEITUAN_TREE_CAPTURE_BUDGET_MS = 3_400L
 private const val CAPTURE_SLOW_MS = 500L
 private const val APPROVAL_MARKER_SCAN_BUDGET_MS = 250L
 private const val MAX_ROOT_CHILD_PROBES = 32
+
+internal fun accessibilityTreeCaptureBudgetMillis(packageName: String, teaching: Boolean): Long =
+    if (!teaching && MeituanSearchVerification.isMeituan(packageName)) MEITUAN_TREE_CAPTURE_BUDGET_MS
+    else TREE_CAPTURE_BUDGET_MS
 
 private fun AccessibilityTreePruner.Node.isEmptyDecoration(): Boolean =
     (bounds.left == bounds.right || bounds.top == bounds.bottom) &&

@@ -191,6 +191,50 @@ class PrimaryChatAutoRecallTest {
         assertEquals(1, Regex("<SURFACE_DATA_$validNonce>").findAll(preserved).count())
     }
 
+    @Test
+    fun `deictic follow-up skips cross-session recall and non-task queries strip TASK_CARD hits`() {
+        var calls = 0
+        val helper = PrimaryChatRagRecallHelper { _, _ ->
+            calls++
+            RagPromptFormatter.formatHitsForPrompt(
+                listOf(
+                    RagHit(
+                        sourceType = RagSourceType.CHAT,
+                        docId = "c1",
+                        titleOrPath = "美团回执",
+                        snippet = "[ASSISTANT/TASK_CARD] 当前页面没有显示配送地址",
+                        score = 0.9,
+                        engine = RagEngine.FTS5,
+                    ),
+                    RagHit(
+                        sourceType = RagSourceType.CHAT,
+                        docId = "c2",
+                        titleOrPath = "普通笔记",
+                        snippet = "[USER/TEXT] 记得保存拉面店地址",
+                        score = 0.8,
+                        engine = RagEngine.FTS5,
+                    ),
+                ),
+            )
+        }
+        assertEquals("", helper.recallForChat("我不知道这个地址在哪里", hasRecentConversation = true))
+        assertEquals(0, calls)
+
+        assertEquals("", helper.recallForChat("那下边有行小字", hasRecentConversation = true))
+        assertEquals(0, calls)
+
+        // Explicit query still calls recall, but strips [ASSISTANT/TASK_CARD] noise when not asking about tasks.
+        val explicit = helper.recallForChat("拉面店地址笔记在哪里", hasRecentConversation = true)
+        assertEquals(1, calls)
+        assertFalse("[ASSISTANT/TASK_CARD]" in explicit)
+        assertTrue("记得保存拉面店地址" in explicit)
+
+        // Explicit task query keeps TASK_CARD hits.
+        val taskQuery = helper.recallForChat("上次美团外卖订单配送地址是什么", hasRecentConversation = true)
+        assertEquals(2, calls)
+        assertTrue("[ASSISTANT/TASK_CARD]" in taskQuery)
+    }
+
     private fun regexNonce(text: String): String =
         Regex("<SURFACE_DATA_([0-9a-f]{32})>").find(text)?.groupValues?.get(1)
             ?: error("missing nonce fence")

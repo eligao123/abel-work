@@ -48,7 +48,10 @@ import org.mobileagent.v2.app.agent.SubagentAwait
 import org.mobileagent.v2.app.agent.contracts.SubagentOutcome
 import org.mobileagent.v2.app.agent.contracts.SubagentSpec
 import org.mobileagent.v2.app.agent.contracts.SubagentState
+import org.mobileagent.v2.app.chat.ChatAttachment
 import org.mobileagent.v2.app.chat.ChatMessageKind
+import org.mobileagent.v2.app.screen.AndroidScreenCaptureBridge
+import org.mobileagent.v2.app.screen.ScreenshotOutcome
 import org.mobileagent.v2.app.ui.input.MarsControlPrefsStore
 import org.mobileagent.v2.app.ui.timeline.TaskCardPhase
 import org.mobileagent.v2.app.ui.timeline.HumanReadableCopyMapper
@@ -92,11 +95,14 @@ internal class Mode1RunController(
     // process-scoped application context here rather than any Activity or View context.
     private val appContext: Context = activity.applicationContext
     private val ownPackageName: String = appContext.packageName
+    private val packageVersionCodeCache = ConcurrentHashMap<String, Long>()
     private val taskPanelsRef = WeakReference(taskPanels)
     @Volatile private var showSandboxPageCallback: (() -> Unit)? = showSandboxPage
     @Volatile private var isForegroundCallback: (() -> Boolean)? = isForeground
     @Volatile private var refreshEmergencyStatusCallback: (() -> Unit)? = refreshEmergencyStatus
     @Volatile private var refreshAuditIfVisibleCallback: (() -> Unit)? = refreshAuditIfVisible
+    @Volatile private var renderedInterventionRef: Mode1InterventionPrompt? = null
+    @Volatile private var renderedInterventionCheckoutAck: Boolean = false
     private val emergencyStopBus = EmergencyStopBus.GLOBAL
     private val mode1 get() = runtime.mode1
     private val voiceOrchestrator get() = runtime.voiceOrchestrator
@@ -141,6 +147,16 @@ internal class Mode1RunController(
         if (controller != null && controller !== this) return controller.isForegroundSafely()
         if (ui !== activityRef.get()) return false
         return isForegroundCallback?.invoke() ?: false
+    }
+
+    /** Package-scoped app version code cached for micro world model isolation; never throws. */
+    private fun appVersionCodeOf(packageName: String): Long {
+        if (packageName.isBlank()) return 0L
+        return packageVersionCodeCache.getOrPut(packageName) {
+            runCatching {
+                appContext.packageManager.getPackageInfo(packageName, 0).longVersionCode
+            }.getOrDefault(0L)
+        }
     }
 
     private fun showSandboxPageSafely() {
@@ -240,6 +256,9 @@ internal class Mode1RunController(
         }
         val purchase = !sandbox && handoffRequest?.readOnlyL1 != true &&
             (PurchasePreparation.matches(handoffRequest?.originalGoal ?: goal) || PurchasePreparation.matches(goal))
+        val meituanSearch = if (!sandbox && brain != null && !purchase) {
+            MeituanSearchVerification.forGoal(activityTitle)
+        } else null
         EmergencyStopCapsule.setOrderStatus(null, null)
         val progressTracker = TaskProgressTracker(
             if (purchase) TaskProgressTracker.Template.FOOD_ORDER else TaskProgressTracker.Template.DEVICE_CONTROL,
@@ -292,6 +311,9 @@ internal class Mode1RunController(
                     }
                 }
                 val start = elapsedClock.monotonicNanos()
+                val inputPackage = if (meituanSearch != null && proposal.actionKind == ActionKind.TYPE_TEXT) {
+                    observer.latestTargets?.surface?.packageName
+                } else null
                 bridgedTargetDrift.set(false)
                 val executeBase = {
                     baseActuator.execute(proposal).also {
@@ -307,7 +329,10 @@ internal class Mode1RunController(
                         elapsedSince(start),
                     )
                     billingRefusal.set(DeceptiveBillingGuard.blockedRisk(it.detail))
-                    if (it.executed) uiStateDiffTracker?.noteActionExecuted()
+                    if (it.executed) {
+                        uiStateDiffTracker?.noteActionExecuted()
+                        if (inputPackage != null) meituanSearch?.noteInput(inputPackage, proposal.text)
+                    }
                 }
             }
         }
@@ -467,6 +492,10 @@ internal class Mode1RunController(
                             }
                         }
                     }
+                    val visualExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                        Thread(r, "mode1-visual-fallback").apply { isDaemon = true }
+                    }
+                    try {
                     while (result == null) {
                         billingRefusal.set(null)
                         val session = activeSession
@@ -475,7 +504,7 @@ internal class Mode1RunController(
                         val adapter = Mode1RunAdapter(service, pause, gate2, handoff?.readOnlyL1 == true, stallPlanner, humanHandoff)
                         runAdapter = adapter
                         val taskActive = {
-                            val connected = Mode1AccessibilityService.current === service
+                            val connected = service.isBound
                             if (!connected) disconnectObserved.set(true)
                             connected && emergencyStopBus.dispatchGeneration() === taskGeneration &&
                                 !Thread.currentThread().isInterrupted && runtime.guiLease.isHeld(lease) &&
@@ -512,11 +541,29 @@ internal class Mode1RunController(
                         }
                         var firstCapture = !resumed
                         var latestCapture: Mode1Capture? = null
+                        var lastSurfaceChange: Mode1SurfaceChange? = null
+                        var pendingSurfaceSettle: Mode1SurfaceChange? = null
+                        var navigationSettleStep = -1
+                        var surfaceSettleTimeoutReceipt: String? = null
                         var deferredRefusal: Mode1TaskEvent.Halted? = null
                         var approvalTargetPackage: String? = null
                         val appResolver = if (brain == null) null else {
                             InstalledAppResolver.forContext(service, emergencyStopBus, taskGeneration, adapter::navigate)
                         }
+                        val visualCaptureSession = Mode1VisualCaptureSession(
+                            nowMs = { elapsedClock.monotonicNanos() / 1_000_000L },
+                        )
+                        val captureVisualForTrigger: (Mode1VisualFallbackPolicy.Trigger) -> org.mobileagent.v2.app.screen.ScreenshotOutcome =
+                            { trigger ->
+                                val isLeanAlwaysOn = trigger == Mode1VisualFallbackPolicy.Trigger.ALWAYS_ON
+                                AndroidScreenCaptureBridge.captureSilentScreenshot(
+                                    service = service,
+                                    executor = visualExecutor,
+                                    maxLongEdgePx = if (isLeanAlwaysOn) 640 else 768,
+                                    jpegQuality = if (isLeanAlwaysOn) 58 else 65,
+                                    timeoutMs = 1_200L,
+                                )
+                            }
                         val guardedBrain = (brain as? HttpsCloudSlowBrain)?.withTaskSession(
                             sessionId = taskId,
                             emergencyStopBus = emergencyStopBus,
@@ -525,6 +572,49 @@ internal class Mode1RunController(
                             localTeachingContext = teachingRecall?.let { recall ->
                                 { surface -> if (adapter.canRun()) recall.fieldFor(surface) else null }
                             },
+                            visualFallbackAttachment = if (!sandbox) {
+                                { surface, prompt ->
+                                    if (!adapter.canRun() || emergencyStopBus.isKilled() || Mode1AccessibilityService.current !== service) {
+                                        null
+                                    } else {
+                                        val trigger = Mode1VisualFallbackPolicy.evaluate(
+                                            surface = surface,
+                                            prompt = prompt,
+                                            ownPackageName = ownPackageName,
+                                            mode = Mode1VisualFallbackPolicy.Mode.ALWAYS_ON,
+                                        )
+                                        if (trigger == Mode1VisualFallbackPolicy.Trigger.NONE) {
+                                            visualCaptureSession.clearCache()
+                                            null
+                                        } else {
+                                            val targetEdge = if (trigger == Mode1VisualFallbackPolicy.Trigger.ALWAYS_ON) 640 else 768
+                                            val outcome = visualCaptureSession.awaitOrCapture(
+                                                surfaceFingerprint = surface.surfaceFingerprint,
+                                                maxWaitMs = 1_250L,
+                                                maxLongEdgePx = targetEdge,
+                                            ) {
+                                                captureVisualForTrigger(trigger)
+                                            }
+                                            if (outcome.status == "captured" || outcome.status == "reused") {
+                                                runCatching {
+                                                    Log.i(
+                                                        "V2Mode1Task",
+                                                        "event=MODE1_VISUAL_FALLBACK trigger=$trigger captured=true mode=${outcome.status} edge=${outcome.maxLongEdgePx} jpegBytes=${outcome.jpegBytes}",
+                                                    )
+                                                }
+                                            } else {
+                                                runCatching {
+                                                    Log.i(
+                                                        "V2Mode1Task",
+                                                        "event=MODE1_VISUAL_FALLBACK trigger=$trigger status=${outcome.status}",
+                                                    )
+                                                }
+                                            }
+                                            outcome.image
+                                        }
+                                    }
+                                }
+                            } else null,
                         )?.withCanRetryAfterUsage(usageListener = { usage ->
                             val total = tokenLedger.add(usage)
                             emitTrace(ExecutionTraceKind.THINK, ExecutionTraceStatus.OK, TraceLabel.USAGE, "${total.totalTokens} tokens")
@@ -591,6 +681,11 @@ internal class Mode1RunController(
                                         taskActive() && runtime.canSpeakTaskMilestone()
                                     }
                                 },
+                                worldModel = runtime.microWorldModel,
+                                appVersionProvider = ::appVersionCodeOf,
+                                onTierDecision = { detail ->
+                                    runCatching { Log.i("V2Mode1Task", "event=DUAL_BRAIN_DECISION $detail") }
+                                },
                             ).also { latestDualBrainRouter = it }
                         } else null
                         val foregroundWindows = ForegroundWindowCoordinator(
@@ -625,9 +720,45 @@ internal class Mode1RunController(
                             },
                             onStartFailure = MarsDiagLog::mode1InitialCaptureFailure,
                         )
+                        fun windowCapture(capture: Mode1Capture): Mode1WindowCapture {
+                            val targets = observer.latestTargets?.takeIf {
+                                it.surface.captureId == capture.surface.captureId
+                            }
+                            return Mode1WindowCapture(capture, targets?.windowId)
+                        }
+                        fun awaitStableCapture(
+                            reference: ObservedSurface,
+                            windowId: Int?,
+                            initialSample: Mode1WindowCapture? = null,
+                        ): Mode1Capture? =
+                            Mode1SurfaceStabilizer.await(
+                                referenceSurface = reference,
+                                windowId = windowId,
+                                read = {
+                                    try {
+                                        windowCapture(observer.observeCapture())
+                                    } catch (error: IllegalStateException) {
+                                        if (error.message != "No active accessibility window") throw error
+                                        null
+                                    }
+                                },
+                                nowMillis = { elapsedClock.monotonicNanos() / 1_000_000 },
+                                checkRunning = {
+                                    adapter.checkpoint()
+                                    requireMode1Accessibility(service)
+                                    if (!adapter.canRun() || !taskActive()) throw InterruptedException()
+                                },
+                                onSearchFocusSettled = {
+                                    Log.i("V2Mode1Task", "event=SURFACE_SEARCH_FOCUS_STABLE")
+                                },
+                                initialSample = initialSample,
+                            )
                         val captureProvider = SurfaceCaptureProvider {
                             adapter.checkpoint()
                             val wasFirstCapture = firstCapture
+                            val settle = pendingSurfaceSettle
+                            pendingSurfaceSettle = null
+                            var sampledForStability = false
                             var capture = observe(TraceLabel.OBSERVED) {
                                 if (firstCapture) {
                                     firstCapture = false
@@ -637,11 +768,41 @@ internal class Mode1RunController(
                                     foregroundWindows.awaitStartSurface(sandbox, handoffRequest?.preLaunchedPackage)
                                 } else if (interventionCoordinator.consumeAwaitWindowAfterResume()) {
                                     foregroundWindows.awaitStartSurface(sandbox, preferredPackage = null)
+                                } else if (settle != null && driftRetryCapture == null) {
+                                    sampledForStability = true
+                                    awaitStableCapture(settle.plannedSurface, settle.plannedWindowId) ?: run {
+                                        val receipt = settle.receipt(timedOut = true)
+                                        surfaceSettleTimeoutReceipt = receipt
+                                        throw Mode1TaskOrchestrator.Halt("SURFACE_CHANGED", receipt)
+                                    }
                                 } else {
                                     foregroundWindows.observeStepCapture(sandbox)
                                 }
                             }
+                            if (!sandbox && brain != null && !sampledForStability && driftRetryCapture == null &&
+                                !adapter.hasPendingAction && navigationSettleStep != adapter.currentStep
+                            ) {
+                                val sample = windowCapture(capture)
+                                if (Mode1SurfaceStabilizer.shouldSettleMeituanNavigation(
+                                        previous = latestObservedSurface,
+                                        current = sample,
+                                        lastActionKind = adapter.lastDispatchedActionKind,
+                                    )
+                                ) {
+                                    navigationSettleStep = adapter.currentStep
+                                    sampledForStability = true
+                                    val reference = latestObservedSurface?.takeIf {
+                                        it.packageName == capture.surface.packageName
+                                    } ?: capture.surface
+                                    capture = observe(TraceLabel.RESAMPLED) {
+                                        val settled = awaitStableCapture(reference, sample.windowId, initialSample = sample)
+                                        Log.i("V2Mode1Task", "event=MEITUAN_NAVIGATION_RESAMPLE timed_out=${settled == null}")
+                                        settled ?: foregroundWindows.observeStepCapture(sandbox)
+                                    }
+                                }
+                            }
                             if (!sandbox && brain != null && !wasFirstCapture && driftRetryCapture == null &&
+                                !sampledForStability &&
                                 isTransientLoadingSkeleton(capture.surface, latestObservedSurface)
                             ) {
                                 val initialCount = capture.surface.nodes.size
@@ -692,6 +853,28 @@ internal class Mode1RunController(
                                         "${inspected.surface.nodes.size} 个节点")
                                 }
                                 latestObservedSurface = inspected.surface
+                                if (!sandbox && brain != null && !adapter.hasPendingAction &&
+                                    adapter.canRun() && !emergencyStopBus.isKilled()
+                                ) {
+                                    val prefetchTrigger = Mode1VisualFallbackPolicy.evaluate(
+                                        surface = inspected.surface,
+                                        prompt = "",
+                                        ownPackageName = ownPackageName,
+                                        mode = Mode1VisualFallbackPolicy.Mode.ALWAYS_ON,
+                                    )
+                                    if (prefetchTrigger != Mode1VisualFallbackPolicy.Trigger.NONE) {
+                                        val prefetchEdge = if (prefetchTrigger == Mode1VisualFallbackPolicy.Trigger.ALWAYS_ON) 640 else 768
+                                        visualCaptureSession.prefetchAsync(
+                                            surfaceFingerprint = inspected.surface.surfaceFingerprint,
+                                            executor = visualExecutor,
+                                            maxLongEdgePx = prefetchEdge,
+                                        ) {
+                                            captureVisualForTrigger(prefetchTrigger)
+                                        }
+                                    } else {
+                                        visualCaptureSession.clearCache()
+                                    }
+                                }
                                 if (inspected.surface.packageName != ownPackageName) {
                                     recordScreenChoice?.invoke(inspected)
                                     recordScreenChoice = null
@@ -920,7 +1103,9 @@ internal class Mode1RunController(
                                 adapter.onPhase(phase, consumedSteps)
                                 postTaskCapsulePhase(session, phase)
                             },
-                            hapticSink = runtime.haptics,
+                            hapticSink = HapticFeedbackSink { cue ->
+                                if (meituanSearch == null || cue != HapticCue.TASK_COMPLETED) runtime.haptics.emit(cue)
+                            },
                             onL2Blocked = { runtime.emitFeedback(FeedbackEvent.L2_BLOCKED) },
                             policyEngine = policyEngine,
                             userLockedReasoningEffort = settings.reasoningEffort,
@@ -957,6 +1142,12 @@ internal class Mode1RunController(
                             },
                             progress = { message ->
                                 if (brain == null) return@Mode1TaskOrchestrator
+                                if (!sandbox && message.startsWith("页面刷新，重抓重试")) {
+                                    // The orchestrator discarded this proposal. Its next capture is for a new plan.
+                                    pendingSurfaceSettle = lastSurfaceChange?.takeIf {
+                                        it.step == consumedSteps + adapter.currentStep && it.shouldSettle()
+                                    }
+                                }
                                 when {
                                     message.startsWith("Gate 1 通过") ->
                                         emitTrace(ExecutionTraceKind.GATE, ExecutionTraceStatus.OK, TraceLabel.GATE_OK)
@@ -996,7 +1187,12 @@ internal class Mode1RunController(
                                 }
                             },
                             warn = { message ->
-                                if (message.startsWith("SURFACE_CHANGED")) adapter.checkpoint()
+                                if (message.startsWith("SURFACE_CHANGED")) {
+                                    adapter.checkpoint()
+                                    lastSurfaceChange = latestCapture?.let {
+                                        adapter.surfaceChange(consumedSteps + adapter.currentStep, it)
+                                    }
+                                }
                                 Log.w("V2Mode1Task", message)
                             },
                             fastBrainCapabilitySummary = handoff?.fastBrainCapabilitySummary,
@@ -1104,26 +1300,48 @@ internal class Mode1RunController(
                             },
                             checkoutWindowSecurity = { surface -> adapter.verify(surface, WindowVerificationPurpose.CHECKOUT) },
                             deviceEnvironmentProfile = deviceEnvironmentProfile,
-                            taskPlannerBackendWithEnvironment = (guardedBrain as? HttpsCloudSlowBrain)?.let { backend ->
-                                { apps, environment ->
-                                    // The pre-planner runs before the orchestrator's first surface capture.
-                                    if (humanHandoff != null) captureProvider.capture()
-                                    backend.taskPlannerBackend(
-                                        apps, environment, userGoal = effectiveGoal, soulProfile = { plannerProfile },
-                                        persona = runtime::conversationPersona,
-                                        recentModuleActivity = {
-                                            runtime.activityBoard.promptData(
-                                                chatSessionId,
-                                                excludeHaltedEmergencyStop = !emergencyStopBus.isKilled(),
-                                            )
-                                        },
-                                        languageMode = runtime.speechPreferences.languageMode(),
-                                        teachingSurface = latestCapture?.surface,
-                                    )
+                            taskPlannerBackendWithEnvironment = if (
+                                Mode1PrePlannerPolicy.shouldSkipPrePlanner(
+                                    goal = effectiveGoal,
+                                    preLaunchedPackage = handoff?.preLaunchedPackage,
+                                    hasFastAppTarget = meituanSearch != null || purchase,
+                                )
+                            ) {
+                                Log.i("V2Mode1Task", "event=MODE1_PREPLANNER_SKIPPED reason=EXPLICIT_SINGLE_APP_GOAL")
+                                null
+                            } else {
+                                (guardedBrain as? HttpsCloudSlowBrain)?.let { backend ->
+                                    { apps, environment ->
+                                        // The pre-planner runs before the orchestrator's first surface capture.
+                                        if (humanHandoff != null) captureProvider.capture()
+                                        backend.taskPlannerBackend(
+                                            apps, environment, userGoal = effectiveGoal, soulProfile = { plannerProfile },
+                                            persona = runtime::conversationPersona,
+                                            recentModuleActivity = {
+                                                runtime.activityBoard.promptData(
+                                                    chatSessionId,
+                                                    excludeHaltedEmergencyStop = !emergencyStopBus.isKilled(),
+                                                    excludeMode1TaskId = taskId,
+                                                    excludeFailedOrPausedMode1 = true,
+                                                )
+                                            },
+                                            languageMode = runtime.speechPreferences.languageMode(),
+                                            teachingSurface = latestCapture?.surface,
+                                        )
+                                    }
                                 }
                             },
                             slowBrainTimeoutNanos = slowBrainTimeoutNanos,
-                            worldTransitionStore = if (brain != null) runtime.worldTransitions else null,
+                            worldTransitionStore = if (brain != null) {
+                                runtime.worldTransitions.withOnRecorded { record ->
+                                    runCatching {
+                                        runtime.microWorldModel.recordTransitionRecord(
+                                            record,
+                                            appVersionCodeOf(record.beforePackage.orEmpty()),
+                                        )
+                                    }
+                                }
+                            } else null,
                             steeringInbox = steering?.inbox,
                             onTaskEvent = { event ->
                                 when (event) {
@@ -1132,7 +1350,7 @@ internal class Mode1RunController(
                                         suspendMilestones()
                                     else -> speakMilestone(heartbeat?.onTaskEvent(event, canSpeakMilestone))
                                 }
-                                if (reportByVoice) {
+                                if (reportByVoice && (meituanSearch == null || event !is Mode1TaskEvent.Completed)) {
                                     if (event is Mode1TaskEvent.Halted && event.reason.substringBefore(" ·") in
                                         setOf(ACTION_EXECUTION_REFUSED, DeceptiveBillingGuard.BLOCKED)
                                     ) {
@@ -1194,7 +1412,7 @@ internal class Mode1RunController(
                                 }
                             },
                         )
-                        val runOutcome = if (brain == null) {
+                        val plannerOutcome = if (brain == null) {
                             orchestrator.runLocal(taskId, { surface ->
                                 Mode1SandboxPolicy.localProposal(surface, taskId, ownPackageName, elapsedClock.monotonicNanos())
                                     ?: throw Mode1TaskOrchestrator.Halt("SANDBOX_TARGET_UNAVAILABLE")
@@ -1214,13 +1432,38 @@ internal class Mode1RunController(
                                 purchasePreparation = purchase,
                             ).copy(usage = tokenLedger.snapshot())
                         }
+                        val runOutcome = if (plannerOutcome.completed && meituanSearch != null) {
+                            val verified = taskActive() && adapter.canRun() &&
+                                runCatching { observer.verifyMeituanSearch(meituanSearch, gate1) }.getOrDefault(false) &&
+                                taskActive() && adapter.canRun()
+                            val code = if (verified) "COMPLETED" else MeituanSearchVerification.UNVERIFIED
+                            val summary = if (verified) MeituanSearchVerification.VERIFIED_MESSAGE
+                                else MeituanSearchVerification.UNVERIFIED_MESSAGE
+                            runtime.audit.updateTaskStatus(segmentId, code, summary, System.currentTimeMillis())
+                            if (verified) {
+                                runCatching { runtime.haptics.emit(HapticCue.TASK_COMPLETED) }
+                                if (reportByVoice) {
+                                    speakTaskEvent(Mode1TaskEvent.Completed(plannerOutcome.steps, summary), taskLocale, canReportByVoice)
+                                }
+                                plannerOutcome.copy(summary = summary)
+                            } else {
+                                plannerOutcome.copy(completed = false, haltedReason = code, haltedStatus = code, summary = summary)
+                            }
+                        } else plannerOutcome
                         reasoningRelay.flush()
                         val rawCode = runOutcome.haltedReason?.substringBefore(" ·")
+                        val surfaceChangeReceipt = if (rawCode == "SURFACE_CHANGED") {
+                            surfaceSettleTimeoutReceipt ?: lastSurfaceChange
+                                ?.takeIf { it.step == consumedSteps + runOutcome.steps }
+                                ?.receipt()
+                        } else null
                         val billingRisk = billingRefusal.get()?.takeIf {
                             rawCode == ACTION_EXECUTION_REFUSED || rawCode == DeceptiveBillingGuard.BLOCKED
                         }
                         val billingMessage = billingRisk?.let { MarsLocalizedCopy.billingAdvice(it, taskLocale, tone) }
-                        val outcome = if (billingRisk == null) runOutcome else {
+                        val outcome = if (billingRisk == null) {
+                            if (surfaceChangeReceipt == null) runOutcome else runOutcome.copy(summary = surfaceChangeReceipt)
+                        } else {
                             val code = DeceptiveBillingGuard.BLOCKED + " · " + billingRisk.name
                             runOutcome.copy(haltedReason = code, haltedStatus = code, securityBlocked = true, summary = billingMessage)
                         }
@@ -1374,6 +1617,9 @@ internal class Mode1RunController(
                         recordActivity(Status.RUNNING, "已恢复，正在从第 $consumedSteps 步继续。")
                         interventionCoordinator.markResumed()
                     }
+                    } finally {
+                        runCatching { visualExecutor.shutdownNow() }
+                    }
                 }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -1400,7 +1646,8 @@ internal class Mode1RunController(
                 steering?.close()
                 val session = activeSession
                 val interrupted = Thread.currentThread().isInterrupted
-                val disconnectedHalt = result?.haltedReason == "HALTED_USER_KILL" && disconnectObserved.get() &&
+                val disconnectedHalt = result?.completed != true &&
+                    (disconnectObserved.get() || !service.isBound) &&
                     !interrupted && emergencyStopBus.dispatchGeneration() === taskGeneration && runtime.guiLease.isHeld(lease)
                 val stopped = emergencyStopBus.isKilled() ||
                     (session.state == SessionState.HALTED_USER_KILL && !disconnectedHalt)
@@ -1464,10 +1711,14 @@ internal class Mode1RunController(
                     val endSurface = latestObservedSurface
                     runtime.runIo {
                         runCatching {
-                            router.finishSession(
+                            val distilled = router.finishSession(
                                 completed = distillClean,
                                 hadSecurityAlerts = hadAlerts,
                                 finalSurface = endSurface,
+                            )
+                            Log.i(
+                                "V2Mode1Task",
+                                "event=CAS_DISTILL_RESULT distilled=${distilled.distilledEdges} promoted=${distilled.promotedEdges} rejectedBlacklist=${distilled.rejectedBlacklist} skipped=${distilled.skippedReason ?: "none"}",
                             )
                         }
                     }
@@ -1496,6 +1747,7 @@ internal class Mode1RunController(
                     cancelled -> "任务已结束。"
                     accessibilityGuidance != null -> accessibilityGuidance
                     recovery != null -> recovery.summary
+                    haltedReason == MeituanSearchVerification.UNVERIFIED -> MeituanSearchVerification.UNVERIFIED_MESSAGE
                     haltedReason == Mode1HumanHandoff.LIMIT -> taskCopy(Line.HANDOFF_LIMIT)
                     haltedReason?.substringBefore(" ·") == DeceptiveBillingGuard.BLOCKED -> result?.summary.orEmpty()
                     haltedReason == MODE1_LLM_TIMEOUT -> MODE1_LLM_TIMEOUT_MESSAGE
@@ -1511,6 +1763,11 @@ internal class Mode1RunController(
                 }
                 traceFinish(cardPhase, steps)
                 recordActivity(activityStatus, if (steps > 0) "已走到第 $steps 步。$activitySummary" else activitySummary)
+                val teachingStatus = when {
+                    teachingRecall?.hasRecalled == true -> "已匹配示教步骤，供模型参考。"
+                    teachingRecall != null && meituanSearch != null && !stopped && !cancelled -> "本次未匹配到示教步骤。"
+                    else -> null
+                }
                 if (chatSessionId != null) {
                     val receipt = when {
                         stopped -> handoffStopMessage ?: "急停已触发，设备任务已停止。"
@@ -1519,10 +1776,12 @@ internal class Mode1RunController(
                             ?: uncaughtFailure?.userSummary ?: haltedReason ?: "设备任务${cardPhase.label}。"
                     }
                     runtime.appendChatReply(
-                        chatSessionId, receipt, ChatMessageKind.TASK_CARD, usage = result?.usage ?: tokenLedger.snapshot(),
+                        chatSessionId, listOfNotNull(receipt, teachingStatus).joinToString("\n"), ChatMessageKind.TASK_CARD,
+                        usage = result?.usage ?: tokenLedger.snapshot(),
                         cardJson = StrictJsonCodec.encode(buildMap {
                             put("steps", result?.steps ?: 0)
                             put("phase", cardPhase.name)
+                            if (teachingStatus != null) put("teachingRecalled", teachingRecall?.hasRecalled == true)
                             trace?.let { put(ExecutionTraceArchive.KEY, ExecutionTraceArchive.fields(it.snapshot())) }
                             recovery?.let {
                                 put("haltedReason", Mode1HumanIntervention.STATUS_INTERVENTION_TIMEOUT)
@@ -1572,6 +1831,7 @@ internal class Mode1RunController(
                             cancelled -> "已结束任务 · 第 ${result?.steps ?: 0} 步"
                             accessibilityGuidance != null -> accessibilityGuidance
                             recovery != null -> recovery.summary
+                            haltedReason == MeituanSearchVerification.UNVERIFIED -> MeituanSearchVerification.UNVERIFIED_MESSAGE
                             tierHalt != null -> tierHalt
                             haltedReason?.startsWith(Mode1HumanIntervention.STATUS_PAYMENT_AUTH_PENDING) == true ->
                                 "页面仍停留在支付/认证环节，已暂停防误点"
@@ -1802,6 +2062,8 @@ internal class Mode1RunController(
             }
             mainHandler.post {
                 if (mode1.activeSession !== session || mode1.pendingIntervention != null) return@post
+                renderedInterventionRef = null
+                renderedInterventionCheckoutAck = false
                 val ui = currentUiActivityOrNull() ?: return@post
                 currentTaskPanelsOrNull()?.clearIntervention()
                 ui.timelineSection.clearLiveIntervention(
@@ -1831,10 +2093,31 @@ internal class Mode1RunController(
         runtime.speakTaskProgress(kind, MarsLocalizedCopy.text(line, locale), locale = locale, canSpeak = canSpeak)
     }
 
+    fun ensurePendingInterventionRendered() {
+        val pending = mode1.pendingIntervention ?: return
+        if (pending.decision.isDone || emergencyStopBus.isKilled()) return
+        val ui = ownedUiActivityOrNull() ?: return
+        if (renderedInterventionRef === pending &&
+            renderedInterventionCheckoutAck == pending.checkoutAcknowledged &&
+            ui.timelineSection.isShowingLiveIntervention()
+        ) {
+            ui.timelineSection.scrollToLatest()
+            val req = pending.request
+            if (req is Mode1InterventionRequest.Clarification && req.options.isNotEmpty()) {
+                ui.hideSoftKeyboard()
+                ui.window.decorView.post { if (!ui.isDestroyed) ui.hideSoftKeyboard() }
+            }
+            return
+        }
+        renderIntervention(pending)
+    }
+
     fun renderIntervention(pending: Mode1InterventionPrompt) {
         if (mode1.pendingIntervention !== pending || pending.decision.isDone || emergencyStopBus.isKilled()) return
         val ui = ownedUiActivityOrNull() ?: return
         val panels = currentTaskPanelsOrNull() ?: return
+        renderedInterventionRef = pending
+        renderedInterventionCheckoutAck = pending.checkoutAcknowledged
         // Keep screen awake during hands-free voice clarification so TTS + mic relay never stalls on screen lock.
         val keepAwakeForVoice = pending.request is Mode1InterventionRequest.Clarification && !pending.sandbox
         setTaskScreenOn(keepAwakeForVoice)
@@ -1879,6 +2162,11 @@ internal class Mode1RunController(
             enlargeCareIntervention(controls)
         }
         ui.timelineSection.showLiveIntervention(controls, pending.request.checkoutAnnouncement != null)
+        val req = pending.request
+        if (req is Mode1InterventionRequest.Clarification && req.options.isNotEmpty()) {
+            ui.hideSoftKeyboard()
+            ui.window.decorView.post { if (!ui.isDestroyed) ui.hideSoftKeyboard() }
+        }
         refreshEmergencyStatus()
         refreshAuditIfVisibleSafely()
     }
@@ -1934,6 +2222,8 @@ internal class Mode1RunController(
             submitInterventionFeedbackIfUiAlive("本次确认已结束，请查看 Abel 中的任务状态。")
             return false
         }
+        renderedInterventionRef = null
+        renderedInterventionCheckoutAck = false
         val endsTask = decision == Mode1InterventionDecision.Cancel || decision == Mode1InterventionDecision.AuthDoneFinish
         if (ui != null) {
             val panels = currentTaskPanelsOrNull()
@@ -2063,7 +2353,7 @@ internal class Mode1RunController(
     }
 
     private fun requireMode1Accessibility(service: Mode1AccessibilityService) {
-        if (Mode1AccessibilityService.current !== service) {
+        if (!service.isBound) {
             throw Mode1TaskOrchestrator.Halt(MODE1_ACCESSIBILITY_DISCONNECTED)
         }
     }
@@ -2532,6 +2822,7 @@ internal fun isTransientLoadingSkeleton(
     surface: ObservedSurface,
     prevSurface: ObservedSurface?,
 ): Boolean {
+    if (PostActionSurfaceWaiter.isBodyPlaceholderSkeleton(surface)) return true
     if (prevSurface == null || surface.packageName != prevSurface.packageName) return false
     val currCount = surface.nodes.size
     if (currCount !in 1..8) return false

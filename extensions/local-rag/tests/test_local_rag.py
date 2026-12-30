@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -335,6 +336,57 @@ class IncrementalIndexTests(unittest.TestCase):
 
     def _file_chunks(self, rel_path):
         return self._chunk_rows(rel_path)
+
+
+class WorkspaceIndexCacheTests(unittest.TestCase):
+    def test_repeated_index_reuses_cache_and_edit_or_delete_invalidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, data = Path(tmp) / "root", Path(tmp) / "data"
+            write_file(root / "a.md", "alpha cache body\n")
+            write_file(root / "b.md", "beta cache body\n")
+            payload = {"mode": "index", "roots": [str(root)]}
+            first = local_rag.handle_request(payload, data_dir=str(data))
+            self.assertEqual((first["processed_files"], first["skipped_files"]), (2, 0))
+            cache_path = data / local_rag.INDEX_CACHE_FILE_NAME
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))["entries"]
+            self.assertEqual(len(cached), 2)
+            for key in ("rel_path", "mtime_ns", "size_bytes", "content_sha256"):
+                self.assertIn(key, cached[0])
+            with mock.patch.object(
+                local_rag, "_read_file_bounded", side_effect=AssertionError("re-read")
+            ):
+                second = local_rag.handle_request(payload, data_dir=str(data))
+            self.assertEqual((second["processed_files"], second["skipped_files"]), (0, 2))
+            time.sleep(0.01)
+            write_file(root / "a.md", "alpha changed body\n")
+            edited = local_rag.handle_request(payload, data_dir=str(data))
+            self.assertEqual((edited["processed_files"], edited["skipped_files"]), (1, 1))
+            (root / "b.md").unlink()
+            local_rag.handle_request(payload, data_dir=str(data))
+            rels = {
+                entry["rel_path"]
+                for entry in json.loads(cache_path.read_text(encoding="utf-8"))["entries"]
+            }
+            self.assertEqual(rels, {"a.md"})
+
+    def test_corrupt_cache_fails_open_preserving_privacy_filtering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, data = Path(tmp) / "root", Path(tmp) / "data"
+            data.mkdir()
+            write_file(root / "note.md", "SAFE_CACHE_TOKEN\n")
+            write_file(root / ".env", "TOKEN=denied\n")
+            cache_path = data / local_rag.INDEX_CACHE_FILE_NAME
+            cache_path.write_text("{corrupt", encoding="utf-8")
+            result = run_script(
+                {"mode": "index", "roots": [str(root)]}, data_dir=data
+            )
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["processed_files"], 1)
+            self.assertEqual(result["denied_files"], 1)
+            repaired = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [entry["rel_path"] for entry in repaired["entries"]], ["note.md"]
+            )
 
 
 class SecurityAndRedactionTests(unittest.TestCase):

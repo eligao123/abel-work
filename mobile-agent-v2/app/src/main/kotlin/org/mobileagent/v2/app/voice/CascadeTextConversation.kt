@@ -113,6 +113,9 @@ internal class CascadeTextConversation(
         val slot = resolvedVariant?.modelSlot ?: ModelRoleSlot.DEFAULT_CHAT
         val hasAnyKey = !settings.apiKey.isNullOrBlank() ||
             pool.effectiveSlotProfiles(slot).any { it.enabled && it.hasApiKey }
+        val allowNativeWebSearch = settings.preferNativeModelWebSearch &&
+            webResearch.isNullOrBlank() &&
+            !includeLocalOnly
         val preCloudDecision = LocalChatFallbackPolicy.decidePreCloud(
             mode = fallbackModeProvider(),
             hasCloudKey = hasAnyKey,
@@ -235,6 +238,7 @@ internal class CascadeTextConversation(
                             languageMode = languageMode,
                             lessonMemory = lessonMemory,
                             variantPromptOverlay = promptOverlay,
+                            sessionId = sessionId,
                         )
                         invokeConversationModel(taskId, clock, synthesisPrompt, backend)
                     }
@@ -298,6 +302,8 @@ internal class CascadeTextConversation(
                                     spokenReply = false,
                                     variantPromptOverlay = promptOverlay,
                                     maxTokensOverride = maxTokensOverride,
+                                    onTextDelta = onTextDelta,
+                                    sessionId = sessionId,
                                 )
                                 runner.run(modelFn)
                             } else {
@@ -315,6 +321,8 @@ internal class CascadeTextConversation(
                                     lessonMemory = lessonMemory,
                                     variantPromptOverlay = promptOverlay,
                                     maxTokensOverride = maxTokensOverride,
+                                    sessionId = sessionId,
+                                    allowNativeWebSearch = allowNativeWebSearch,
                                 )
                                 val resp = invokeConversationModel(taskId, clock, utterance, backend)
                                 AuditedNodeChatTurn.Outcome.Text(checkNotNull(resp.summary), resp.usage)
@@ -424,6 +432,8 @@ internal class CascadeTextConversation(
                         attachment = attachment,
                         spokenReply = false,
                         variantPromptOverlay = promptOverlay,
+                        onTextDelta = onTextDelta,
+                        sessionId = sessionId,
                     )
                     runner.run(modelFn)
                 }
@@ -467,6 +477,8 @@ internal class CascadeTextConversation(
                     languageMode = languageMode,
                     lessonMemory = lessonMemory,
                     variantPromptOverlay = promptOverlay,
+                    sessionId = sessionId,
+                    allowNativeWebSearch = allowNativeWebSearch,
                 )
                 invokeConversationModel(taskId, clock, utterance, backend)
             }

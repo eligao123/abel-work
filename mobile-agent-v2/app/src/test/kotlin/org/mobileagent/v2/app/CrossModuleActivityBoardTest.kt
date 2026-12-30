@@ -51,6 +51,40 @@ class CrossModuleActivityBoardTest {
     }
 
     @Test
+    fun aDeviceTaskPlannerCanExcludeItsOwnRunningEntry() {
+        val board = CrossModuleActivityBoard()
+        board.record(Module.MODE1_GUI, Status.RUNNING, "选一杯咖啡", "正在处理设备任务。", "current", "this-run")
+        assertNull(board.promptData("current", excludeMode1TaskId = "this-run"))
+        board.record(Module.MODE1_GUI, Status.SUCCEEDED, "检查上次订单", "发现一条购物记录。", "previous", "past-run")
+        board.record(Module.WORKSTATION, Status.RUNNING, "同步目录", "正在读取目录。", null, "this-run")
+
+        assertTrue(checkNotNull(board.promptData("current")).text.contains("选一杯咖啡"))
+        val planningContext = checkNotNull(board.promptData("current", excludeMode1TaskId = "this-run")).text
+        assertFalse(planningContext.contains("选一杯咖啡"))
+        assertTrue(planningContext.contains("检查上次订单"))
+        assertTrue(planningContext.contains("同步目录"))
+    }
+
+    @Test
+    fun newDeviceTaskPrePlannerCanExcludeFailedPausedAndBlockedMode1Runs() {
+        val board = CrossModuleActivityBoard()
+        board.record(Module.MODE1_GUI, Status.FAILED, "美团点美式", "搜索后未显示店铺。", "prev", "mode1-failed")
+        board.record(Module.MODE1_GUI, Status.PAUSED_FOR_HUMAN, "美团等待回复", "等待回复超时，已安全暂停。", "prev", "mode1-paused")
+        board.record(Module.MODE1_GUI, Status.BLOCKED, "美团被拦停", "操作未放行。", "prev", "mode1-blocked")
+        board.record(Module.MODE1_GUI, Status.SUCCEEDED, "查上次咖啡店", "已找到常点店铺。", "prev", "mode1-ok")
+        board.record(Module.WORKSTATION, Status.FAILED, "跑测试", "一项测试未通过。", "ws", "ws-failed")
+        board.record(Module.WEB_RESEARCH, Status.SUCCEEDED, "查天气", "今天晴。", "web", "web-ok")
+
+        val text = checkNotNull(board.promptData("current", excludeFailedOrPausedMode1 = true)).text
+        assertFalse(text.contains("美团点美式"))
+        assertFalse(text.contains("美团等待回复"))
+        assertFalse(text.contains("美团被拦停"))
+        assertTrue(text.contains("查上次咖啡店"))
+        assertTrue(text.contains("跑测试"))
+        assertTrue(text.contains("查天气"))
+    }
+
+    @Test
     fun concurrentWritesKeepOnlySixAndEnforceBothCharacterLimits() {
         val board = CrossModuleActivityBoard()
         val longSummary = "🌟" + "事实".repeat(90) + "不可见后缀"
@@ -143,4 +177,23 @@ class CrossModuleActivityBoardTest {
         } + CloudSlowBrainProtocol.buildSemanticRouteRequestJson(
             "model", "刚才那个好了吗？", webResearch = web, recentModuleActivity = activity,
         )
+
+    @Test
+    fun staleOrSupersededFinishedMode1ActivityIsSuppressedInChatWhileRunningStaysVisible() {
+        var now = 1_000_000L
+        val board = CrossModuleActivityBoard { now }
+        board.record(Module.MODE1_GUI, Status.BLOCKED, "美团点美式", "急停已触发。", "s1", "m-old")
+        now += CrossModuleActivityBoard.DEFAULT_CHAT_MODE1_STALE_MS + 1_000L
+        assertNull(board.promptData("s1", maxFinishedMode1AgeMs = CrossModuleActivityBoard.DEFAULT_CHAT_MODE1_STALE_MS))
+
+        board.record(Module.MODE1_GUI, Status.RUNNING, "正在查快递", "执行中。", "s1", "m-run")
+        val stillRunning = checkNotNull(board.promptData("s1", maxFinishedMode1AgeMs = CrossModuleActivityBoard.DEFAULT_CHAT_MODE1_STALE_MS))
+        assertTrue("正在查快递" in stillRunning.text)
+        assertFalse("美团点美式" in stillRunning.text)
+
+        assertTrue(CrossModuleActivityBoard.shouldSuppressStaleMode1ForChat(2, "我不知道这个地址在哪里"))
+        assertFalse(CrossModuleActivityBoard.shouldSuppressStaleMode1ForChat(1, "我不知道这个地址在哪里"))
+        assertFalse(CrossModuleActivityBoard.shouldSuppressStaleMode1ForChat(4, "刚才那个美团任务进度如何"))
+        assertNull(board.promptData("s1", suppressFinishedMode1 = true).let { it?.text?.takeIf { t -> "美团点美式" in t } })
+    }
 }

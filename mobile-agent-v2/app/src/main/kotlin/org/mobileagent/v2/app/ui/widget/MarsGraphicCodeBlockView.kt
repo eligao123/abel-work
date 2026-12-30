@@ -100,13 +100,8 @@ internal class MarsGraphicCodeBlockView(
         }
         header.addView(label, LayoutParams(0, -2, 1f))
         header.addView(toggle)
-        lateinit var copy: TextView
-        copy = action("复制代码") {
-            val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return@action
-            clipboard.setPrimaryClip(ClipData.newPlainText("Abel 代码", block.code))
-            copy.text = "已复制"
-            copy.postDelayed({ copy.text = "复制代码" }, 1_400L)
-        }
+        val copy = action("复制代码") {}
+        MarsCopyFeedback.bind(copy, "Abel 代码", { block.code }, palette, idleLabel = "复制代码", copiedLabel = "✓ 已复制")
         header.addView(copy)
         addView(header, LayoutParams(-1, -2))
         addView(graphicArea, LayoutParams(-1, dp(176)))

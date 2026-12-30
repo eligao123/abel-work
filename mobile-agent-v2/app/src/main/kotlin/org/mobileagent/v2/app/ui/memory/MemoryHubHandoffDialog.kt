@@ -74,7 +74,7 @@ internal class MemoryHubHandoffView(
             MemoryHubWidgets.dp(context, 4), MemoryHubWidgets.dp(context, 6),
         )
         addView(targetLabel, LayoutParams(-1, -2))
-        addView(MemoryHubWidgets.label(context, palette, "切换转嫁目标", 13f), LayoutParams(-1, -2))
+        addView(MemoryHubWidgets.label(context, palette, "切换导出目标", 13f), LayoutParams(-1, -2))
         addView(HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             addView(targetHost)
@@ -115,8 +115,8 @@ internal class MemoryHubHandoffView(
             state.blockedReason != null -> "预算上限 $budget 字 · 已拦截：${state.blockedReason}"
             else -> "预算上限 $budget 字 · 已脱敏 ${state.redactionCount} 处 · 只读预览"
         }
-        preview.text = state.blockedReason?.let { "无法生成转嫁文档：$it" }
-            ?: state.markdown.orEmpty().ifBlank { "暂无可转嫁的任务内容" }
+        preview.text = state.blockedReason?.let { "无法生成导出交接文档：$it" }
+            ?: state.markdown.orEmpty().ifBlank { "暂无可导出的内容" }
     }
 }
 
@@ -239,7 +239,7 @@ internal class MemoryHubImportView(
         }
         pasteHost.addView(rawInput, LayoutParams(-1, -2))
         pasteHost.addView(
-            MemoryHubWidgets.label(context, palette, "第一步：粘贴或读取剪贴板。预览阶段不会写入任何账本，也不会修改 SOUL.md。", 12f),
+            MemoryHubWidgets.label(context, palette, "第一步：粘贴或读取剪贴板。预览阶段不会写入任何账本，也不会修改个人偏好档案。", 12f),
             LayoutParams(-1, -2),
         )
         pasteHost.addView(pasteButtons, LayoutParams(-1, -2).apply { topMargin = MemoryHubWidgets.dp(context, 6) })
@@ -351,7 +351,7 @@ internal class MemoryHubImportView(
             lines += "  [$status] ${lesson.trigger}：${lesson.pitfall} → ${lesson.resolution}"
         }
         lines += if (diff.canApply) "归属校验通过，需要确认后才会记账。" else "归属校验未通过：请先选择已有任务，或确认新建任务 ID。"
-        lines += "声明：本次回流只更新任务账本与经验库，不会修改 SOUL.md。"
+        lines += "声明：本次回流只更新任务账本与经验库，不会修改个人偏好档案。"
         return lines.joinToString("\n")
     }
 }

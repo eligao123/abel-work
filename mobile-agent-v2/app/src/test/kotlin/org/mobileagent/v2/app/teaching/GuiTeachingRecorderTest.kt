@@ -111,6 +111,46 @@ class GuiTeachingRecorderTest {
         assertTrue(recorder.save(store) is GuiTeachingWrite.Rejected)
     }
 
+    @Test
+    fun `review and save keep the search control without saving input or echoed labels`() = withStore { store ->
+        val app = frame.copy(appPackage = "com.sankuai.meituan")
+        val goal = "在美团搜索咖啡"
+        assertNull(recorder.start(goal, goal))
+        recorder.observe(app, GuiTeachingInteraction(GuiTeachingAction.CLICK, 200, textLabel = "搜索框"))
+        recorder.observe(app, GuiTeachingInteraction(GuiTeachingAction.INPUT_SLOT, 500,
+            textLabel = "private query", bounds = GuiTeachingBounds.TOP))
+        recorder.observe(app, GuiTeachingInteraction(GuiTeachingAction.CLICK, 850, textLabel = "private query"))
+        recorder.observe(app, GuiTeachingInteraction(GuiTeachingAction.CLICK, 1_200, textLabel = "搜索",
+            control = GuiTeachingControl.fromButton("搜索", null)))
+        assertTrue(recorder.finish())
+        assertNull(recorder.status().reviewHint)
+        assertEquals(listOf("点击「搜索框」", "输入文本（按任务填入）", "点击「搜索」"),
+            recorder.recentStepSummaries(GuiTeachingSafety.MAX_STEPS))
+        assertTrue(recorder.save(store) is GuiTeachingWrite.Accepted)
+        val steps = store.list().single().draft.steps
+        assertNull(steps.last().normalizedTextPattern)
+        assertEquals(GuiTeachingControl.SEARCH_BUTTON, steps.last().control)
+        val field = store.recall(app.appPackage, goal).field
+        assertTrue("\"control\":\"SEARCH_BUTTON\"" in field)
+        assertFalse("private query" in field)
+    }
+
+    @Test
+    fun `search review identifies the missing input or submit`() {
+        val app = frame.copy(appPackage = "com.sankuai.meituan")
+        val goal = "在美团搜索咖啡"
+        assertNull(recorder.start(goal, goal))
+        recorder.observe(app, GuiTeachingInteraction(GuiTeachingAction.CLICK, 200, textLabel = "搜索框"))
+        assertTrue(recorder.finish())
+        assertTrue(recorder.status().reviewHint.orEmpty().contains("没录到输入"))
+        recorder.abort()
+        assertNull(recorder.start(goal, goal))
+        recorder.observe(app, GuiTeachingInteraction(GuiTeachingAction.INPUT_SLOT, 250, bounds = GuiTeachingBounds.TOP))
+        assertTrue(recorder.finish())
+        assertTrue(recorder.status().reviewHint.orEmpty().contains("点击「搜索」"))
+        assertNull(GuiTeachingControl.fromButton("搜索结果", "搜索咖啡"))
+    }
+
     private fun start() = assertNull(recorder.start("打开收藏", "打开收藏"))
 
     private fun interaction(action: GuiTeachingAction, time: Long, id: String = "favorites") =

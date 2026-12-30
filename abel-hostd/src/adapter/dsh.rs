@@ -1,5 +1,6 @@
 //! DSH backend stub. DSH execution is deliberately unsupported in M2-B and
-//! fails closed with `AdapterError::UnsupportedBackend("dsh")`.
+//! fails closed with the structured `AdapterError::UnsupportedBackend("dsh")`
+//! error (`ADAPTER_UNSUPPORTED_BACKEND`).
 
 use super::{
     AdapterError, AdapterEvent, AdapterLaunchRequest, AdapterLaunchSpec, BackendAdapter,
@@ -13,6 +14,11 @@ impl DshAdapter {
     pub fn new() -> Self {
         Self
     }
+
+    /// Single structured unsupported error shared by every DSH entry point.
+    pub fn unsupported_error() -> AdapterError {
+        AdapterError::UnsupportedBackend("dsh")
+    }
 }
 
 impl BackendAdapter for DshAdapter {
@@ -24,15 +30,16 @@ impl BackendAdapter for DshAdapter {
         &self,
         _request: &AdapterLaunchRequest,
     ) -> Result<AdapterLaunchSpec, AdapterError> {
-        Err(AdapterError::UnsupportedBackend("dsh"))
+        Err(Self::unsupported_error())
     }
 
     fn parse_event_line(&self, line: &str) -> AdapterEvent {
         if line.trim().is_empty() {
             AdapterEvent::RawIgnored
         } else {
+            let error = Self::unsupported_error();
             AdapterEvent::Error {
-                message: "dsh backend unsupported".to_string(),
+                message: format!("{}: {error}", error.code()),
             }
         }
     }

@@ -6,6 +6,7 @@ import org.mobileagent.v2.app.chat.tool.ChatToolExecutionResult
 import org.mobileagent.v2.app.chat.tool.ChatToolExecutor
 import org.mobileagent.v2.app.chat.tool.ChatToolRegistry
 import org.mobileagent.v2.app.chat.tool.ChatToolSpec
+import org.mobileagent.v2.app.chat.tool.DeferredToolSummary
 import org.mobileagent.v2.app.variant.MarsSeedVariants
 import org.mobileagent.v2.app.variant.MarsVariantManifest
 import org.mobileagent.v2.app.variant.MarsVariantOrchestrator
@@ -28,6 +29,24 @@ internal object ProgressiveSkillTools {
     const val DEFAULT_DISCOVER_LIMIT = 4
     const val MAX_DISCOVER_LIMIT = 6
     const val MAX_STAGE2_MEMORY_CHARS = 600
+    const val MAX_EXPANDED_QUERY_CHARS = 480
+    /**
+     * Natural-language video / storyboard recall keywords (Chinese + English). Non-video queries
+     * such as "帮我订机票" must never hit any of these (no-regression boundary).
+     */
+    val VIDEO_RECALL_KEYWORDS: List<String> = listOf(
+        "视频", "短片", "短视频", "生成视频", "生成短片", "做视频", "做短片", "分镜", "剪辑", "混剪",
+        "素材", "mp4", "video", "storyboard", "reel", "video_studio", "asset",
+        "vlog", "口播", "片头", "转成视频", "做成动态", "电影感", "大片", "特效", "漏光", "光影",
+        "改第", "改某幕", "改这一幕", "换画幅", "横转竖", "竖转横", "转横屏", "转竖屏", "重剪",
+        "局部改稿", "改分镜", "配音",
+    )
+    /** Synthetic summary attached on video recall so the model can discover single-slide edits. */
+    val VIDEO_EDIT_SLIDE_SUMMARY = DeferredToolSummary(
+        name = VariantToolPolicy.TOOL_VIDEO_STUDIO_EDIT_SLIDE,
+        description = "局部修改视频分镜指定一幕的标题、正文、要点、口播、转场或时长，可换主题或一键切换横竖方画幅；其余镜头原样复用，不重复生成不重复扣费。",
+        requiredParameters = listOf("video_id", "slide_index"),
+    )
     val META_TOOL_NAMES: Set<String> = setOf(TOOL_ACTIVATE_SPECIALIST, TOOL_DISCOVER_TOOLS)
     val ACTIVATE_SPECIALIST_SPEC = ChatToolSpec(
         name = TOOL_ACTIVATE_SPECIALIST,
@@ -46,7 +65,7 @@ internal object ProgressiveSkillTools {
     )
     val DISCOVER_TOOLS_SPEC = ChatToolSpec(
         name = TOOL_DISCOVER_TOOLS,
-        description = "按关键词或别名检索当前通道允许的延迟只读工具，仅返回工具名、简短描述与必填参数名，可按需展开命中只读工具。",
+        description = "按关键词或别名检索当前通道允许的延迟工具：主动守望提醒/每日简报/盯网页、空间看板空间清单/卡片/比价卡、AI 全托管手机状态/托管队列/托管日报、电脑主机 Claude Code/Codex 写代码进度，以及读屏、比价、记忆、文档、语言笔记等；仅返回工具名、简短描述与必填参数名。",
         parametersSchema = mapOf(
             "type" to "object",
             "properties" to mapOf(
@@ -57,7 +76,7 @@ internal object ProgressiveSkillTools {
             "additionalProperties" to false,
         ),
         readOnly = true,
-        guidance = "不确定有哪些只读工具可用时调用 $TOOL_DISCOVER_TOOLS 获取精简摘要；远端受审命令等高风险工具不能通过它解锁，只能激活对应专精并走内核审批。",
+        guidance = "不确定有哪些延迟工具可用时调用 $TOOL_DISCOVER_TOOLS 获取精简摘要；命中后可展开只读工具与经本地安全门禁的模块工具，远端受审命令等高风险工具不能通过它解锁，只能激活对应专精并走内核审批。",
     )
     fun registerAll(
         registry: ChatToolRegistry,
@@ -212,17 +231,42 @@ internal object ProgressiveSkillTools {
         val flags = env.flags()
         val active = env.controller.currentSnapshot().active
         val live = liveTools(env)
-        val pool = live.intersect(env.registry.readOnlyAvailableToolNames())
+        val readOnlyPool = live.intersect(env.registry.readOnlyAvailableToolNames())
+        val v36Pool = live.intersect(VariantToolPolicy.V36_MODULE_TOOLS)
+        val videoPool = live.intersect(VariantToolPolicy.VIDEO_STUDIO_TOOLS)
+        val phonePool = live.intersect(VariantToolPolicy.PHONE_CAPABILITY_TOOLS)
+        val mediaPool = live.intersect(VariantToolPolicy.CHAT_MEDIA_SAFE_WRITE_TOOLS)
+        val pool = (readOnlyPool + v36Pool + videoPool + phonePool + mediaPool)
             .filterNot { it in META_TOOL_NAMES }
             .filter { tool ->
                 if (tool == VariantToolPolicy.TOOL_COMPARE_PRODUCT_PRICES && (!flags.priceComparisonEnabled || flags.elderCare)) return@filter false
                 if (flags.elderCare && isDeveloperOrientedTool(tool)) return@filter false
+                if (tool in VariantToolPolicy.V36_MODULE_TOOLS || tool in VariantToolPolicy.VIDEO_STUDIO_TOOLS ||
+                    tool in VariantToolPolicy.PHONE_CAPABILITY_TOOLS ||
+                    tool in VariantToolPolicy.CHAT_MEDIA_SAFE_WRITE_TOOLS
+                ) {
+                    return@filter !(flags.elderCare && (
+                        tool in VariantToolPolicy.VIDEO_STUDIO_SAFE_WRITE_TOOLS ||
+                            tool in VariantToolPolicy.CHAT_MEDIA_SAFE_WRITE_TOOLS
+                        ))
+                }
                 tool in VariantToolPolicy.AUTONOMOUS_MEMORY_TOOLS ||
                     VariantToolPolicy.filterForRiskCap(setOf(tool), active.maxRiskCap).isNotEmpty()
             }
             .toSet()
-        val summaries = env.registry.summarizeDeferredTools(pool, query, limit)
-        val unlocked = summaries.mapTo(linkedSetOf()) { it.name }.filterTo(linkedSetOf()) { it in pool }
+        val summaries = env.registry.summarizeDeferredTools(pool, expandQueryForModules(query), limit).toMutableList()
+        // Video recall attaches the single-slide editor even before it is registered as a live tool:
+        // only when the video pool is actually live and elder-care has not locked video writes.
+        val editSlide = VariantToolPolicy.TOOL_VIDEO_STUDIO_EDIT_SLIDE
+        val attachEditSlide = videoPool.isNotEmpty() && !flags.elderCare &&
+            hasAnyKeyword(query.lowercase(Locale.ROOT), VIDEO_RECALL_KEYWORDS) &&
+            summaries.none { it.name == editSlide }
+        if (attachEditSlide) {
+            summaries += VIDEO_EDIT_SLIDE_SUMMARY
+        }
+        val unlocked = summaries.mapTo(linkedSetOf()) { it.name }.filterTo(linkedSetOf()) {
+            it in pool || (attachEditSlide && it == editSlide)
+        }
         val matches = summaries.map { summary ->
             linkedMapOf("name" to summary.name, "description" to summary.description,
                 "required_parameters" to summary.requiredParameters)
@@ -245,12 +289,19 @@ internal object ProgressiveSkillTools {
             .filter { it in live && it !in META_TOOL_NAMES }
             .filter { tool ->
                 val isReadOnly = tool in readOnly || VariantToolPolicy.isReadOnlyTool(tool)
-                if (isReadOnly) {
-                    if (tool == VariantToolPolicy.TOOL_COMPARE_PRODUCT_PRICES && (!flags.priceComparisonEnabled || flags.elderCare)) return@filter false
-                    if (flags.elderCare && isDeveloperOrientedTool(tool)) return@filter false
-                    true
-                } else {
-                    !flags.elderCare && flags.developerToolsEnabled &&
+                val isV36SafeWrite = tool in VariantToolPolicy.V36_SAFE_WRITE_TOOLS ||
+                    tool in VariantToolPolicy.VIDEO_STUDIO_SAFE_WRITE_TOOLS ||
+                    tool in VariantToolPolicy.CHAT_MEDIA_SAFE_WRITE_TOOLS
+                val isPhoneSafeOpen = tool in VariantToolPolicy.PHONE_CAPABILITY_SAFE_OPEN_TOOLS
+                when {
+                    isReadOnly -> {
+                        if (tool == VariantToolPolicy.TOOL_COMPARE_PRODUCT_PRICES && (!flags.priceComparisonEnabled || flags.elderCare)) return@filter false
+                        if (flags.elderCare && isDeveloperOrientedTool(tool)) return@filter false
+                        true
+                    }
+                    isPhoneSafeOpen -> !env.emergencyStopBus.isKilled()
+                    isV36SafeWrite -> !flags.elderCare && !env.emergencyStopBus.isKilled()
+                    else -> !flags.elderCare && flags.developerToolsEnabled &&
                         tool in active.allowedTools && tool in activeRiskTools
                 }
             }
@@ -265,7 +316,104 @@ internal object ProgressiveSkillTools {
     private fun isDeveloperOrientedTool(tool: String): Boolean {
         val normalized = tool.lowercase(Locale.ROOT)
         return tool == VariantToolPolicy.TOOL_RUN_AUDITED_NODE_COMMAND ||
-            "node_command" in normalized || "terminal" in normalized || "workstation" in normalized
+            "node_command" in normalized || "terminal" in normalized || "workstation" in normalized ||
+            "host_agent" in normalized || "managed_phone" in normalized
+    }
+
+    /**
+     * Expands natural-language Chinese/English module keywords into canonical tool names and
+     * aliases so [ChatToolRegistry.summarizeDeferredTools] can surface the right v3.6 module tools
+     * even when the user query does not copy exact tool names.
+     */
+    private fun expandQueryForModules(query: String): String {
+        val lower = query.lowercase(Locale.ROOT)
+        val extras = linkedSetOf<String>()
+        if (hasAnyKeyword(lower, listOf("提醒", "守望", "简报", "盯网页", "网页变化", "watcher", "reminder", "brief", "proactive"))) {
+            extras += listOf(
+                VariantToolPolicy.TOOL_PROACTIVE_WATCHER_LIST, VariantToolPolicy.TOOL_PROACTIVE_WATCHER_CREATE,
+                "主动守望", "定时提醒", "每日简报", "网页变化",
+            )
+        }
+        if (hasAnyKeyword(lower, listOf("空间", "看板", "清单", "卡片", "待办", "里程碑", "比价卡", "checklist", "space board", "space_board", "card"))) {
+            extras += listOf(
+                VariantToolPolicy.TOOL_SPACE_BOARD_READ, VariantToolPolicy.TOOL_SPACE_BOARD_ADD_ITEM,
+                VariantToolPolicy.TOOL_SPACE_BOARD_ADD_CARD, "空间看板", "空间清单", "清单", "卡片",
+            )
+        }
+        if (hasAnyKeyword(lower, listOf("托管", "手机模式", "全托管", "托管队列", "托管日报", "托管状态", "managed phone", "managed_phone"))) {
+            extras += listOf(
+                VariantToolPolicy.TOOL_MANAGED_PHONE_STATUS, VariantToolPolicy.TOOL_MANAGED_PHONE_ENQUEUE_TASK,
+                "全托管手机", "托管队列", "托管状态", "托管日报",
+            )
+        }
+        if (hasAnyKeyword(lower, listOf("电脑", "主机", "写代码", "claude", "codex", "host agent", "host_agent", "外部 cli", "外部cli", "cli"))) {
+            extras += listOf(
+                VariantToolPolicy.TOOL_HOST_AGENT_LIST, VariantToolPolicy.TOOL_HOST_AGENT_STATUS,
+                VariantToolPolicy.TOOL_HOST_AGENT_PROPOSE_RUN, "电脑主机", "外部 CLI", "Claude Code", "Codex", "写代码", "进度",
+            )
+        }
+        if (hasAnyKeyword(lower, listOf("读屏", "屏幕"))) {
+            extras += listOf(VariantToolPolicy.TOOL_INSPECT_CURRENT_SCREEN, "读屏", "屏幕", "界面")
+        }
+        if (hasAnyKeyword(lower, listOf("比价", "查价"))) {
+            extras += listOf(VariantToolPolicy.TOOL_COMPARE_PRODUCT_PRICES, "比价", "价格")
+        }
+        if (hasAnyKeyword(
+                lower,
+                listOf(
+                    "生图", "画图", "画一张", "生成图片", "改图", "修图", "海报", "风格", "重绘",
+                    "换背景", "照片", "图片", "p图", "插画", "generate image", "edit photo", "image",
+                ),
+            )
+        ) {
+            extras += listOf(VariantToolPolicy.TOOL_GENERATE_IMAGE, "生图", "改图", "照片生成")
+        }
+        if (hasAnyKeyword(lower, VIDEO_RECALL_KEYWORDS)) {
+            if (hasAnyKeyword(lower, listOf("素材", "图片", "照片", "相册", "混剪", "asset"))) {
+                extras += VariantToolPolicy.TOOL_VIDEO_STUDIO_LIST_ASSETS
+            }
+            extras += listOf(
+                VariantToolPolicy.TOOL_VIDEO_STUDIO_DIRECTOR_GUIDE,
+                VariantToolPolicy.TOOL_VIDEO_STUDIO_PREVIEW_CHECK,
+                VariantToolPolicy.TOOL_VIDEO_STUDIO_RENDER,
+                VariantToolPolicy.TOOL_VIDEO_STUDIO_EDIT_SLIDE,
+                VariantToolPolicy.TOOL_VIDEO_STUDIO_LIST,
+                "视频", "短视频", "分镜", "MP4", "改某幕", "换画幅", "局部改稿",
+            )
+            if (hasAnyKeyword(lower, listOf("状态", "进度", "详情", "status"))) {
+                extras += VariantToolPolicy.TOOL_VIDEO_STUDIO_STATUS
+            }
+        }
+        if (hasAnyKeyword(
+                lower,
+                listOf(
+                    "手机功能", "系统设置", "设置在哪", "在哪开", "打开设置", "wifi", "wi-fi", "蓝牙", "nfc",
+                    "门禁卡", "热点", "投屏", "省电", "电池", "存储", "清理", "权限", "悬浮窗", "无障碍",
+                    "字体", "字太小", "护眼", "音量", "铃声", "指纹", "输入法", "闹钟", "录音", "相机",
+                    "settings", "capability", "bluetooth", "storage", "battery", "display", "camera", "alarm",
+                ),
+            )
+        ) {
+            extras += listOf(
+                VariantToolPolicy.TOOL_PHONE_CAPABILITY_DISCOVER,
+                VariantToolPolicy.TOOL_PHONE_CAPABILITY_OPEN,
+                "系统设置", "原生工具", "设置页", "手机功能",
+            )
+        }
+        if (extras.isEmpty()) return query
+        return (query + " " + extras.joinToString(" ")).take(MAX_EXPANDED_QUERY_CHARS)
+    }
+
+    private fun hasAnyKeyword(lowerQuery: String, keywords: List<String>): Boolean = keywords.any { keyword ->
+        val lowerKeyword = keyword.lowercase(Locale.ROOT)
+        val ascii = lowerKeyword.all { it.code < 128 }
+        if (ascii && lowerKeyword.length <= 4) {
+            // Short ASCII tokens (e.g. "cli") must match on word-ish boundaries, not substrings like "click".
+            val pattern = "(^|[^a-z0-9_])" + Regex.escape(lowerKeyword) + "([^a-z0-9_]|$)"
+            Regex(pattern).containsMatchIn(lowerQuery)
+        } else {
+            lowerQuery.contains(lowerKeyword)
+        }
     }
     private fun sanitizeMemory(raw: String?, namespace: String): String {
         if (raw.isNullOrBlank()) return ""

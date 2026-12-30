@@ -384,9 +384,13 @@ internal class AbelTunnelClient(
         // MCP has no host preview-token endpoint in H5b: phone-side L2 human approval is
         // enforced by HostMcpToolCatalogAdapter, while the host still requires paired peer +
         // effect_tier=gated + strict server/tool allowlists for mcp.call_tool.
+        // agent.run / agent.cancel follow abel-hostd/src/rpc.rs: no host preview_token is issued;
+        // paired peer + effect_tier=gated + explicit phone confirmation dialog gate them.
         if (request.effectTier == EffectTier.GATED &&
             request.previewToken.isNullOrBlank() &&
             request.toolId != AbelTunnelProtocol.TOOL_MCP_CALL_TOOL &&
+            request.toolId != AbelTunnelProtocol.TOOL_AGENT_RUN &&
+            request.toolId != AbelTunnelProtocol.TOOL_AGENT_CANCEL &&
             request.toolId !in SIGNATURE_AUTHORIZED_GATED_TOOLS
         ) {
             return AbelTunnelErrors.PREVIEW_TOKEN_REQUIRED

@@ -1,5 +1,6 @@
 package org.mobileagent.v2.app
 
+import org.mobileagent.v2.app.managed.ManagedPhoneUiController
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
 import org.mobileagent.v2.app.ui.widget.MarsDrawables
 import android.Manifest
@@ -58,6 +59,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import org.mobileagent.v2.app.chat.ChatMessage
+import org.mobileagent.v2.app.chat.ChatMessageKind
+import org.mobileagent.v2.app.chat.ChatRole
 import org.mobileagent.v2.app.chat.ChatAttachment
 import org.mobileagent.v2.app.chat.ChatAttachmentPicker
 import org.mobileagent.v2.app.chat.ChatSearchHit
@@ -89,12 +92,21 @@ import org.mobileagent.v2.app.terminal.WorkstationController
 import org.mobileagent.v2.app.terminal.WorkstationNotificationGuard
 import org.mobileagent.v2.app.terminal.WorkstationNotificationPublisher
 import org.mobileagent.v2.app.terminal.WorkstationPanelView
+import org.mobileagent.v2.app.remote.tunnel.AbelChatHostAgentCardHost
+import org.mobileagent.v2.app.remote.tunnel.AbelChatHostAgentCardState
+import org.mobileagent.v2.app.remote.tunnel.AbelHostAgentBackend
+import org.mobileagent.v2.app.remote.tunnel.AbelHostAgentRunSnapshot
+import org.mobileagent.v2.app.remote.tunnel.validateAgentPrompt
+import org.mobileagent.v2.app.remote.tunnel.AbelChatHostAgentCardView
+import org.mobileagent.v2.app.remote.tunnel.AbelChatHostAgentCopy
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobCardHost
+import org.mobileagent.v2.app.remote.tunnel.AbelHostAgentProposal
 import org.mobileagent.v2.app.remote.tunnel.AbelHostCapabilityBridge
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobCardView
 import org.mobileagent.v2.app.remote.tunnel.AbelHostPlanCardHost
 import org.mobileagent.v2.app.remote.tunnel.AbelHostPlanCardView
 import org.mobileagent.v2.app.remote.tunnel.FrozenPlanArtifact
+import org.mobileagent.v2.app.remote.tunnel.HostAgentCardStatus
 import org.mobileagent.v2.app.remote.tunnel.HostPlanProgressUiState
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobCardCopy
 import org.mobileagent.v2.app.remote.tunnel.AbelChatHostJobNotice
@@ -228,7 +240,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var accessibilityRecoveryMessage: TextView
     private lateinit var accessibilityRecoveryActionButton: TextView
     private lateinit var accessibilityRecoveryDismissButton: TextView
-    private var accessibilityRecoveryDismissedForSession = false
+    private var lastAccessibilityState: AccessibilityHealthChecker.State? = null
+    private var accessibilityRecoveryDismissed = false
     private var elderUi = false
     private var careConversationVisible = false
     private lateinit var careHome: ElderCareHomeView
@@ -238,6 +251,22 @@ class MainActivity : ComponentActivity() {
         mainHandler.post {
             refreshAccessibilityRecovery(connectionChanged = true)
             if (::settingsPanel.isInitialized) settingsPanel.refreshHealth()
+        }
+    }
+    private val accessibilityBindingListener: () -> Unit = {
+        mainHandler.post {
+            if (!resumed || isDestroyed) return@post
+            refreshAccessibilityRecovery(connectionChanged = true)
+            if (::settingsPanel.isInitialized && settingsPanel.isVisible()) {
+                settingsPanel.refreshAccessibilitySummary()
+            }
+        }
+    }
+    private val accessibilitySettingsObserver = object : android.database.ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) {
+            if (!resumed || isDestroyed) return
+            refreshAccessibilityRecovery()
+            if (::settingsPanel.isInitialized && settingsPanel.isVisible()) settingsPanel.refreshAccessibilitySummary()
         }
     }
     private val emergencyStopBus = EmergencyStopBus.GLOBAL
@@ -266,6 +295,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 if (::composerView.isInitialized) composerView.dispatch(ComposerEvent.EmergencyStop)
+                showKilledReceiptToast(applicationContext)
                 Mode1InterventionNotifier.cancel(this)
                 if (mode1RunController.taskScreenOn) mode1RunController.setTaskScreenOn(false)
             } else {
@@ -377,6 +407,16 @@ class MainActivity : ComponentActivity() {
             },
         )
     }
+    private var pendingNeuralTtsModelId: String? = null
+    private val openNeuralTtsZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val selected = uri ?: return@registerForActivityResult
+        val modelId = pendingNeuralTtsModelId ?: return@registerForActivityResult
+        if (::settingsPanel.isInitialized) {
+            settingsPanel.importNeuralTtsZip(modelId) {
+                contentResolver.openInputStream(selected)
+            }
+        }
+    }
     private val openBootstrapZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val selected = uri ?: return@registerForActivityResult
         if (runtime.elderCare) return@registerForActivityResult
@@ -385,11 +425,65 @@ class MainActivity : ComponentActivity() {
                 ?: throw TerminalGatewayException(TerminalErrorCode.IO_FAILED, "所选引导包文档流不可读")
         }
     }
+    private var pendingCameraFile: File? = null
+    private var pendingCameraUri: Uri? = null
+    private val requestChatCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            launchChatCamera()
+        } else {
+            Toast.makeText(this, "需要相机权限才能拍照发送给 Abel。", Toast.LENGTH_SHORT).show()
+        }
+    }
+    private val takeChatPhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        val file = pendingCameraFile
+        val uri = pendingCameraUri
+        pendingCameraFile = null
+        pendingCameraUri = null
+        if (saved && uri != null && file != null && file.isFile && file.length() > 0L) {
+            loadChatAttachment(ChatAttachmentPicker.CAMERA, uri, cleanupFile = file)
+        } else {
+            runCatching { file?.delete() }
+        }
+    }
     private val openChatImage = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) loadChatAttachment(ChatAttachmentPicker.IMAGE, result.data?.data)
     }
     private val openChatFile = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) loadChatAttachment(ChatAttachmentPicker.FILE, result.data?.data)
+    }
+    private val openVideoAssets = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val uris = buildList {
+            data.clipData?.let { clip -> for (i in 0 until clip.itemCount) add(clip.getItemAt(i).uri) }
+            data.data?.let(::add)
+        }.distinct().take(12)
+        if (uris.isEmpty()) return@registerForActivityResult
+        runtime.runIo {
+            val outDir = org.mobileagent.v2.app.video.VideoGalleryExporter.managedOutputDir(this)
+            val repo = runtime.memoryRuntime.videoAssetRepository.apply {
+                configureAssetsDir(org.mobileagent.v2.app.video.VideoAssetRepository.managedAssetsDir(outDir))
+            }
+            var importedImages = 0
+            var importedVideos = 0
+            for (uri in uris) {
+                val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
+                if (mime.startsWith("video/")) {
+                    if (repo.importVideoUri(this, uri) != null) importedVideos++
+                } else {
+                    if (repo.importImageUri(this, uri) != null) importedImages++
+                }
+            }
+            val message = when {
+                importedVideos > 0 && importedImages > 0 ->
+                    "已导入 $importedImages 张照片、$importedVideos 段短视频（已自动清除定位与设备信息）"
+                importedVideos > 0 ->
+                    "已导入 $importedVideos 段短视频（已自动清除定位与设备信息）"
+                else ->
+                    "已导入 $importedImages 张图片素材（已自动清除定位与设备信息）"
+            }
+            mainHandler.post { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+        }
     }
     private val openKnowledgeBaseFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val selected = uri ?: return@registerForActivityResult
@@ -437,6 +531,7 @@ class MainActivity : ComponentActivity() {
     private var voiceReturnActionLabel: TextView? = null
     private lateinit var abelHostJobCapsuleView: AbelHostJobCapsuleView
     private lateinit var abelChatHostJobCardView: AbelChatHostJobCardView
+    private lateinit var abelChatHostAgentCardView: AbelChatHostAgentCardView
     private lateinit var abelHostPlanCardView: AbelHostPlanCardView
     private var abelWorkTunnelController: AbelWorkTunnelController? = null
     private var activeAbelWorkTunnelDialog: AbelWorkTunnelDialog? = null
@@ -451,6 +546,8 @@ class MainActivity : ComponentActivity() {
         activeAbelWorkTunnelDialog?.onQrScanResult(rawTicket)
     }
     private var abelChatHostJobCard: HostJobApprovalCardState? = null
+    private var abelChatHostAgentCard: AbelChatHostAgentCardState? = null
+    private var abelHostAgentPollRunnable: Runnable? = null
     private var abelChatJobNotice: AbelChatHostJobNotice? = null
     private var abelChatJobBusy: Boolean = false
     private var lastShownAbelHostJobError: String? = null
@@ -469,6 +566,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var workstationController: WorkstationController
     private var workstationUiToken: Long = 0L
     private lateinit var runtime: TaskRuntime
+    private var managedPhoneUi: ManagedPhoneUiController? = null
     private var horizonTactileAudioEngine: org.mobileagent.v2.app.ui.widget.HorizonTactileAudioEngine? = null
     private val mode1 get() = runtime.mode1
     private lateinit var taskPanels: TaskPanels
@@ -481,6 +579,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var subPageTitle: TextView
     private lateinit var backToTimelineBtn: TextView
     private var modelConfigured = false
+    private var readinessCard: org.mobileagent.v2.app.ui.widget.MarsReadinessCardView? = null
     private var control = MarsControlConfig()
     private lateinit var mainDialogHost: MainDialogHost
     internal lateinit var chatSessionUiController: ChatSessionUiController
@@ -493,6 +592,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var variantSessionController: VariantSessionController
     private var removeVariantListener: (() -> Unit)? = null
     private var activeVariantSheet: MarsVariantControlSheetView? = null
+    private var sideQuestionCapsule: TextView? = null
+    private var activeSideConversationDialog: AlertDialog? = null
+    private var activeSideConversationView: org.mobileagent.v2.app.ui.widget.SideConversationSheetView? = null
+    private var sideConversationController: org.mobileagent.v2.app.chat.SideConversationController? = null
+    private var pendingMainFollowUpPrompt: String? = null
     private var plusPanelOverlay: View? = null
     private var plusPanelCard: HorizonPlusPanel? = null
     private var plusPanelAnchorListener: View.OnLayoutChangeListener? = null
@@ -964,6 +1068,113 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    private val abelChatHostAgentCardHost = object : AbelChatHostAgentCardHost {
+        override fun onConfirmAgentProposal(proposal: AbelHostAgentProposal) {
+            if (isDestroyed || isFinishing || elderUi) return
+            val current = abelChatHostAgentCard ?: return
+            if (current.proposal.proposalId != proposal.proposalId || current.status != HostAgentCardStatus.PROPOSED) return
+            if (EmergencyStopBus.GLOBAL.isKilled()) {
+                stopAbelHostAgentPolling()
+                abelChatHostAgentCard = current.markFailed(AbelChatHostAgentCopy.ESTOP_BLOCKED_HINT)
+                syncAbelChatHostAgentCard()
+                return
+            }
+            val controller = ensureAbelWorkTunnelController()
+            abelChatHostAgentCard = current.markStarting()
+            syncAbelChatHostAgentCard()
+            controller.startHostAgentRun(proposal.toRunRequest(), expectedHostNodeId = proposal.hostNodeId) { result ->
+                mainHandler.post {
+                    if (isDestroyed || isFinishing) return@post
+                    val latest = abelChatHostAgentCard ?: return@post
+                    if (latest.proposal.proposalId != proposal.proposalId) return@post
+                    result.onSuccess { snapshot ->
+                        applyAbelHostAgentSnapshot(latest, snapshot)
+                    }.onFailure { err ->
+                        stopAbelHostAgentPolling()
+                        abelChatHostAgentCard = latest.markFailed(
+                            err.message ?: AbelChatHostAgentCopy.GENERIC_FAILED_HINT,
+                        )
+                    }
+                    syncAbelChatHostAgentCard()
+                }
+            }
+        }
+
+        override fun onCancelAgentProposal(proposalId: String) {
+            if (abelChatHostAgentCard?.proposal?.proposalId != proposalId) return
+            stopAbelHostAgentPolling()
+            abelChatHostAgentCard = null
+            syncAbelChatHostAgentCard()
+        }
+
+        override fun onRefreshAgentRun(runId: String) {
+            if (isDestroyed || isFinishing || elderUi) return
+            val current = abelChatHostAgentCard ?: return
+            if (current.runId != runId) return
+            abelChatHostAgentCard = current.withBusy(true)
+            syncAbelChatHostAgentCard()
+            ensureAbelWorkTunnelController().fetchHostAgentStatus(runId, current.proposal.hostNodeId) { result ->
+                mainHandler.post {
+                    if (isDestroyed || isFinishing) return@post
+                    val latest = abelChatHostAgentCard ?: return@post
+                    if (latest.runId != runId) return@post
+                    result.onSuccess { snapshot ->
+                        applyAbelHostAgentSnapshot(latest, snapshot)
+                    }.onFailure { err ->
+                        abelChatHostAgentCard = latest.withBusy(false).copy(
+                            errorMessage = err.message?.takeIf { it.isNotBlank() } ?: AbelChatHostAgentCopy.GENERIC_FAILED_HINT,
+                        )
+                    }
+                    syncAbelChatHostAgentCard()
+                }
+            }
+        }
+
+        override fun onCancelAgentRun(runId: String) {
+            if (isDestroyed || isFinishing || elderUi) return
+            val current = abelChatHostAgentCard ?: return
+            if (current.runId != runId) return
+            stopAbelHostAgentPolling()
+            abelChatHostAgentCard = current.withBusy(true)
+            syncAbelChatHostAgentCard()
+            ensureAbelWorkTunnelController().cancelHostAgentRun(runId, current.proposal.hostNodeId) { result ->
+                mainHandler.post {
+                    if (isDestroyed || isFinishing) return@post
+                    val latest = abelChatHostAgentCard ?: return@post
+                    if (latest.runId != runId) return@post
+                    result.onSuccess { snapshot ->
+                        applyAbelHostAgentSnapshot(latest, snapshot)
+                    }.onFailure { err ->
+                        abelChatHostAgentCard = latest.withBusy(false).copy(
+                            errorMessage = err.message?.takeIf { it.isNotBlank() } ?: AbelChatHostAgentCopy.GENERIC_FAILED_HINT,
+                        )
+                        if (!latest.isTerminal) scheduleAbelHostAgentPoll(runId)
+                    }
+                    syncAbelChatHostAgentCard()
+                }
+            }
+        }
+
+        override fun onSummarizeAgentRun(state: AbelChatHostAgentCardState) {
+            val snapshot = state.snapshot ?: return
+            val prompt = AbelChatHostAgentCopy.summaryPrompt(state.proposal, snapshot)
+            val sent = sendAbelHostJobSummaryToChat(prompt)
+            if (!sent) {
+                Toast.makeText(this@MainActivity, AbelChatHostJobCardCopy.SUMMARY_SEND_FAILED_MESSAGE, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        override fun onOpenWorkTunnelForAgent(state: AbelChatHostAgentCardState) {
+            openAbelWorkTunnelDialog(initialAgentState = state)
+        }
+
+        override fun onDismissAgentCard(proposalId: String) {
+            if (abelChatHostAgentCard?.proposal?.proposalId != proposalId) return
+            stopAbelHostAgentPolling()
+            abelChatHostAgentCard = null
+            syncAbelChatHostAgentCard()
+        }
+    }
     @Volatile private var resumed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1062,6 +1273,7 @@ class MainActivity : ComponentActivity() {
             this, runtime, mainHandler, retryHandoffsProvider = { retryHandoffs }, host = chatComposerHost,
             hasPairedHostProvider = { abelWorkTunnelController?.hasPairedHostForPlanning() == true },
             onHostPlanRequested = { goal -> ensureAbelWorkTunnelController().startHostPlan(goal) },
+            onAbelCodingRequested = ::prepareAbelCodingTask,
         )
         workspacePanel = WorkspacePanelSection(this, themeController, runtime::runIo)
         settingsPanel = SettingsPanelSection(
@@ -1100,6 +1312,30 @@ class MainActivity : ComponentActivity() {
             abelWorkTunnelControllerProvider = { ensureAbelWorkTunnelController() },
             onOpenAbelWorkTunnelDialog = ::openAbelWorkTunnelDialog,
             onImportLocalGguf = { openLocalGgufFile.launch(arrayOf("application/octet-stream", "*/*")) },
+            onPickNeuralTtsZip = { modelId ->
+                pendingNeuralTtsModelId = modelId
+                openNeuralTtsZip.launch(
+                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"),
+                )
+            },
+            openManagedPhoneDialog = { managedPhoneUi?.openDialog() },
+            onImportVideoAssets = {
+                openVideoAssets.launch(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    },
+                )
+            },
+            onCreateVideoFromPrompt = { prompt ->
+                showPage(MainTab.CHAT.index)
+                val request = "帮我制作短视频：$prompt"
+                if (!submitComposerText(request, duringLiveCall = false, attachment = null)) {
+                    prefillComposerDraft(request)
+                }
+            },
         )
         taskPanels = TaskPanels(
             activity = this,
@@ -1198,6 +1434,7 @@ class MainActivity : ComponentActivity() {
             onAllTools = ::showAllTools,
             onHomeChanged = { home ->
                 horizonHomeVisible = home
+                refreshReadinessCard()
                 if (::mainColumn.isInitialized && mainColumn.isLaidOut && mainColumn.motionEnabled()) {
                     val easing = MarsEasing.EMPHASIZED_DECELERATE
                     val transition = TransitionSet()
@@ -1229,6 +1466,16 @@ class MainActivity : ComponentActivity() {
                 insertToolDraft(prompt)
             },
             onRefillUserPrompt = { prompt -> composerView.prefillDraft(prompt, requestFocus = true) },
+            onFollowUpSuggestionClicked = { suggestion ->
+                if (org.mobileagent.v2.app.chat.FollowUpSuggestionGenerator.isActionSuggestion(suggestion) || !canSubmitConversation()) {
+                    composerView.prefillDraft(suggestion, requestFocus = true)
+                } else {
+                    chatComposerController.submitComposerText(suggestion, duringLiveCall = false, attachment = null, manualComposer = true)
+                }
+            },
+            onAcceptWellnessProposal = { msg, proposal ->
+                runtime.acceptWellnessProposal(msg.sessionId, msg.messageId, proposal)
+            },
             onTimelineTapDismissKeyboard = ::hideSoftKeyboard,
             onHapticCue = runtime::emitFeedbackCue,
             pinnedWorkstreamsProvider = { memoryHubUiController.pinnedWorkstreamsSnapshot },
@@ -1476,9 +1723,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        managedPhoneUi?.onUserTouch()
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true
+        Mode1AccessibilityService.addBindingListener(accessibilityBindingListener)
+        runCatching {
+            for (setting in listOf(Settings.Secure.ACCESSIBILITY_ENABLED, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)) {
+                contentResolver.registerContentObserver(Settings.Secure.getUriFor(setting), false, accessibilitySettingsObserver)
+            }
+        }.onFailure { MarsDiagLog.accessibilityLifecycleFailure("SETTINGS_OBSERVER", it.javaClass.simpleName) }
+        managedPhoneUi?.onResume()
         if (::rootFrame.isInitialized) rootFrame.requestApplyInsets()
         refreshAccessibilityRecovery()
         refreshTopBarStatus()
@@ -1486,6 +1745,18 @@ class MainActivity : ComponentActivity() {
             EmergencyStopForegroundService.ensureVisible(this)
         }
         mode1RunController.refreshTaskScreenOnFallback()
+        if (mode1.runningTask && !emergencyStopBus.isKilled()) {
+            val pendingIntervention = mode1.pendingIntervention?.takeIf { !it.decision.isDone }
+            val pendingLoop = mode1.pendingLoop?.takeIf { !it.decision.isDone }
+            if (pendingIntervention != null) {
+                if (!elderUi && ::pages.isInitialized && activeTab != MainTab.CHAT) {
+                    showPage(MainTab.CHAT.index)
+                }
+                mode1RunController.ensurePendingInterventionRendered()
+            } else if (pendingLoop != null) {
+                mode1RunController.renderLoopPause(pendingLoop)
+            }
+        }
         settingsPanel.refreshHealth()
         settingsPanel.refreshEmergencyStatus()
         applyControlPreferences(MarsControlPrefsStore.load(this))
@@ -1512,11 +1783,17 @@ class MainActivity : ComponentActivity() {
             }
             syncAbelChatHostJobCard()
         }
+        val activeAgent = abelChatHostAgentCard
+        if (!elderUi && activeAgent?.status == HostAgentCardStatus.RUNNING) {
+            activeAgent.runId?.let(::scheduleAbelHostAgentPoll)
+        }
         maybeAutoStartCareVoice()
     }
 
     override fun onPause() {
         resumed = false
+        Mode1AccessibilityService.removeBindingListener(accessibilityBindingListener)
+        contentResolver.unregisterContentObserver(accessibilitySettingsObserver)
         if (::composerView.isInitialized && composerView.currentState.mode == ComposerMode.TYPING) {
             chatGoalDraft = composerDraft()
             runtime.chatGoalDraft = chatGoalDraft
@@ -1528,6 +1805,7 @@ class MainActivity : ComponentActivity() {
         }
         if (mode1.activity === this) runtime.stopChatReadAloud()
         if (!mode1.runningTask && !mode1.firstHopInFlight) mode1RunController.stopLocalRun()
+        managedPhoneUi?.onPause()
         super.onPause()
     }
 
@@ -1536,6 +1814,7 @@ class MainActivity : ComponentActivity() {
         careAutoListenSuppressedByUser = false
         abelWorkTunnelController?.hostJobCapsuleController?.onAppBackgrounded()
         if (::abelChatHostJobCardView.isInitialized) abelChatHostJobCardView.pauseCountdown()
+        stopAbelHostAgentPolling()
         super.onStop()
     }
 
@@ -1544,6 +1823,9 @@ class MainActivity : ComponentActivity() {
         horizonTactileAudioEngine?.release()
         horizonTactileAudioEngine = null
         careSafety.clear()
+        runCatching { pendingCameraFile?.delete() }
+        pendingCameraFile = null
+        pendingCameraUri = null
         clearThemeCrossfadeOverlay()
         removeVariantListener?.invoke()
         removeVariantListener = null
@@ -1551,9 +1833,12 @@ class MainActivity : ComponentActivity() {
         if (::timelineSection.isInitialized) timelineSection.setPageVisible(false)
         if (::mainDialogHost.isInitialized) mainDialogHost.dismissAll()
         if (::abelChatHostJobCardView.isInitialized) abelChatHostJobCardView.release()
+        if (::abelChatHostAgentCardView.isInitialized) abelChatHostAgentCardView.release()
         if (::abelHostPlanCardView.isInitialized) abelHostPlanCardView.release()
         if (::abelHostJobCapsuleView.isInitialized) abelHostJobCapsuleView.release()
+        stopAbelHostAgentPolling()
         abelChatHostJobCard = null
+        abelChatHostAgentCard = null
         abelChatJobNotice = null
         abelChatJobBusy = false
         activeAbelWorkTunnelDialog?.dismiss()
@@ -1615,6 +1900,7 @@ class MainActivity : ComponentActivity() {
             workstationUiToken = 0L
         }
         sandboxSection.cancelScan()
+        managedPhoneUi?.close()
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -1631,7 +1917,7 @@ class MainActivity : ComponentActivity() {
         if (interventionRoute.openChatTab && ::pages.isInitialized) {
             showPage(MainTab.CHAT.index)
             Mode1InterventionNotifier.cancel(this)
-            mode1.pendingIntervention?.let(mode1RunController::renderIntervention)
+            mode1RunController.ensurePendingInterventionRendered()
         }
         if (intent.getBooleanExtra(EXTRA_TOGGLE_VOICE, false)) {
             showPage(MainTab.CHAT.index)
@@ -1884,6 +2170,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         mainColumn.addView(topBarView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        managedPhoneUi = ManagedPhoneUiController.attach(this, mainColumn, topBarView, runtime, mainHandler, paletteProvider = { themeController.palette(resources.configuration) })
         if (!elderUi) {
             abelHostJobCapsuleView = AbelHostJobCapsuleView(
                 context = this,
@@ -1943,17 +2230,25 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             minimumHeight = maxOf(dp(MarsDimens.MIN_TOUCH_TARGET_DP), dp(MarsWorkbenchLayout.touchHeightDp(elderUi)))
-            setPaddingRelative(dp(12), dp(2), dp(2), dp(2))
+            setPaddingRelative(
+                dp(12),
+                dp(AccessibilityRecoveryBarState.ELDER_BANNER_VERTICAL_PADDING_DP),
+                dp(2),
+                dp(AccessibilityRecoveryBarState.ELDER_BANNER_VERTICAL_PADDING_DP),
+            )
             visibility = View.GONE
         }
         accessibilityRecoveryMessage = TextView(this).apply {
             textSize = if (elderUi) 18f else MarsType.TABLE_SP
             gravity = Gravity.CENTER_VERTICAL
-            maxLines = 2
+            maxLines = if (elderUi) 3 else 2
             minHeight = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(0f, 1.12f)
-            setPaddingRelative(0, dp(2), dp(4), dp(2))
+            setLineSpacing(
+                if (elderUi) dp(AccessibilityRecoveryBarState.ELDER_BANNER_LINE_SPACING_EXTRA_DP).toFloat() else 0f,
+                1.12f,
+            )
+            setPaddingRelative(0, dp(4), dp(4), dp(4))
             setOnClickListener { openAccessibilityRecoveryAction() }
         }
         accessibilityRecoveryActionButton = TextView(this).apply {
@@ -1974,8 +2269,9 @@ class MainActivity : ComponentActivity() {
             minWidth = dp(MarsDimens.MIN_TOUCH_TARGET_DP)
             contentDescription = "关闭本次无障碍提示"
             setOnClickListener {
-                accessibilityRecoveryDismissedForSession = true
+                accessibilityRecoveryDismissed = true
                 accessibilityRecoveryBar.visibility = View.GONE
+                refreshReadinessCard()
             }
         }
         accessibilityRecoveryBar.addView(
@@ -1995,6 +2291,35 @@ class MainActivity : ComponentActivity() {
             leftMargin = dp(12)
             rightMargin = dp(12)
             bottomMargin = dp(AccessibilityRecoveryBarState.COMPACT_BANNER_BOTTOM_MARGIN_DP)
+        })
+        readinessCard = org.mobileagent.v2.app.ui.widget.MarsReadinessCardView(this).also { card ->
+            card.onOpenModelSettings = { showPage(MainTab.SETTINGS.index); settingsPanel.openModelSetup() }
+            card.onOpenAccessibilitySettings = { settingsPanel.openCareSettingsPage(AccessibilityKeepAliveGuide.Page.ACCESSIBILITY) }
+            mainColumn.addView(card, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(8) })
+        }
+        val sidePalette = themeController.palette(resources.configuration)
+        sideQuestionCapsule = TextView(this).apply {
+            text = "顺便问"
+            textSize = MarsType.CAPTION_SP
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            minWidth = dp(48)
+            setPadding(dp(14), 0, dp(14), 0)
+            visibility = View.GONE
+            setTextColor(sidePalette.inkPrimary)
+            background = MarsDrawables.matteCapsule(this@MainActivity, sidePalette.bgSurfaceAlt, sidePalette.borderSubtle)
+            setOnClickListener {
+                if (hasRunningMainTask() && !elderUi && !EmergencyStopBus.GLOBAL.isKilled()) {
+                    openSideConversationPanel()
+                } else {
+                    refreshSideQuestionCapsule()
+                }
+            }
+        }
+        mainColumn.addView(sideQuestionCapsule, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(12)
+            rightMargin = dp(12)
+            bottomMargin = dp(8)
         })
 
         // Compact return strip shown only when viewing a secondary drawer tool page
@@ -2114,6 +2439,19 @@ class MainActivity : ComponentActivity() {
                     bottomMargin = dp(6)
                 },
             )
+            abelChatHostAgentCardView = AbelChatHostAgentCardView(
+                context = this,
+                palette = themeController.palette(resources.configuration),
+                host = abelChatHostAgentCardHost,
+            )
+            mainColumn.addView(
+                abelChatHostAgentCardView,
+                LinearLayout.LayoutParams(-1, -2).apply {
+                    marginStart = dp(MarsDimens.SCREEN_GUTTER_DP)
+                    marginEnd = dp(MarsDimens.SCREEN_GUTTER_DP)
+                    bottomMargin = dp(6)
+                },
+            )
             abelHostPlanCardView = AbelHostPlanCardView(
                 context = this,
                 palette = themeController.palette(resources.configuration),
@@ -2153,7 +2491,13 @@ class MainActivity : ComponentActivity() {
                 runtime.pendingChatAttachment = null
                 runtime.chatAttachmentDraft = it
             }
-            onSubmitText = { text, duringLiveCall, attachment ->
+            onSubmitText = sideSubmit@{ text, duringLiveCall, attachment ->
+                if (routeSideQuestionIfNeeded(text, duringLiveCall, attachment)) {
+                    chatGoalDraft = ""
+                    runtime.chatGoalDraft = ""
+                    hideSoftKeyboard()
+                    return@sideSubmit
+                }
                 val navigation = if (!duringLiveCall && attachment == null && !runtime.elderCare && activeTab == MainTab.CHAT)
                     HorizonTool.navigation(text) else null
                 val applyPlan = isPlanFirstEnabled && !duringLiveCall &&
@@ -2439,6 +2783,29 @@ class MainActivity : ComponentActivity() {
                 memoryHubUiController.openHandoffDialog()
             },
             onClose = { composerView.setPlusPanelOpen(false) },
+            onCamera = {
+                composerView.setPlusPanelOpen(false)
+                launchChatAttachment(ChatAttachmentPicker.CAMERA)
+            },
+            onPickImage = {
+                composerView.setPlusPanelOpen(false)
+                launchChatAttachment(ChatAttachmentPicker.IMAGE)
+            },
+            onPickFile = {
+                composerView.setPlusPanelOpen(false)
+                launchChatAttachment(ChatAttachmentPicker.FILE)
+            },
+            modelSummary = if (::settingsPanel.isInitialized) settingsPanel.currentChatModelSummary().first else "未配置模型 · 点此连接",
+            modelConfigured = ::settingsPanel.isInitialized && settingsPanel.currentChatModelSummary().second,
+            onSwitchModel = {
+                composerView.setPlusPanelOpen(false)
+                if (::settingsPanel.isInitialized) {
+                    settingsPanel.showQuickModelSwitcherDialog {
+                        showPage(MainTab.SETTINGS.index)
+                        settingsPanel.openModelSetup()
+                    }
+                }
+            },
         )
         val overlay = FrameLayout(this).apply {
             isClickable = true
@@ -2687,8 +3054,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         when (effective) {
-            MarsAutonomyLevel.SUPERVISED -> composerView.setAutonomyBadge(null)
-            MarsAutonomyLevel.AUTO -> composerView.setAutonomyBadge(effective.shortBadgeZh, warningTone = false)
+            MarsAutonomyLevel.SUPERVISED, MarsAutonomyLevel.AUTO -> composerView.setAutonomyBadge(null)
             MarsAutonomyLevel.FULL_ACCESS -> {
                 val mins = MarsAutonomyResolver.remainingMinutes(control.fullAccessExpiresAtMs, nowMs)
                 val label = if (mins != null) "⚠ Full · ${mins}m" else "⚠ Full"
@@ -2820,11 +3186,16 @@ class MainActivity : ComponentActivity() {
         return created
     }
 
-    private fun openAbelWorkTunnelDialog() {
+    private fun openAbelWorkTunnelDialog(initialAgentState: AbelChatHostAgentCardState? = null) {
         if (isDestroyed || isFinishing) return
         val controller = ensureAbelWorkTunnelController()
         val palette = themeController.palette(resources.configuration)
         var createdDialog: AbelWorkTunnelDialog? = null
+        val backendIntegration = if (::settingsPanel.isInitialized) {
+            settingsPanel.buildAbelHostBackendIntegration()
+        } else {
+            org.mobileagent.v2.app.remote.tunnel.AbelHostBackendIntegration()
+        }
         val dialog = AbelWorkTunnelDialog(
             activity = this,
             controller = controller,
@@ -2840,6 +3211,8 @@ class MainActivity : ComponentActivity() {
                     activeAbelWorkTunnelDialog = null
                 }
             },
+            backendIntegration = backendIntegration,
+            initialAgentState = initialAgentState,
         )
         createdDialog = dialog
         activeAbelWorkTunnelDialog = dialog
@@ -2904,7 +3277,113 @@ class MainActivity : ComponentActivity() {
             busy = abelChatJobBusy,
             notice = notice,
         )
+        syncAbelChatHostAgentCard()
         syncAbelHostPlanCard()
+    }
+
+    private fun prepareAbelCodingTask(userText: String, goal: String) {
+        val controller = ensureAbelWorkTunnelController()
+        val host = controller.state.activeHost ?: run {
+            showToast("请先在电脑工作台配对电脑。")
+            return
+        }
+        val prompt = runCatching { validateAgentPrompt(goal) }.getOrElse {
+            showToast(it.message ?: "电脑编程需求的格式无效。")
+            return
+        }
+        val proposal = AbelHostAgentProposal(
+            proposalId = UUID.randomUUID().toString(),
+            hostNodeId = host.hostNodeId,
+            backend = AbelHostAgentBackend.ABEL,
+            prompt = prompt,
+        )
+        val originalSession = runtime.activeChatSessionId
+        runtime.runIo {
+            val sessionId = originalSession ?: runtime.chatSessionId()
+            val saved = runtime.chatHistory.appendMessage(sessionId, ChatRole.USER, ChatMessageKind.TEXT, userText)
+            if (saved != null) mainHandler.post {
+                onTimelineChanged(sessionId)
+                presentHostAgentProposalInChat(sessionId, proposal)
+            }
+        }
+    }
+
+    internal fun presentHostAgentProposalInChat(sessionId: String?, proposal: AbelHostAgentProposal) {
+        if (isDestroyed || isFinishing || elderUi || EmergencyStopBus.GLOBAL.isKilled()) return
+        val status = abelChatHostAgentCard?.status
+        if (status == HostAgentCardStatus.STARTING || status == HostAgentCardStatus.RUNNING) {
+            showToast("上一个电脑编程任务正在运行。")
+            return
+        }
+        stopAbelHostAgentPolling()
+        abelChatHostAgentCard = AbelChatHostAgentCardState.fromProposal(proposal, sessionId)
+        if (activeTab != MainTab.CHAT) showPage(MainTab.CHAT.index)
+        syncAbelChatHostAgentCard()
+    }
+
+    private fun applyAbelHostAgentSnapshot(current: AbelChatHostAgentCardState, snapshot: AbelHostAgentRunSnapshot) {
+        val next = current.applySnapshot(snapshot)
+        abelChatHostAgentCard = next
+        if (!next.isTerminal) {
+            scheduleAbelHostAgentPoll(snapshot.runId)
+            return
+        }
+        stopAbelHostAgentPolling()
+        val sessionId = current.chatSessionId ?: return
+        if (current.isTerminal || current.proposal.backend != AbelHostAgentBackend.ABEL) return
+        runtime.runIo {
+            val saved = runtime.chatHistory.upsertMessage(
+                sessionId = sessionId,
+                role = ChatRole.ASSISTANT,
+                kind = ChatMessageKind.TEXT,
+                content = AbelChatHostAgentCopy.nativeResult(snapshot),
+                messageId = "abel-work-${current.proposal.proposalId}",
+            )
+            if (saved != null) mainHandler.post { onTimelineChanged(sessionId) }
+        }
+    }
+
+    private fun syncAbelChatHostAgentCard() {
+        if (elderUi || !::abelChatHostAgentCardView.isInitialized || isDestroyed) return
+        val state = abelChatHostAgentCard
+        val visible = state != null && activeTab == MainTab.CHAT && !isImmersiveVoiceStageVisible()
+        abelChatHostAgentCardView.render(if (visible) state else null)
+    }
+
+    private fun scheduleAbelHostAgentPoll(runId: String) {
+        stopAbelHostAgentPolling()
+        val runnable = object : Runnable {
+            override fun run() {
+                if (isDestroyed || isFinishing || elderUi) return
+                val current = abelChatHostAgentCard ?: return
+                if (current.runId != runId || current.status != HostAgentCardStatus.RUNNING) return
+                if (EmergencyStopBus.GLOBAL.isKilled()) {
+                    abelChatHostAgentCard = current.markFailed(AbelChatHostAgentCopy.ESTOP_BLOCKED_HINT)
+                    syncAbelChatHostAgentCard()
+                    return
+                }
+                ensureAbelWorkTunnelController().fetchHostAgentStatus(runId, current.proposal.hostNodeId) { result ->
+                    mainHandler.post {
+                        if (isDestroyed || isFinishing) return@post
+                        val latest = abelChatHostAgentCard ?: return@post
+                        if (latest.runId != runId || latest.status != HostAgentCardStatus.RUNNING) return@post
+                        result.onSuccess { snapshot ->
+                            applyAbelHostAgentSnapshot(latest, snapshot)
+                            syncAbelChatHostAgentCard()
+                        }.onFailure {
+                            scheduleAbelHostAgentPoll(runId)
+                        }
+                    }
+                }
+            }
+        }
+        abelHostAgentPollRunnable = runnable
+        mainHandler.postDelayed(runnable, 3_000L)
+    }
+
+    private fun stopAbelHostAgentPolling() {
+        abelHostAgentPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        abelHostAgentPollRunnable = null
     }
 
     private fun syncAbelHostPlanCard(
@@ -3190,13 +3669,14 @@ class MainActivity : ComponentActivity() {
         insetBandsDrawable.setColors(palette.bgCanvas, palette.bgCanvas)
         if (::mainColumn.isInitialized) mainColumn.setBackgroundColor(palette.bgCanvas)
         if (::topBarView.isInitialized) topBarView.applyPalette(palette)
+        managedPhoneUi?.applyPalette(palette)
         activeVariantSheet?.applyPalette(palette)
         if (::careHome.isInitialized) careHome.applyPalette(palette)
         if (::subPageBanner.isInitialized) {
             subPageBanner.setBackgroundColor(palette.bgSurface)
             subPageTitle.setTextColor(palette.textPrimary)
             backToTimelineBtn.setTextColor(palette.textPrimary)
-            backToTimelineBtn.setCompoundDrawablesRelative(marsIcon(R.drawable.ic_mars_back, palette.textPrimary, 18), null, null, null)
+            backToTimelineBtn.setCompoundDrawablesRelative(marsIcon(R.drawable.horizon_back, palette.textPrimary, 18), null, null, null)
         }
         if (::accessibilityRecoveryBar.isInitialized) {
             styleAccessibilityRecoveryBar(accessibilityRecoveryBar, palette)
@@ -3214,6 +3694,7 @@ class MainActivity : ComponentActivity() {
         }
         if (::abelHostJobCapsuleView.isInitialized) abelHostJobCapsuleView.applyPalette(palette)
         if (::abelChatHostJobCardView.isInitialized) abelChatHostJobCardView.applyPalette(palette)
+        if (::abelChatHostAgentCardView.isInitialized) abelChatHostAgentCardView.applyPalette(palette)
         if (::abelHostPlanCardView.isInitialized) abelHostPlanCardView.applyPalette(palette)
         voiceReturnPill?.let { pill ->
             val matte = MarsMatteSurfacePolicy.resolve(palette, reducedMotion = !pill.motionEnabled(), elderCare = false)
@@ -3310,6 +3791,7 @@ class MainActivity : ComponentActivity() {
             composerView.applyPalette(chrome.bottomPalette)
             composerView.applyChromeCanvas(chrome.bottomPalette.bgCanvas)
         }
+        refreshReadinessCard()
         applySystemBarTheme(base)
     }
 
@@ -3337,8 +3819,21 @@ class MainActivity : ComponentActivity() {
 
     private fun updateModelStatus(settings: EncryptedConfigStore.CloudSettings) {
         modelConfigured = !settings.apiKey.isNullOrBlank() && settings.primaryModel.isNotBlank()
+        refreshReadinessCard()
         chatComposerController.syncThinkingModeFromSettings(settings)
         refreshTopBarStatus()
+    }
+
+    private fun refreshReadinessCard() {
+        val recoveryVisible = ::accessibilityRecoveryBar.isInitialized && accessibilityRecoveryBar.visibility == View.VISIBLE
+        readinessCard?.refresh(
+            modelConfigured,
+            runtime.accessibilityConnected() || recoveryVisible,
+            elderUi,
+            activeTab == MainTab.CHAT && horizonHomeVisible,
+            themeController.palette(resources.configuration),
+        )
+        refreshSideQuestionCapsule()
     }
 
     internal fun refreshTopBarStatus() {
@@ -3374,43 +3869,56 @@ class MainActivity : ComponentActivity() {
         refreshVoiceReturnPill()
         refreshAutonomyBadge()
         refreshComposerGuidance()
+        refreshSideQuestionCapsule()
+        consumePendingMainFollowUpIfReady()
         syncAbelChatHostJobCard()
     }
 
-    internal fun showAccessibilityRecovery() = refreshAccessibilityRecovery()
+    internal fun showAccessibilityRecovery() {
+        accessibilityRecoveryDismissed = false
+        refreshAccessibilityRecovery()
+    }
 
     private fun refreshAccessibilityRecovery(connectionChanged: Boolean = false) {
-        if (!::accessibilityRecoveryBar.isInitialized || isDestroyed) return
-        if (isImmersiveVoiceStageVisible() || activeTab == MainTab.SETTINGS || accessibilityRecoveryDismissedForSession) {
-            accessibilityRecoveryBar.visibility = View.GONE
-            return
+        try {
+            if (!::accessibilityRecoveryBar.isInitialized || isDestroyed) return
+            val state = runtime.refreshAccessibilityBindingState()
+            if (lastAccessibilityState != state) {
+                lastAccessibilityState = state
+                accessibilityRecoveryDismissed = false
+            }
+            if (isImmersiveVoiceStageVisible() || activeTab == MainTab.SETTINGS || accessibilityRecoveryDismissed) {
+                accessibilityRecoveryBar.visibility = View.GONE
+                return
+            }
+            val banner = runtime.accessibilityHealth.recoveryBanner(resumed, connectionChanged, state)
+            if (banner == null) {
+                accessibilityRecoveryBar.visibility = View.GONE
+                return
+            }
+            accessibilityRecoveryAction = banner.action
+            val rawMessage = (if (elderUi) banner.text else banner.compactText).replace('\n', ' ').trim()
+            val message = if (elderUi) {
+                rawMessage
+            } else {
+                rawMessage
+                    .removeSuffix("　去设置 ›")
+                    .removeSuffix("去设置 ›")
+                    .removeSuffix("打开无障碍设置")
+                    .trim()
+            }
+            accessibilityRecoveryMessage.text = message
+            accessibilityRecoveryMessage.contentDescription = banner.text
+            accessibilityRecoveryActionButton.text = when (banner.action) {
+                AccessibilityRecoveryBarState.RecoveryAction.BATTERY_KEEP_ALIVE -> "去优化"
+                AccessibilityRecoveryBarState.RecoveryAction.ACCESSIBILITY_SETTINGS -> "去设置"
+            }
+            accessibilityRecoveryActionButton.contentDescription = banner.text
+            accessibilityRecoveryBar.contentDescription = banner.text
+            accessibilityRecoveryBar.visibility = View.VISIBLE
+        } finally {
+            refreshReadinessCard()
         }
-        runtime.refreshAccessibilityBindingState()
-        val banner = runtime.accessibilityHealth.recoveryBanner(resumed, connectionChanged)
-        if (banner == null) {
-            accessibilityRecoveryBar.visibility = View.GONE
-            return
-        }
-        accessibilityRecoveryAction = banner.action
-        val rawMessage = (if (elderUi) banner.text else banner.compactText).replace('\n', ' ').trim()
-        val message = if (elderUi) {
-            rawMessage
-        } else {
-            rawMessage
-                .removeSuffix("　去设置 ›")
-                .removeSuffix("去设置 ›")
-                .removeSuffix("打开无障碍设置")
-                .trim()
-        }
-        accessibilityRecoveryMessage.text = message
-        accessibilityRecoveryMessage.contentDescription = banner.text
-        accessibilityRecoveryActionButton.text = when (banner.action) {
-            AccessibilityRecoveryBarState.RecoveryAction.BATTERY_KEEP_ALIVE -> "去优化"
-            AccessibilityRecoveryBarState.RecoveryAction.ACCESSIBILITY_SETTINGS -> "去设置"
-        }
-        accessibilityRecoveryActionButton.contentDescription = banner.text
-        accessibilityRecoveryBar.contentDescription = banner.text
-        accessibilityRecoveryBar.visibility = View.VISIBLE
     }
 
     internal fun canShowCareConfirmation(): Boolean =
@@ -4040,8 +4548,10 @@ class MainActivity : ComponentActivity() {
     internal fun onTimelineRetryRouted(message: ChatMessage, routed: Boolean) =
         chatComposerController.onTimelineRetryRouted(message, routed)
 
-    private fun submitComposerText(text: String, duringLiveCall: Boolean, attachment: ChatAttachment?): Boolean =
-        chatComposerController.submitComposerText(text, duringLiveCall, attachment)
+    private fun submitComposerText(text: String, duringLiveCall: Boolean, attachment: ChatAttachment?): Boolean {
+        if (routeSideQuestionIfNeeded(text, duringLiveCall, attachment)) return true
+        return chatComposerController.submitComposerText(text, duringLiveCall, attachment)
+    }
 
     internal fun dispatchEdgeTaskText(text: String): Boolean {
         if (isDestroyed) return false
@@ -4077,6 +4587,181 @@ class MainActivity : ComponentActivity() {
     private fun isChatTabActive(): Boolean = activeTab == MainTab.CHAT
 
     private fun hasLiveTask(): Boolean = mode1.runningTask || mode1.firstHopInFlight
+
+    /** 主线是否仍在运行：控机任务/首跳在途，或跨模块活动板存在进行中任务。 */
+    private fun hasRunningMainTask(): Boolean =
+        mode1.runningTask || mode1.firstHopInFlight ||
+            runtime.activityBoard.recent().any { it.status == CrossModuleActivityBoard.Status.RUNNING }
+
+    private fun runningMainTaskLabel(): String {
+        val runningTitle = runtime.activityBoard.recent()
+            .firstOrNull { it.status == CrossModuleActivityBoard.Status.RUNNING }?.title?.trim()
+            ?.takeIf(String::isNotEmpty)
+        val raw = mode1.timelineTask?.goal?.trim()?.takeIf(String::isNotEmpty) ?: runningTitle ?: "主线任务"
+        return raw.take(18)
+    }
+
+    private fun runningMainTaskTitle(): String =
+        mode1.timelineTask?.goal?.trim()?.takeIf(String::isNotEmpty)
+            ?: runtime.activityBoard.recent()
+                .firstOrNull { it.status == CrossModuleActivityBoard.Status.RUNNING }?.title?.trim()
+            ?: ""
+
+    private fun runningMainTaskStatus(): String {
+        val step = mode1.currentStep
+        if (mode1.runningTask || mode1.firstHopInFlight) return if (step > 0) "进行中 · 第 $step 步" else "进行中"
+        val running = runtime.activityBoard.recent().firstOrNull { it.status == CrossModuleActivityBoard.Status.RUNNING }
+        return running?.let { "${it.module.label} · ${it.status.label}" } ?: "空闲"
+    }
+
+    private fun refreshSideQuestionCapsule() {
+        val capsule = sideQuestionCapsule ?: return
+        val show = hasRunningMainTask() && !elderUi && !EmergencyStopBus.GLOBAL.isKilled()
+        capsule.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun consumePendingMainFollowUpIfReady() {
+        val pending = pendingMainFollowUpPrompt ?: return
+        if (isDestroyed || elderUi || hasRunningMainTask()) return
+        pendingMainFollowUpPrompt = null
+        prefillComposerDraft(pending)
+        showToast("主线已完成，刚才排队的问题已填好，点发送就行。")
+    }
+
+    /** 主线运行中命中「顺便问」显式前缀：直接分流到只读旁路面板，不打断主线任务。 */
+    private fun routeSideQuestionIfNeeded(text: String, duringLiveCall: Boolean, attachment: ChatAttachment?): Boolean {
+        if (duringLiveCall || attachment != null) return false
+        if (!hasRunningMainTask() || elderUi || EmergencyStopBus.GLOBAL.isKilled()) return false
+        if (!org.mobileagent.v2.app.chat.SideConversationPolicy.isSideQuestionTrigger(text)) return false
+        openSideConversationPanel(autoQuestion = text.trim())
+        return true
+    }
+
+    private fun openSideConversationPanel(autoQuestion: String? = null) {
+        if (isDestroyed) return
+        val parentId = runtime.activeChatSessionId
+        if (parentId == null) {
+            showToast("先打开一条主对话，再用顺便问。")
+            return
+        }
+        closeSideConversationPanel()
+        val controller = buildSideConversationController()
+        sideConversationController = controller
+        val palette = themeController.palette(resources.configuration)
+        val sheet = org.mobileagent.v2.app.ui.widget.SideConversationSheetView(this).apply {
+            onSend = { text -> controller.submitQuestion(text) }
+            onChooseAction = { decision -> controller.chooseAction(decision) }
+            onBringBackToMain = { controller.bringBackToMain() }
+            onClose = { closeSideConversationPanel() }
+        }
+        activeSideConversationView = sheet
+        sheet.render(controller.uiState, palette, control.developerToolsEnabled)
+        var dialogRef: AlertDialog? = null
+        dialogRef = mainDialogHost.showThemed(
+            mainDialogHost.panelDialog().setView(sheet),
+            onDismiss = {
+                if (activeSideConversationDialog === dialogRef) {
+                    activeSideConversationDialog = null
+                    activeSideConversationView = null
+                }
+            },
+        )
+        activeSideConversationDialog = dialogRef
+        dialogRef?.window?.apply {
+            setGravity(Gravity.BOTTOM)
+            val screenHeight = resources.displayMetrics.heightPixels
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, (screenHeight * 0.56f).toInt())
+        }
+        controller.open(parentId, runningMainTaskLabel())
+        sheet.render(controller.uiState, palette, control.developerToolsEnabled)
+        if (!autoQuestion.isNullOrBlank()) controller.submitQuestion(autoQuestion)
+    }
+
+    private fun closeSideConversationPanel() {
+        val dialog = activeSideConversationDialog
+        activeSideConversationDialog = null
+        activeSideConversationView = null
+        if (dialog != null) runCatching { dialog.dismiss() }
+    }
+
+    private fun pauseMainAndRunSidePrompt(prompt: String) {
+        runCatching {
+            mode1.activeService?.taskPause?.let { pause ->
+                if (pause.snapshot.state == Mode1UserPause.State.RUNNING) pause.pause()
+            }
+        }
+        runtime.cancelActiveForegroundTask()
+        if (activeTab != MainTab.CHAT) showPage(MainTab.CHAT.index)
+        val sent = chatComposerController.submitComposerText(prompt, duringLiveCall = false, attachment = null)
+        if (!sent) {
+            prefillComposerDraft(prompt)
+            showToast("主线正在收尾，问题已放进输入框，稍后点发送即可。")
+        }
+    }
+
+    private fun buildSideConversationController(): org.mobileagent.v2.app.chat.SideConversationController {
+        val toolSpecs = org.mobileagent.v2.app.chat.SideConversationToolPolicy.filterSpecs(
+            runtime.chatToolRegistry.specsFor(org.mobileagent.v2.app.chat.SideConversationToolPolicy.ALLOWED_READ_ONLY_TOOLS),
+        )
+        val allowedToolNames = toolSpecs.map { it.name }
+        return org.mobileagent.v2.app.chat.SideConversationController(
+            chatHistoryStore = runtime.chatHistory,
+            snapshotProvider = org.mobileagent.v2.app.chat.SideConversationSnapshotProvider {
+                val parentId = runtime.activeChatSessionId
+                org.mobileagent.v2.app.chat.SideConversationSnapshot(
+                    mainTaskLabel = runningMainTaskLabel(),
+                    mainTaskTitle = runningMainTaskTitle(),
+                    mainTaskStatus = runningMainTaskStatus(),
+                    recentMainMessages = parentId?.let { runtime.chatHistory.loadMessages(it, limit = 8) }.orEmpty(),
+                    activity = runtime.activityBoard.promptData(parentId),
+                    allowedToolNames = allowedToolNames,
+                )
+            },
+            replyExecutor = { request ->
+                val settings = runtime.config.load()
+                val key = settings.apiKey?.takeIf(String::isNotBlank)
+                    ?: error("请先在设置里连接云端文本模型")
+                val brain = HttpsCloudSlowBrain(
+                    endpointUrl = settings.baseUrl,
+                    model = settings.cascadeModel.ifBlank { settings.model },
+                    apiKey = key,
+                    emergencyKilled = { emergencyStopBus.isKilled() },
+                    maxStreamDisconnectRetries = 0,
+                    maxCallTimeoutNanos = TimeUnit.SECONDS.toNanos(16),
+                )
+                val toolsGuide = toolSpecs.joinToString("\n") { "· ${it.name}：${it.briefDescription()}" }
+                val data = buildString {
+                    if (request.contextText.isNotBlank()) append(request.contextText).append('\n')
+                    if (toolsGuide.isNotBlank()) {
+                        append("可用只读能力（只可查询/解读，不得执行任何操作）：\n").append(toolsGuide).append('\n')
+                    }
+                    append("用户问题：").append(request.question)
+                }
+                val completion = brain.completeStructuredReadOnly(request.systemPrompt, data)
+                org.mobileagent.v2.app.chat.SideConversationReply(
+                    text = completion.text,
+                    usage = org.mobileagent.v2.app.model.TokenUsageSnapshot.fromExact(completion.usage),
+                )
+            },
+            emergencyStopBus = emergencyStopBus,
+            onQueueAfterMain = { _, prompt -> pendingMainFollowUpPrompt = prompt },
+            onPauseMainAndRun = { _, prompt -> pauseMainAndRunSidePrompt(prompt) },
+            onBroughtBackToMain = { _ ->
+                showToast("已带回主线，下一轮就会参考这条结论。")
+                refreshSideQuestionCapsule()
+            },
+            onDismissRequested = { closeSideConversationPanel() },
+            onStateChanged = { state ->
+                activeSideConversationView?.render(
+                    state,
+                    themeController.palette(resources.configuration),
+                    control.developerToolsEnabled,
+                )
+            },
+            runInBackground = { block -> runtime.runIo(block) },
+            postToMain = { block -> mainHandler.post { if (!isDestroyed) block() } },
+        )
+    }
 
     private fun isElderUi(): Boolean = elderUi
 
@@ -4129,7 +4814,7 @@ class MainActivity : ComponentActivity() {
         if (runtime.activeChatSessionId == sessionId) chatSessionUiController.reloadChatTimelineAsync()
     }
 
-    private fun hideSoftKeyboard() {
+    internal fun hideSoftKeyboard() {
         val focused = currentFocus
         val token = focused?.windowToken ?: window.decorView.windowToken
         getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(token, 0)
@@ -4388,7 +5073,6 @@ class MainActivity : ComponentActivity() {
         activeVariantSheet = sheet
         sheet.render(variantSessionController.currentSnapshot(), themeController.palette(resources.configuration))
         panelDialog()
-            .setTitle("任务专精与变体控制")
             .setView(ScrollView(this).apply { addView(sheet) })
             .setPositiveButton("关闭", null)
             .showThemed(onDismiss = { if (activeVariantSheet === sheet) activeVariantSheet = null })
@@ -4397,11 +5081,9 @@ class MainActivity : ComponentActivity() {
     private fun plusQuickTools(): List<HorizonTool> {
         if (runtime.elderCare) return emptyList()
         val core = listOf(
-            HorizonTool.SCREEN, HorizonTool.FILES, HorizonTool.NOTES, HorizonTool.REMOTE,
-            HorizonTool.REPORT, HorizonTool.TEACH, HorizonTool.SHORTCUTS,
+            HorizonTool.SCREEN, HorizonTool.NOTES, HorizonTool.REPORT, HorizonTool.TEACH,
         )
         val optional = buildList {
-            if (control.canUsePriceComparison) add(HorizonTool.PRICES)
             if (control.developerToolsEnabled) addAll(listOf(HorizonTool.AUDIT, HorizonTool.QUANT, HorizonTool.WORKSTATION, HorizonTool.SANDBOX))
         }
         return (core + optional).filter {
@@ -4411,31 +5093,68 @@ class MainActivity : ComponentActivity() {
 
     private fun showAttachmentPicker() {
         panelDialog().setThemedItems(ChatAttachmentPicker.entries.map { it.label }) { index ->
-            val choice = ChatAttachmentPicker.entries[index]
-            val launcher = if (choice == ChatAttachmentPicker.IMAGE) openChatImage else openChatFile
-            val intent = choice.intent()
-            runCatching { launcher.launch(intent) }.recoverCatching { error ->
-                if (choice == ChatAttachmentPicker.IMAGE && intent.action != Intent.ACTION_GET_CONTENT &&
-                    (error is ActivityNotFoundException || error is SecurityException)
-                ) {
-                    launcher.launch(ChatAttachmentPicker.imageFallbackIntent())
-                } else {
-                    throw error
-                }
-            }.onFailure {
-                Toast.makeText(this, "无法打开系统文件选择器。", Toast.LENGTH_SHORT).show()
-            }
+            launchChatAttachment(ChatAttachmentPicker.entries[index])
         }.showThemed()
     }
 
-    private fun loadChatAttachment(picker: ChatAttachmentPicker, uri: Uri?) {
-        if (uri == null) return
+    private fun launchChatAttachment(choice: ChatAttachmentPicker) {
+        if (choice == ChatAttachmentPicker.CAMERA) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                launchChatCamera()
+            } else {
+                requestChatCameraPermission.launch(Manifest.permission.CAMERA)
+            }
+            return
+        }
+        val launcher = if (choice == ChatAttachmentPicker.IMAGE) openChatImage else openChatFile
+        val intent = choice.intent()
+        runCatching { launcher.launch(intent) }.recoverCatching { error ->
+            if (choice == ChatAttachmentPicker.IMAGE && intent.action != Intent.ACTION_GET_CONTENT &&
+                (error is ActivityNotFoundException || error is SecurityException)
+            ) {
+                launcher.launch(ChatAttachmentPicker.imageFallbackIntent())
+            } else {
+                throw error
+            }
+        }.onFailure {
+            Toast.makeText(this, "无法打开系统文件选择器。", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun launchChatCamera() {
+        runCatching { pendingCameraFile?.delete() }
+        pendingCameraFile = null
+        pendingCameraUri = null
+        val target = runCatching { ChatAttachmentPicker.createCameraCaptureTarget(this) }.getOrElse {
+            Toast.makeText(this, "无法准备相机临时文件。", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (file, uri) = target
+        pendingCameraFile = file
+        pendingCameraUri = uri
+        runCatching { takeChatPhoto.launch(uri) }.onFailure {
+            runCatching { file.delete() }
+            pendingCameraFile = null
+            pendingCameraUri = null
+            Toast.makeText(this, "无法打开系统相机。", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun loadChatAttachment(picker: ChatAttachmentPicker, uri: Uri?, cleanupFile: File? = null) {
+        if (uri == null) {
+            runCatching { cleanupFile?.delete() }
+            return
+        }
         val context = applicationContext
         val selection = Any()
         runtime.pendingChatAttachment = selection
         composerView.setAttachmentLoading(true)
         runtime.runChatIo {
-            val result = runCatching { picker.read(context, uri) }
+            val result = try {
+                runCatching { picker.read(context, uri) }
+            } finally {
+                runCatching { cleanupFile?.delete() }
+            }
             runtime.taskHandler.post {
                 if (runtime.pendingChatAttachment !== selection) return@post
                 runtime.pendingChatAttachment = null

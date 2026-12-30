@@ -36,6 +36,10 @@ public:
     bool load(const std::string& model_path, int32_t context_tokens);
     void unload();
     bool is_loaded() const;
+    int64_t last_used_ms() const;
+    int64_t idle_duration_ms(int64_t now_ms) const;
+    bool evict_if_idle(int64_t now_ms, int64_t max_idle_ms);
+    bool trim_memory();
 
     std::u16string generate_streaming(
         const std::string& prompt_utf8,
@@ -53,6 +57,7 @@ private:
     llama_context* ctx_ = nullptr;
     const llama_vocab* vocab_ = nullptr;
     int32_t n_ctx_ = 0;
+    int64_t last_used_ms_ = 0;
 };
 
 } // namespace abel_llm

@@ -207,15 +207,22 @@ class EmergencyPanelView(
             isHorizontalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(20))
             isScrollbarFadingEnabled = true
+            clipToPadding = false
+            setPadding(0, 0, dp(16), 0)
         }
-        val chips = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("止血", "CPR", "失温", "净水", "地震", "烧烫伤").forEach { topic ->
+        val chips = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipToPadding = false
+            setPadding(0, 0, dp(16), 0)
+        }
+        listOf("止血", "CPR", "失温", "净水", "地震", "烧烫伤").forEachIndexed { index, topic ->
             val chip = Button(context).apply {
                 text = topic
                 minWidth = dp(48)
                 minHeight = dp(48)
                 isAllCaps = false
                 textSize = 14f
+                maxLines = 1
                 setTextColor(palette.textPrimary)
                 fontFeatureSettings = MarsType.TABULAR_NUMS
                 MarsLegacyPanelStyler.mark(this, Role.SECONDARY_ACTION)
@@ -225,7 +232,14 @@ class EmergencyPanelView(
                     searchKnowledge(topic)
                 }
             }
-            chips.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8); topMargin = dp(4); bottomMargin = dp(4) })
+            chips.addView(
+                chip,
+                LinearLayout.LayoutParams(-2, -2).apply {
+                    if (index < 5) marginEnd = dp(8) else marginEnd = dp(16)
+                    topMargin = dp(4)
+                    bottomMargin = dp(4)
+                },
+            )
         }
         strip.addView(chips, FrameLayout.LayoutParams(-2, -2))
         return strip

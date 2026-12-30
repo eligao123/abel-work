@@ -21,16 +21,32 @@ internal class Mode1RunAdapter(
     private val stallPlanner: Mode1StallPlanner = Mode1StallPlanner(),
     private val humanHandoff: Mode1HumanHandoff? = null,
 ) {
-    private data class PendingAction(val proposal: ActionProposal, val originalSurface: ObservedSurface)
+    private data class PendingAction(
+        val proposal: ActionProposal,
+        val originalSurface: ObservedSurface,
+        val originalWindowId: Int?,
+    )
 
     private val epoch = pause?.snapshot?.epoch ?: 0L
     @Volatile private var pendingAction: PendingAction? = null
+    @Volatile var lastDispatchedActionKind: ActionKind? = null
+        private set
     private var step = 0
     val currentStep: Int get() = step
+    val hasPendingAction: Boolean get() = pendingAction != null
     var finishedSteps = 0
         private set
 
     fun canRun(): Boolean = pause?.isCurrent(epoch) != false
+
+    fun surfaceChange(step: Int, capture: Mode1Capture): Mode1SurfaceChange? {
+        val pending = pendingAction ?: return null
+        val current = service.screenObserver.latestTargets?.takeIf { it.surface.captureId == capture.surface.captureId }
+        return Mode1SurfaceChange(
+            step, pending.proposal.actionKind, pending.originalSurface, pending.originalWindowId,
+            Mode1WindowCapture(capture, current?.windowId),
+        )
+    }
 
     fun checkpoint() {
         pause?.checkpoint(epoch)
@@ -86,6 +102,7 @@ internal class Mode1RunAdapter(
                 ) return@withInput ActionExecutionResult(false, "credential input requires the user")
             }
         }
+        lastDispatchedActionKind = proposal.actionKind
         action()
     }
 
@@ -105,13 +122,15 @@ internal class Mode1RunAdapter(
     fun track(backend: SlowBrainBackend): SlowBrainBackend = object : EffortAwareSlowBrainBackend {
         override fun invoke(surface: ObservedSurface, prompt: String, deadlineNanos: Long): BrainResponse {
             checkpoint()
+            val originalWindowId = service.screenObserver.latestTargets
+                ?.takeIf { it.surface.captureId == surface.captureId }?.windowId
             return stallPlanner.invoke(backend, surface, prompt, deadlineNanos)
                 .also {
                     if (!it.done && CloudSlowBrainProtocol.extractClarification(it) == null) {
-                        val original = service.screenObserver.latestTargets?.surface?.takeIf { original ->
-                            original.captureId == surface.captureId
-                        } ?: surface
-                        pendingAction = PendingAction(it.proposal, original)
+                        val original = service.screenObserver.latestTargets?.takeIf {
+                            it.surface.captureId == surface.captureId
+                        }
+                        pendingAction = PendingAction(it.proposal, original?.surface ?: surface, originalWindowId)
                     }
                 }
         }

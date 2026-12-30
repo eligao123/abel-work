@@ -18,12 +18,15 @@ import org.mobileagent.v2.app.R
 import android.widget.TextView
 import org.mobileagent.v2.app.MarsExperienceMode
 import org.mobileagent.v2.app.MarsExperiencePreferences
+import org.mobileagent.v2.app.ui.motion.MarsLiquidGlass
+import org.mobileagent.v2.app.ui.motion.MarsPerformanceMode
 import org.mobileagent.v2.app.ui.theme.MarsColorMath
 import org.mobileagent.v2.app.ui.theme.MarsDimens
 import org.mobileagent.v2.app.ui.theme.MarsMatteSurfacePolicy
 import org.mobileagent.v2.app.ui.theme.MarsMotion
 import org.mobileagent.v2.app.ui.theme.MarsPalette
 import org.mobileagent.v2.app.ui.theme.MarsSemantic
+import org.mobileagent.v2.app.ui.theme.MarsShape
 import org.mobileagent.v2.app.ui.theme.MarsThemeTokens
 import org.mobileagent.v2.app.ui.theme.MarsType
 import org.mobileagent.v2.app.ui.timeline.EngineStatus
@@ -127,7 +130,7 @@ class MarsTopBarView(context: Context) : FrameLayout(context) {
 
         homeTitle.apply {
             text = "Abel"
-            textSize = 20f
+            textSize = MarsType.PAGE_TITLE_SP
             typeface = android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
             minHeight = touchSize
@@ -228,11 +231,16 @@ class MarsTopBarView(context: Context) : FrameLayout(context) {
     }
 
     private fun bindBarSurface() {
-        val matte = MarsMatteSurfacePolicy.resolve(palette, reducedMotion = !motionEnabled(), elderCare = elderCare)
+        val degraded = MarsPerformanceMode.isDegraded(context, elderCare = elderCare)
         val fused = !homeVisible && !elderCare
         background = if (fused) {
             InsetDrawable(
-                MarsDrawables.matteCapsule(context, matte.surfaceColor, MarsWorkbenchLayout.capsuleBorder(palette), matte.strokeWidthDp),
+                MarsLiquidGlass.buildSurfaceDrawable(
+                    density = density,
+                    palette = palette,
+                    cornerRadiusDp = MarsShape.CAPSULE_RADIUS_DP.toFloat(),
+                    degraded = degraded,
+                ),
                 dp(4), dp(2), dp(4), dp(2),
             )
         } else android.graphics.drawable.ColorDrawable(palette.bgCanvas)

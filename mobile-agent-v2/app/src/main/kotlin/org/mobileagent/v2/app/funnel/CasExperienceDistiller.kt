@@ -96,6 +96,7 @@ object SubgoalTagNormalizer {
 class CasExperienceDistiller(
     private val store: SemanticPathwayStore,
     private val nowMs: () -> Long = System::currentTimeMillis,
+    private val appVersionProvider: (String) -> Long = { 0L },
 ) {
     fun distillSession(
         sessionId: String,
@@ -141,6 +142,11 @@ class CasExperienceDistiller(
             }
 
             val anchor = extractAnchor(obs.beforeSurface, obs.proposal, targetNode, goal) ?: continue
+            val beforeSkeleton = SurfaceSkeletonFingerprint.extract(obs.beforeSurface)
+            val afterSkeleton = SurfaceSkeletonFingerprint.extract(after)
+            val appVersionCode = runCatching {
+                appVersionProvider(obs.beforeSurface.packageName)
+            }.getOrDefault(0L)
             val edge = store.recordCleanObservation(
                 sessionId = sessionId,
                 packageName = obs.beforeSurface.packageName,
@@ -149,6 +155,12 @@ class CasExperienceDistiller(
                 actionType = obs.proposal.actionKind,
                 anchor = anchor,
                 expectedNextFp = after.surfaceFingerprint,
+                fromSkeletonFp = beforeSkeleton.skeletonFingerprint,
+                expectedNextSkeletonFp = afterSkeleton.skeletonFingerprint,
+                appVersionCode = appVersionCode,
+                anchorTokens = beforeSkeleton.anchorTokens,
+                fromSemanticAnchorHash = beforeSkeleton.semanticAnchorHash,
+                expectedNextSemanticAnchorHash = afterSkeleton.semanticAnchorHash,
             )
             distilled++
             if (edge.status == PathwayStatus.PROMOTED) promoted++

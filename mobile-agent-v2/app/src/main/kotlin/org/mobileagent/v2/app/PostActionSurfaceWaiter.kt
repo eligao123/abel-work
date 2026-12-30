@@ -4,10 +4,10 @@ import org.mobileagent.v2.spi.ObservedSurface
 import org.mobileagent.v2.spi.WindowSecurityState
 
 internal object PostActionSurfaceWaiter {
-    private const val POLL_MILLIS = 100L
+    const val POLL_MILLIS = 100L
     private const val CHANGE_WAIT_MILLIS = 1_000L
-    private const val STABLE_MILLIS = 250L
-    private const val TOTAL_WAIT_MILLIS = 2_200L
+    const val STABLE_MILLIS = 250L
+    const val TOTAL_WAIT_MILLIS = 2_200L
 
     fun await(
         before: ObservedSurface,
@@ -52,8 +52,39 @@ internal object PostActionSurfaceWaiter {
         }
     }
 
-    private fun isSkeleton(before: ObservedSurface, current: ObservedSurface): Boolean {
+    fun isBodyPlaceholderSkeleton(surface: ObservedSurface): Boolean {
+        if (surface.viewportWidthPx <= 0 || surface.viewportHeightPx <= 0) return false
+        if (surface.effectiveWindowSecurityState == WindowSecurityState.SUSPECTED_PROTECTED) return false
+        if (surface.nodes.any { node ->
+                listOfNotNull(node.text, node.contentDescription).any { label ->
+                    label.isNotBlank() && MODAL_OR_AUTH_GUARD_TERMS.containsMatchIn(label)
+                }
+            }
+        ) return false
+        val chromeBottom = surface.viewportHeightPx / 5
+        val bodyNodes = surface.nodes.filter { node ->
+            val bounds = node.bounds
+            val viewportWrapper = bounds.width >= surface.viewportWidthPx * 9 / 10 &&
+                bounds.height >= surface.viewportHeightPx * 7 / 10
+            node.enabled && bounds.width > 0 && bounds.height > 0 &&
+                (bounds.top + bounds.height / 2) > chromeBottom &&
+                !viewportWrapper && !node.scrollable
+        }
+        if (bodyNodes.size < 6) return false
+        if (bodyNodes.any { it.clickable || it.editable || it.checkable || it.checked || it.sensitive }) {
+            return false
+        }
+        return bodyNodes.none { node ->
+            val text = node.text?.trim().orEmpty()
+            val desc = node.contentDescription?.trim().orEmpty()
+            (text.isNotEmpty() && !LOADING_LABEL.matches(text)) ||
+                (desc.isNotEmpty() && !LOADING_LABEL.matches(desc))
+        }
+    }
+
+    fun isSkeleton(before: ObservedSurface, current: ObservedSurface): Boolean {
         if (current.nodes.size <= 1) return true
+        if (isBodyPlaceholderSkeleton(current)) return true
         if (before.packageName != current.packageName || before.nodes.size < 30 || current.nodes.size > 8) return false
         if (current.effectiveWindowSecurityState == WindowSecurityState.SUSPECTED_PROTECTED) return false
         val chromeBottom = current.viewportHeightPx / 4
@@ -70,6 +101,9 @@ internal object PostActionSurfaceWaiter {
         }
     }
 
+    private val MODAL_OR_AUTH_GUARD_TERMS = Regex(
+        """允许|拒绝|始终允许|确认订单|立即支付|确认支付|收银台|验证码|密码|我知道了|关闭|取消|确定|登录""",
+    )
     private val LOADING_LABEL = Regex("加载中[.…]*|正在加载[.…]*|loading[.…]*", RegexOption.IGNORE_CASE)
 
     private fun ObservedSurface.hasSameSurfaceAs(other: ObservedSurface): Boolean =

@@ -1,6 +1,7 @@
 package org.mobileagent.v2.app
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -361,5 +362,620 @@ class AccessibilityTreePrunerTest {
             200, 200,
         )
         assertNotEquals(clickableA.surfaceFingerprint, clickableB.surfaceFingerprint)
+    }
+
+    @Test
+    fun `waimai homepage keeps clickable search wrapper and icon and stabilizes oscillating promo badges`() {
+        fun buildWaimaiTree(includeOscillatingBadges: Boolean): AccessibilityTreePruner.Node {
+            val feedChildren = buildList {
+                repeat(26) { idx ->
+                    val rowTop = 500 + (idx % 6) * 260
+                    add(
+                        AccessibilityTreePruner.Node(
+                            className = "android.widget.FrameLayout",
+                            clickable = true,
+                            bounds = AccessibilityTreePruner.RawBounds(24, rowTop, 1056, rowTop + 240),
+                            children = listOf(
+                                AccessibilityTreePruner.Node(
+                                    text = "推荐商家 $idx",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(200, rowTop + 20, 720, rowTop + 70),
+                                ),
+                                AccessibilityTreePruner.Node(
+                                    text = "4.9分",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(200, rowTop + 80, 360, rowTop + 120),
+                                ),
+                                AccessibilityTreePruner.Node(
+                                    text = "起送 ¥20",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(380, rowTop + 80, 560, rowTop + 120),
+                                ),
+                                AccessibilityTreePruner.Node(
+                                    text = "配送 ¥3",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(580, rowTop + 80, 760, rowTop + 120),
+                                ),
+                                AccessibilityTreePruner.Node(
+                                    text = "热销活动 $idx",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(200, rowTop + 130, 620, rowTop + 180),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                if (includeOscillatingBadges) {
+                    add(
+                        AccessibilityTreePruner.Node(
+                            text = "补贴",
+                            className = "android.widget.TextView",
+                            bounds = AccessibilityTreePruner.RawBounds(555, 1059, 697, 1100),
+                        ),
+                    )
+                    add(
+                        AccessibilityTreePruner.Node(
+                            text = "秒杀",
+                            className = "android.widget.TextView",
+                            bounds = AccessibilityTreePruner.RawBounds(555, 1251, 697, 1292),
+                        ),
+                    )
+                }
+            }
+            val searchContainer = AccessibilityTreePruner.Node(
+                className = "android.widget.FrameLayout",
+                clickable = true,
+                bounds = AccessibilityTreePruner.RawBounds(36, 351, 1044, 450),
+                children = listOf(
+                    AccessibilityTreePruner.Node(
+                        className = "android.widget.LinearLayout",
+                        clickable = false,
+                        bounds = AccessibilityTreePruner.RawBounds(36, 351, 1044, 450),
+                        children = listOf(
+                            AccessibilityTreePruner.Node(
+                                contentDescription = "搜索框",
+                                className = "android.widget.ImageView",
+                                bounds = AccessibilityTreePruner.RawBounds(72, 382, 110, 418),
+                            ),
+                            AccessibilityTreePruner.Node(
+                                text = "奶茶",
+                                className = "android.widget.TextView",
+                                bounds = AccessibilityTreePruner.RawBounds(130, 376, 720, 424),
+                            ),
+                            AccessibilityTreePruner.Node(
+                                text = "搜索",
+                                className = "android.widget.Button",
+                                clickable = true,
+                                bounds = AccessibilityTreePruner.RawBounds(870, 351, 1044, 450),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val bottomNavTabs = listOf("首页", "外卖", "神抢手", "我的").mapIndexed { idx, label ->
+                val left = idx * 270
+                AccessibilityTreePruner.Node(
+                    className = "android.widget.FrameLayout",
+                    clickable = true,
+                    bounds = AccessibilityTreePruner.RawBounds(left, 2136, left + 270, 2271),
+                    children = listOf(
+                        AccessibilityTreePruner.Node(
+                            text = label,
+                            className = "android.widget.TextView",
+                            bounds = AccessibilityTreePruner.RawBounds(left + 40, 2200, left + 230, 2255),
+                        ),
+                    ),
+                )
+            }
+            return AccessibilityTreePruner.Node(
+                className = "android.widget.FrameLayout",
+                bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2340),
+                children = listOf(
+                    AccessibilityTreePruner.Node(
+                        className = "androidx.recyclerview.widget.RecyclerView",
+                        scrollable = true,
+                        bounds = AccessibilityTreePruner.RawBounds(0, 480, 1080, 2130),
+                        children = feedChildren,
+                    ),
+                    searchContainer,
+                    AccessibilityTreePruner.Node(
+                        className = "android.widget.LinearLayout",
+                        bounds = AccessibilityTreePruner.RawBounds(0, 2136, 1080, 2271),
+                        children = bottomNavTabs,
+                    ),
+                ),
+            )
+        }
+
+        val pruner = AccessibilityTreePruner(maxDepth = 48)
+        val withoutBadges = pruner.prune(
+            root = buildWaimaiTree(includeOscillatingBadges = false),
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+        val withBadges = pruner.prune(
+            root = buildWaimaiTree(includeOscillatingBadges = true),
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+
+        assertFalse(
+            AccessibilityTreePruner.isCollapsiblePassThroughContainer(
+                AccessibilityTreePruner.Node(
+                    clickable = true,
+                    bounds = AccessibilityTreePruner.RawBounds(36, 351, 1044, 450),
+                    children = listOf(
+                        AccessibilityTreePruner.Node(
+                            clickable = false,
+                            bounds = AccessibilityTreePruner.RawBounds(36, 351, 1044, 450),
+                            children = listOf(AccessibilityTreePruner.Node(contentDescription = "搜索框")),
+                        ),
+                    ),
+                ),
+                depth = 1,
+            ),
+        )
+        assertTrue(withoutBadges.nodes.any { it.clickable && it.bounds == RectPx(36, 351, 1044, 450) })
+        assertTrue(withoutBadges.nodes.any { it.contentDescription == "搜索框" && it.bounds == RectPx(72, 382, 110, 418) })
+        assertTrue(withoutBadges.nodes.any { it.text == "神抢手" })
+        assertTrue(withoutBadges.nodes.any { it.clickable && it.bounds == RectPx(0, 2136, 270, 2271) })
+        assertEquals(withoutBadges.surfaceFingerprint, withBadges.surfaceFingerprint)
+        assertEquals(withoutBadges.nodes.map { it.bounds }, withBadges.nodes.map { it.bounds })
+    }
+
+    @Test
+    fun `meituan search results page with active edit_text and peeking bottom card row is never stripped as homepage`() {
+        val searchInput = AccessibilityTreePruner.Node(
+            text = "美式咖啡",
+            className = "android.widget.EditText",
+            clickable = true,
+            editable = true,
+            semanticRole = "edit_text",
+            bounds = AccessibilityTreePruner.RawBounds(153, 132, 844, 216),
+        )
+        val filterBar = AccessibilityTreePruner.Node(
+            className = "android.widget.LinearLayout",
+            clickable = true,
+            bounds = AccessibilityTreePruner.RawBounds(0, 246, 1080, 390),
+        )
+        val storeCards = listOf(
+            Triple("瑞幸咖啡(康桥店)", "4.9分 起送 ¥15 配送 ¥2", "标准美式 ¥12.9"),
+            Triple("库迪咖啡(生态城店)", "4.8分 起送 ¥18 免配送费", "经典美式 ¥9.9"),
+        ).mapIndexed { idx, (name, meta, product) ->
+            val top = 460 + idx * 420
+            AccessibilityTreePruner.Node(
+                className = "android.widget.FrameLayout",
+                clickable = true,
+                bounds = AccessibilityTreePruner.RawBounds(24, top, 1056, top + 380),
+                children = listOf(
+                    AccessibilityTreePruner.Node(text = name, className = "android.widget.TextView", bounds = AccessibilityTreePruner.RawBounds(200, top + 24, 820, top + 84)),
+                    AccessibilityTreePruner.Node(text = meta, className = "android.widget.TextView", bounds = AccessibilityTreePruner.RawBounds(200, top + 96, 860, top + 146)),
+                    AccessibilityTreePruner.Node(text = product, className = "android.widget.TextView", bounds = AccessibilityTreePruner.RawBounds(200, top + 180, 720, top + 236)),
+                ),
+            )
+        }
+        val peekingBottomRow = listOf(
+            AccessibilityTreePruner.RawBounds(30, 2159, 195, 2340),
+            AccessibilityTreePruner.RawBounds(219, 2159, 474, 2340),
+            AccessibilityTreePruner.RawBounds(474, 2159, 729, 2340),
+            AccessibilityTreePruner.RawBounds(729, 2159, 984, 2340),
+        ).map { rect ->
+            AccessibilityTreePruner.Node(
+                className = "android.view.ViewGroup",
+                clickable = true,
+                bounds = rect,
+            )
+        }
+        val root = AccessibilityTreePruner.Node(
+            className = "android.widget.FrameLayout",
+            bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2340),
+            children = listOf(searchInput, filterBar) + storeCards + peekingBottomRow,
+        )
+
+        val result = AccessibilityTreePruner(maxDepth = 48).prune(
+            root = root,
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+
+        assertFalse(
+            AccessibilityTreePruner.isShoppingDeliveryHomepage(
+                "com.sankuai.meituan",
+                result.nodes,
+                viewportHeightPx = 2340,
+                viewportWidthPx = 1080,
+            ),
+        )
+        assertTrue(
+            AccessibilityTreePruner.findStructuralBottomNavTabIndices(
+                result.nodes,
+                viewportWidthPx = 1080,
+                viewportHeightPx = 2340,
+            ).isEmpty(),
+        )
+        assertTrue(result.nodes.any { it.text == "瑞幸咖啡(康桥店)" })
+        assertTrue(result.nodes.any { it.text == "标准美式 ¥12.9" })
+        assertTrue(result.nodes.any { it.text == "库迪咖啡(生态城店)" })
+        assertTrue(result.nodes.any { it.text == "经典美式 ¥9.9" })
+    }
+
+    @Test
+    fun `meituan waimai homepage ad-strip preserves top-left delivery address pill and strips message badge`() {
+        fun buildWaimaiWithAddress(includeOscillatingBadges: Boolean): AccessibilityTreePruner.Node {
+            val feedChildren = buildList {
+                repeat(40) { idx ->
+                    val rowTop = 520 + (idx % 6) * 260
+                    add(
+                        AccessibilityTreePruner.Node(
+                            className = "android.widget.FrameLayout",
+                            clickable = true,
+                            bounds = AccessibilityTreePruner.RawBounds(24, rowTop, 1056, rowTop + 230),
+                            children = listOf(
+                                AccessibilityTreePruner.Node(
+                                    text = "推荐餐厅 $idx",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(200, rowTop + 20, 740, rowTop + 70),
+                                ),
+                                AccessibilityTreePruner.Node(
+                                    text = "起送 ¥20",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(200, rowTop + 80, 400, rowTop + 120),
+                                ),
+                                AccessibilityTreePruner.Node(
+                                    text = "热销活动 $idx",
+                                    className = "android.widget.TextView",
+                                    bounds = AccessibilityTreePruner.RawBounds(200, rowTop + 130, 620, rowTop + 180),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                if (includeOscillatingBadges) {
+                    add(
+                        AccessibilityTreePruner.Node(
+                            text = "补贴",
+                            className = "android.widget.TextView",
+                            bounds = AccessibilityTreePruner.RawBounds(555, 1059, 697, 1100),
+                        ),
+                    )
+                    add(
+                        AccessibilityTreePruner.Node(
+                            text = "秒杀",
+                            className = "android.widget.TextView",
+                            bounds = AccessibilityTreePruner.RawBounds(555, 1251, 697, 1292),
+                        ),
+                    )
+                }
+            }
+            val topNavRow = listOf(
+                Triple("外卖", 120, 260),
+                Triple("首页", 400, 520),
+                Triple("自取", 560, 680),
+            ).map { (lbl, left, right) ->
+                AccessibilityTreePruner.Node(
+                    text = lbl,
+                    className = "android.widget.TextView",
+                    clickable = true,
+                    bounds = AccessibilityTreePruner.RawBounds(left, 130, right, 200),
+                )
+            }
+            val addressPill = AccessibilityTreePruner.Node(
+                className = "android.widget.LinearLayout",
+                clickable = true,
+                bounds = AccessibilityTreePruner.RawBounds(36, 250, 350, 326),
+                children = listOf(
+                    AccessibilityTreePruner.Node(
+                        text = "示例小区·东门",
+                        className = "android.widget.TextView",
+                        clickable = false,
+                        bounds = AccessibilityTreePruner.RawBounds(80, 262, 310, 314),
+                    ),
+                ),
+            )
+            val messageBadge = AccessibilityTreePruner.Node(
+                text = "99+",
+                className = "android.widget.TextView",
+                clickable = true,
+                bounds = AccessibilityTreePruner.RawBounds(960, 250, 1044, 326),
+            )
+            val searchContainer = AccessibilityTreePruner.Node(
+                className = "android.widget.FrameLayout",
+                clickable = true,
+                bounds = AccessibilityTreePruner.RawBounds(36, 351, 1044, 450),
+                children = listOf(
+                    AccessibilityTreePruner.Node(
+                        contentDescription = "搜索框",
+                        className = "android.widget.ImageView",
+                        bounds = AccessibilityTreePruner.RawBounds(72, 382, 110, 418),
+                    ),
+                    AccessibilityTreePruner.Node(
+                        text = "咖啡",
+                        className = "android.widget.TextView",
+                        bounds = AccessibilityTreePruner.RawBounds(130, 376, 720, 424),
+                    ),
+                    AccessibilityTreePruner.Node(
+                        text = "搜索",
+                        className = "android.widget.Button",
+                        clickable = true,
+                        bounds = AccessibilityTreePruner.RawBounds(870, 351, 1044, 450),
+                    ),
+                ),
+            )
+            val bottomNavTabs = listOf("外卖", "神券", "订单", "我的").mapIndexed { idx, label ->
+                val left = idx * 270
+                AccessibilityTreePruner.Node(
+                    className = "android.widget.FrameLayout",
+                    clickable = true,
+                    bounds = AccessibilityTreePruner.RawBounds(left, 2136, left + 270, 2271),
+                    children = listOf(
+                        AccessibilityTreePruner.Node(
+                            text = label,
+                            className = "android.widget.TextView",
+                            bounds = AccessibilityTreePruner.RawBounds(left + 40, 2200, left + 230, 2255),
+                        ),
+                    ),
+                )
+            }
+            return AccessibilityTreePruner.Node(
+                className = "android.widget.FrameLayout",
+                bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2340),
+                children = topNavRow + listOf(
+                    addressPill,
+                    messageBadge,
+                    searchContainer,
+                    AccessibilityTreePruner.Node(
+                        className = "androidx.recyclerview.widget.RecyclerView",
+                        scrollable = true,
+                        bounds = AccessibilityTreePruner.RawBounds(0, 480, 1080, 2130),
+                        children = feedChildren,
+                    ),
+                    AccessibilityTreePruner.Node(
+                        className = "android.widget.LinearLayout",
+                        bounds = AccessibilityTreePruner.RawBounds(0, 2136, 1080, 2271),
+                        children = bottomNavTabs,
+                    ),
+                ),
+            )
+        }
+
+        val pruner = AccessibilityTreePruner(maxDepth = 48)
+        val withoutBadges = pruner.prune(
+            root = buildWaimaiWithAddress(includeOscillatingBadges = false),
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+        val withBadges = pruner.prune(
+            root = buildWaimaiWithAddress(includeOscillatingBadges = true),
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+
+        assertTrue(withoutBadges.nodes.any { it.text == "示例小区·东门" && it.bounds == RectPx(80, 262, 310, 314) })
+        assertTrue(withoutBadges.nodes.any { it.clickable && it.bounds == RectPx(36, 250, 350, 326) })
+        assertFalse(withoutBadges.nodes.any { it.text == "99+" })
+        assertFalse(withoutBadges.nodes.any { it.text?.startsWith("推荐餐厅") == true })
+        assertTrue(withoutBadges.nodes.any { it.clickable && it.bounds == RectPx(36, 351, 1044, 450) })
+        assertTrue(withoutBadges.nodes.any { it.contentDescription == "搜索框" && it.bounds == RectPx(72, 382, 110, 418) })
+        assertEquals(withoutBadges.surfaceFingerprint, withBadges.surfaceFingerprint)
+        assertEquals(withoutBadges.nodes.map { it.bounds }, withBadges.nodes.map { it.bounds })
+    }
+
+    @Test
+    fun `meituan search top 3-column brand ad carousel stabilizes alternating frames without touching store cards`() {
+        fun buildSearchTree(withAdBadge: Boolean, tickerText: String, tickerBounds: AccessibilityTreePruner.RawBounds): AccessibilityTreePruner.Node {
+            val children = mutableListOf<AccessibilityTreePruner.Node>()
+            // Search header
+            children += AccessibilityTreePruner.Node(text = "返回", clickable = true, bounds = AccessibilityTreePruner.RawBounds(0, 128, 111, 220))
+            children += AccessibilityTreePruner.Node(text = "美式咖啡", clickable = true, editable = true, bounds = AccessibilityTreePruner.RawBounds(153, 132, 844, 216))
+            children += AccessibilityTreePruner.Node(text = "综合排序", clickable = true, bounds = AccessibilityTreePruner.RawBounds(36, 260, 260, 330))
+            children += AccessibilityTreePruner.Node(text = "销量最高", clickable = true, bounds = AccessibilityTreePruner.RawBounds(300, 260, 520, 330))
+            children += AccessibilityTreePruner.Node(text = "评分最高", clickable = true, bounds = AccessibilityTreePruner.RawBounds(560, 260, 780, 330))
+
+            // Top 3-column brand-ad carousel [30,390,1050,966]
+            children += AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(30, 390, 370, 966))
+            children += AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(370, 390, 710, 966))
+            children += AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(710, 390, 1050, 966))
+            if (withAdBadge) {
+                children += AccessibilityTreePruner.Node(text = "广告", bounds = AccessibilityTreePruner.RawBounds(986, 393, 1020, 418))
+            }
+            children += AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(30, 816, 1050, 966))
+            children += AccessibilityTreePruner.Node(text = tickerText, clickable = true, bounds = tickerBounds)
+
+            // Full-width store card below carousel
+            children += AccessibilityTreePruner.Node(
+                clickable = true,
+                bounds = AccessibilityTreePruner.RawBounds(0, 1140, 1080, 1846),
+                children = listOf(
+                    AccessibilityTreePruner.Node(text = "瑞幸咖啡（测试店）", bounds = AccessibilityTreePruner.RawBounds(240, 1160, 780, 1220)),
+                    AccessibilityTreePruner.Node(text = "4.9分 月售 2000+", bounds = AccessibilityTreePruner.RawBounds(240, 1230, 620, 1280)),
+                    AccessibilityTreePruner.Node(text = "起送¥15 配送¥0", bounds = AccessibilityTreePruner.RawBounds(240, 1290, 620, 1340)),
+                ),
+            )
+            // Padding nodes so total retained >= 12
+            children += AccessibilityTreePruner.Node(text = "库迪咖啡（测试店）", clickable = true, bounds = AccessibilityTreePruner.RawBounds(0, 1860, 1080, 2260))
+
+            return AccessibilityTreePruner.Node(
+                className = "android.widget.ScrollView",
+                scrollable = true,
+                bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2340),
+                children = children,
+            )
+        }
+
+        val pruner = AccessibilityTreePruner(maxDepth = 48)
+        val frameA = pruner.prune(
+            root = buildSearchTree(true, "领券立减8元", AccessibilityTreePruner.RawBounds(32, 843, 749, 939)),
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+        val frameB = pruner.prune(
+            root = buildSearchTree(false, "满30减12限时抢", AccessibilityTreePruner.RawBounds(176, 843, 749, 891)),
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+
+        assertEquals(frameA.surfaceFingerprint, frameB.surfaceFingerprint)
+        assertEquals(frameA.nodes.size, frameB.nodes.size)
+        assertEquals(frameA.nodes.map { it.bounds }, frameB.nodes.map { it.bounds })
+        assertTrue(frameA.nodes.any { it.scrollable && it.bounds == RectPx(0, 0, 1080, 2340) })
+        assertTrue(frameA.nodes.any { it.text == "瑞幸咖啡（测试店）" })
+        assertFalse(frameA.nodes.any { it.text == "广告" })
+        assertTrue(frameA.localRiskNodes.any { it.nodeId.startsWith("search_ad_stripped#") })
+    }
+
+    @Test
+    fun `meituan store menu with checkout markers is not stripped by search top ad strip`() {
+        val children = mutableListOf(
+            AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(30, 390, 370, 966), text = "商品1"),
+            AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(370, 390, 710, 966), text = "商品2"),
+            AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(710, 390, 1050, 966), text = "商品3"),
+            AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(0, 1140, 1080, 1846), text = "招牌美式"),
+            AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(820, 1500, 1040, 1580), text = "选规格"),
+            AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(760, 2120, 1060, 2260), text = "去结算"),
+        )
+        repeat(8) { i ->
+            children += AccessibilityTreePruner.Node(text = "分类$i", bounds = AccessibilityTreePruner.RawBounds(20, 400 + i * 100, 200, 480 + i * 100))
+        }
+        val root = AccessibilityTreePruner.Node(bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2340), children = children)
+        val result = AccessibilityTreePruner(maxDepth = 48).prune(
+            root = root,
+            viewportWidthPx = 1080,
+            viewportHeightPx = 2340,
+            packageName = "com.sankuai.meituan",
+            shoppingHomepageAdStrip = true,
+        )
+        assertTrue(result.nodes.any { it.text == "商品1" })
+        assertTrue(result.nodes.any { it.text == "去结算" })
+        assertFalse(result.localRiskNodes.any { it.nodeId.startsWith("search_ad_stripped#") })
+    }
+
+    @Test
+    fun `store header hero carousel captions and horizontal marquee x-drift stabilize fingerprint without hiding nodes`() {
+        fun buildStoreTree(
+            caption: String?,
+            captionBounds: AccessibilityTreePruner.RawBounds?,
+            titleText: String = "库迪咖啡(测试店)",
+            titleBounds: AccessibilityTreePruner.RawBounds = AccessibilityTreePruner.RawBounds(476, 770, 1038, 834),
+            priceText: String = "¥16",
+            extraHeroProtected: String? = null,
+        ): AccessibilityTreePruner.Node {
+            val heroChildren = mutableListOf(
+                AccessibilityTreePruner.Node(clickable = true, contentDescription = "搜本店", bounds = AccessibilityTreePruner.RawBounds(440, 123, 530, 213)),
+            )
+            if (caption != null && captionBounds != null) {
+                heroChildren += AccessibilityTreePruner.Node(text = caption, bounds = captionBounds)
+            }
+            if (extraHeroProtected != null) {
+                heroChildren += AccessibilityTreePruner.Node(text = extraHeroProtected, bounds = AccessibilityTreePruner.RawBounds(60, 420, 240, 480))
+            }
+            val children = mutableListOf(
+                AccessibilityTreePruner.Node(scrollable = true, bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 720), children = heroChildren),
+                AccessibilityTreePruner.Node(
+                    scrollable = true,
+                    bounds = AccessibilityTreePruner.RawBounds(476, 762, 1038, 843),
+                    children = listOf(AccessibilityTreePruner.Node(text = titleText, bounds = titleBounds)),
+                ),
+                AccessibilityTreePruner.Node(text = "金奖深烘美式", bounds = AccessibilityTreePruner.RawBounds(280, 1100, 820, 1160)),
+                AccessibilityTreePruner.Node(text = priceText, bounds = AccessibilityTreePruner.RawBounds(280, 1180, 420, 1230)),
+                AccessibilityTreePruner.Node(text = "选规格", clickable = true, bounds = AccessibilityTreePruner.RawBounds(860, 1170, 1040, 1240)),
+                AccessibilityTreePruner.Node(text = "去结算", clickable = true, bounds = AccessibilityTreePruner.RawBounds(760, 2140, 1040, 2260)),
+            )
+            // Pad to >= 24 nodes like a real WMRestaurantActivity screen
+            repeat(20) { i ->
+                children += AccessibilityTreePruner.Node(text = "菜单项$i", bounds = AccessibilityTreePruner.RawBounds(280, 1300 + i * 35, 620, 1330 + i * 35))
+            }
+            return AccessibilityTreePruner.Node(bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2340), children = children)
+        }
+
+        val pruner = AccessibilityTreePruner(maxDepth = 48)
+        val frame1 = pruner.prune(buildStoreTree("精选现磨好豆", AccessibilityTreePruner.RawBounds(117, 423, 321, 483)), 1080, 2340, "com.sankuai.meituan")
+        val frame2 = pruner.prune(
+            buildStoreTree(
+                "品质现烘咖啡",
+                AccessibilityTreePruner.RawBounds(66, 423, 260, 483),
+                titleBounds = AccessibilityTreePruner.RawBounds(410, 770, 972, 834),
+            ),
+            1080, 2340, "com.sankuai.meituan",
+        )
+        val frame3 = pruner.prune(buildStoreTree(null, null, titleBounds = AccessibilityTreePruner.RawBounds(500, 770, 1062, 834)), 1080, 2340, "com.sankuai.meituan")
+
+        assertEquals(frame1.surfaceFingerprint, frame2.surfaceFingerprint)
+        assertEquals(frame1.surfaceFingerprint, frame3.surfaceFingerprint)
+        assertTrue(frame1.nodes.any { it.text == "精选现磨好豆" })
+        assertTrue(frame2.nodes.any { it.text == "品质现烘咖啡" })
+        assertTrue(frame1.nodes.any { it.text == "金奖深烘美式" })
+
+        val changedTitle = pruner.prune(buildStoreTree(null, null, titleText = "瑞幸咖啡(测试店)"), 1080, 2340, "com.sankuai.meituan")
+        val changedPrice = pruner.prune(buildStoreTree(null, null, priceText = "¥17"), 1080, 2340, "com.sankuai.meituan")
+        val heroProtected = pruner.prune(buildStoreTree(null, null, extraHeroProtected = "¥19"), 1080, 2340, "com.sankuai.meituan")
+        assertTrue(changedTitle.surfaceFingerprint != frame3.surfaceFingerprint)
+        assertTrue(changedPrice.surfaceFingerprint != frame3.surfaceFingerprint)
+        assertTrue(heroProtected.surfaceFingerprint != frame3.surfaceFingerprint)
+    }
+
+    @Test
+    fun `store hero livestream clickable media overlays stabilize fingerprint while top nav and commerce buttons do not`() {
+        fun buildLivestreamStore(
+            includeMediaOverlays: Boolean = false,
+            includeTopNavButton: Boolean = false,
+            heroCommerceText: String? = null,
+        ): AccessibilityTreePruner.Node {
+            val heroChildren = mutableListOf(
+                AccessibilityTreePruner.Node(clickable = true, contentDescription = "搜本店", bounds = AccessibilityTreePruner.RawBounds(440, 123, 530, 213)),
+            )
+            if (includeTopNavButton) {
+                heroChildren += AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(24, 123, 114, 213))
+            }
+            if (includeMediaOverlays) {
+                heroChildren += AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(903, 54, 1080, 579))
+                heroChildren += AccessibilityTreePruner.Node(clickable = true, bounds = AccessibilityTreePruner.RawBounds(963, 252, 1047, 336))
+                heroChildren += AccessibilityTreePruner.Node(text = "静音", clickable = true, bounds = AccessibilityTreePruner.RawBounds(960, 380, 1040, 450))
+                heroChildren += AccessibilityTreePruner.Node(text = "点击进入直播间", clickable = true, bounds = AccessibilityTreePruner.RawBounds(320, 360, 760, 440))
+            }
+            if (heroCommerceText != null) {
+                heroChildren += AccessibilityTreePruner.Node(text = heroCommerceText, clickable = true, bounds = AccessibilityTreePruner.RawBounds(36, 510, 516, 690))
+            }
+            val children = mutableListOf(
+                AccessibilityTreePruner.Node(scrollable = true, bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 720), children = heroChildren),
+                AccessibilityTreePruner.Node(text = "经典美式", bounds = AccessibilityTreePruner.RawBounds(280, 1100, 820, 1160)),
+                AccessibilityTreePruner.Node(text = "¥11", bounds = AccessibilityTreePruner.RawBounds(280, 1180, 420, 1230)),
+                AccessibilityTreePruner.Node(text = "差¥9起送", bounds = AccessibilityTreePruner.RawBounds(760, 2140, 1040, 2260)),
+            )
+            repeat(22) { i ->
+                children += AccessibilityTreePruner.Node(text = "菜单项$i", bounds = AccessibilityTreePruner.RawBounds(280, 1300 + i * 35, 620, 1330 + i * 35))
+            }
+            return AccessibilityTreePruner.Node(bounds = AccessibilityTreePruner.RawBounds(0, 0, 1080, 2340), children = children)
+        }
+
+        val pruner = AccessibilityTreePruner(maxDepth = 48)
+        val baseline = pruner.prune(buildLivestreamStore(), 1080, 2340, "com.sankuai.meituan")
+        val withOverlays = pruner.prune(buildLivestreamStore(includeMediaOverlays = true), 1080, 2340, "com.sankuai.meituan")
+
+        assertEquals(baseline.surfaceFingerprint, withOverlays.surfaceFingerprint)
+        assertTrue(withOverlays.nodes.size > baseline.nodes.size)
+        assertTrue(withOverlays.nodes.any { it.text == "静音" })
+        assertTrue(withOverlays.nodes.any { it.text == "点击进入直播间" })
+
+        val withTopNav = pruner.prune(buildLivestreamStore(includeTopNavButton = true), 1080, 2340, "com.sankuai.meituan")
+        val withPromoCta = pruner.prune(buildLivestreamStore(heroCommerceText = "¥17.9 抢"), 1080, 2340, "com.sankuai.meituan")
+        val withPayCta = pruner.prune(buildLivestreamStore(heroCommerceText = "确认支付"), 1080, 2340, "com.sankuai.meituan")
+
+        assertTrue(withTopNav.surfaceFingerprint != baseline.surfaceFingerprint)
+        assertTrue(withPromoCta.surfaceFingerprint != baseline.surfaceFingerprint)
+        assertTrue(withPayCta.surfaceFingerprint != baseline.surfaceFingerprint)
     }
 }
