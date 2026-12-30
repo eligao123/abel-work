@@ -2,7 +2,7 @@
 
 **English** | [中文](README.md)
 
-Current Version: v3.6.3
+Current Version: v3.6.4
 
 **Abel Work** is a privacy-first, ready-to-use **Android autonomous AI assistant + end-to-end encrypted computer control** runtime.
 
@@ -24,7 +24,7 @@ No root required: on your phone, Abel uses Android Accessibility Services to aut
 | **Encrypted PC Control (`/pc`)** | `/pc run -- echo "hello"`, run scripts/builds/log checks, optional read-only desktop screenshots | `iroh` P2P encrypted tunnel (**zero cloud account, zero API key required**), QR fingerprint verification, live streaming logs |
 | **Offline Mode & BYOK Privacy** | Offline chat, offline speech recognition, local knowledge retrieval | API keys stored strictly in Android Keystore; supports `Sherpa-ONNX` offline ASR and GGUF local LLMs |
 
-### What's New in v3.6.3
+### What's New in v3.6.4
 
 - **Native Windows `DesktopEye` Read-Only Observer & High-DPI Normalization (Stage B)**
   - Added a pure-stdlib `ctypes` `win32` backend to [desktop_eye.py](extensions/desktop-eye/desktop_eye.py): Per-Monitor-V2 DPI awareness, `DwmGetWindowAttribute` physical/logical rectangle normalization, `PrintWindow` / `BitBlt` single-window capture (pure-Python PNG encoder, zero pip dependencies), and fail-closed refusal for Windows sensitive windows (UAC `consent.exe`, `CredentialUIBroker` / Windows Hello, `BitLocker`, `InPrivate`, Credential Manager) before capture begins.
@@ -77,7 +77,7 @@ macOS hosts, Windows keyboard/mouse input injection, Android x86 emulators, and 
 
 ### Scenario A: Standalone Android Use (AI Chat + Phone Control)
 
-1. Download and install `abel-work-v3.6.3-arm64.apk` from the **Releases** page (allow "Install unknown apps").
+1. Download and install `abel-work-v3.6.4-arm64.apk` from the **Releases** page (allow "Install unknown apps").
 2. Open the app and go to **Settings → Connection Status Bar (Models & Orchestration)** (or tap **`+`** in chat → top model bar). Enter your OpenAI-compatible HTTPS Base URL and API Key, then tap **Save & Test Connection**.
 3. Once connected, select your primary model directly (or switch anytime from the chat `+` panel).
 4. Enable the **Abel Accessibility Service** when prompted on the home screen to start chatting, snapping photos, making real-time voice calls, or delegating phone workflows.
@@ -89,7 +89,7 @@ macOS hosts, Windows keyboard/mouse input injection, Android x86 emulators, and 
 Download these files from the **Releases** page into the same directory:
 
 - Linux host: `abel-hostd-linux-x86_64.tar.gz` — or Windows host: `abel-hostd-windows-x86_64.zip`
-- `abel-work-v3.6.3-arm64.apk`
+- `abel-work-v3.6.4-arm64.apk`
 - `desktop-eye-v0.1.0.tar.gz` (optional, Linux desktop observation only)
 - `SHA256SUMS.txt`
 

@@ -725,6 +725,9 @@ class ChatHistoryStore(
             """(?:密码|口令|密钥)(?:是|为|[：:＝=])\s*["'“‘]?[^\s，。；"'”’]+""",
         )
         private val PRIVATE_KEY = Regex("(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\z)")
+        private val CANONICAL_UUID = Regex(
+            """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""",
+        )
         private val STRUCTURAL_ID_FIELD = Regex(
             "^(?:runId|approvalId|sessionId|parentSessionId|videoId|taskId|messageId|assetId|jobId|cardId)$",
         )
@@ -738,7 +741,17 @@ class ChatHistoryStore(
 
         internal fun clean(raw: String): String {
             val credentialsRemoved = CHINESE_CREDENTIAL.replace(PRIVATE_KEY.replace(raw, "[REDACTED]"), "[REDACTED]")
-            return SensitiveTextRedactor.redact(credentialsRemoved, policy).trim()
+            val preservedUuids = mutableListOf<String>()
+            val masked = CANONICAL_UUID.replace(credentialsRemoved) { match ->
+                val idx = preservedUuids.size
+                preservedUuids.add(match.value)
+                "__ABEL_UUID_PRESERVE_${idx}__"
+            }
+            var redacted = SensitiveTextRedactor.redact(masked, policy)
+            for (idx in preservedUuids.indices) {
+                redacted = redacted.replace("__ABEL_UUID_PRESERVE_${idx}__", preservedUuids[idx])
+            }
+            return redacted.trim()
         }
 
         private fun cleanTitle(raw: String): String =

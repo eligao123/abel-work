@@ -188,6 +188,10 @@ class ChatHistoryStoreAndSoulTest {
             val contextMsg = history.loadMessages(created.sessionId).single().content
             assertTrue(contextMsg.contains(source.sessionId))
             assertTrue(contextMsg.contains("做个 6 页竖屏分镜视频"))
+
+            val cleaned = ChatHistoryStore.clean("来源会话 ID：13800138-1234-4567-8901-234567890123 手机 13800138000")
+            assertTrue(cleaned.contains("13800138-1234-4567-8901-234567890123"), "canonical UUID must survive redaction: $cleaned")
+            assertFalse(cleaned.contains("13800138000"), "real phone number must still be redacted: $cleaned")
         }
     }
 }

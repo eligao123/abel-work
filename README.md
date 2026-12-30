@@ -2,7 +2,7 @@
 
 **中文** | [English](README.en.md)
 
-当前版本：v3.6.3
+当前版本：v3.6.4
 
 **Abel Work** 是一个隐私优先、开箱即用的 **Android 自主 AI 助手 + 端到端加密电脑控制** 工具。
 
@@ -24,7 +24,7 @@
 | **端到端加密控电脑（`/pc`）** | `/pc run -- echo "hello"`、跑脚本/编译/查日志、可选只读桌面截图 | `iroh` P2P 加密直连（**零云端账号、零 API Key**），扫码核对指纹配对、实时流式回传日志 |
 | **离线运行与 BYOK 隐私** | 断网对话、离线语音识别、本地知识检索 | API Key 仅存本机 Android Keystore；支持 `Sherpa-ONNX` 离线 ASR 与 GGUF 离线大模型 |
 
-### 本版亮点（v3.6.3）
+### 本版亮点（v3.6.4）
 
 - **Windows 原生 `DesktopEye` 只读桌面观测与高 DPI 归一化（阶段 B）**
   - [desktop_eye.py](extensions/desktop-eye/desktop_eye.py) 新增纯标准库 `ctypes` 的 `win32` 后端：Per-Monitor-V2 DPI 感知、`DwmGetWindowAttribute` 物理/逻辑双坐标归一化、`PrintWindow` / `BitBlt` 单窗抓屏（纯 Python PNG 编码，零第三方依赖），以及 Windows 敏感窗口（UAC `consent.exe`、`CredentialUIBroker` / Windows Hello、`BitLocker`、`InPrivate` 等）抓屏前 fail-closed 拦截。
@@ -77,7 +77,7 @@ Abel 将「能自主干活」与「绝不越权」拆成两层硬隔离：
 
 ### 场景 A：Android 手机独立使用（AI 对话 + 自主控机）
 
-1. 从本仓库 **Releases** 页面下载 `abel-work-v3.6.3-arm64.apk` 并安装（允许“安装未知应用”）。
+1. 从本仓库 **Releases** 页面下载 `abel-work-v3.6.4-arm64.apk` 并安装（允许“安装未知应用”）。
 2. 打开应用，进入 **设置 → 顶部连接状态栏（模型与智能编排）**（或点对话框左侧 `+` → 顶部模型条），填入兼容 OpenAI 的 HTTPS Base URL 与 API Key，点击 **「保存并检测连接」**。
 3. 检测通过后，直接点击 **「主力模型」**（或在聊天页 `+` 面板顶部）选择模型。
 4. 按首页提示开启 **Abel 无障碍服务**，即可开始对话、拍照发图、实时语音通话或让 Abel 代操作手机。
@@ -89,7 +89,7 @@ Abel 将「能自主干活」与「绝不越权」拆成两层硬隔离：
 从本仓库 **Releases** 页面下载以下文件到同一目录：
 
 - Linux 主机：`abel-hostd-linux-x86_64.tar.gz`；或 Windows 主机：`abel-hostd-windows-x86_64.zip`
-- `abel-work-v3.6.3-arm64.apk`
+- `abel-work-v3.6.4-arm64.apk`
 - `desktop-eye-v0.1.0.tar.gz`（可选，仅 Linux 安装桌面观测扩展时需要）
 - `SHA256SUMS.txt`
 
