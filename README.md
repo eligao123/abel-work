@@ -1,5 +1,7 @@
 # Abel Work
 
+**中文** | [English](README.en.md)
+
 当前版本：v3.6.1
 
 **Abel Work** 是一个隐私优先、开箱即用的 **Android 自主 AI 助手 + 端到端加密电脑控制** 工具。
