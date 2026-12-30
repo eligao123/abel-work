@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only Linux desktop observer extension for Abel Work (E1 DesktopEye).
+"""Read-only Linux and Windows desktop observer extension for Abel Work (DesktopEye).
 
 The extension is intentionally standard-library only. It never simulates input,
 never writes to its package directory, and fails closed on sensitive windows
-before any screenshot command is started.
+before any screenshot command or Win32 capture call is started.
 """
 
 import ast
@@ -48,6 +48,10 @@ SENSITIVE_RULES = (
             "proton pass",
             "gnome-keyring",
             "seahorse",
+            "credential manager",
+            "roboform",
+            "nordpass",
+            "keeper",
         ),
     ),
     (
@@ -74,6 +78,15 @@ SENSITIVE_RULES = (
             "passphrase",
             "recovery phrase",
             "seed phrase",
+            "user account control",
+            "用户帐户控制",
+            "consent.exe",
+            "credentialuibroker",
+            "windows hello",
+            "lockapp",
+            "bitlocker",
+            "windows 安全中心",
+            "windows security",
         ),
     ),
 )
@@ -168,6 +181,8 @@ def _summary_success(backend, window, category, include_env_probe):
         "capture_allowed": not sensitive,
         "redacted_reason": category,
     }
+    if category is None and isinstance(window.get("geometry"), dict):
+        active_window["geometry"] = window["geometry"]
     payload = {
         "status": "ok",
         "mode": "summary",
@@ -303,16 +318,19 @@ def _capture_success(backend, window, raw_image, include_env_probe):
             include_env_probe,
         )
     width, height = dimensions
+    window_info = {
+        "app_name": window["app_name"],
+        "app_class": window["app_class"],
+        "title": window["title"],
+        "sensitive": False,
+    }
+    if isinstance(window.get("geometry"), dict):
+        window_info["geometry"] = window["geometry"]
     payload = {
         "status": "ok",
         "mode": "capture",
         "backend": backend,
-        "window": {
-            "app_name": window["app_name"],
-            "app_class": window["app_class"],
-            "title": window["title"],
-            "sensitive": False,
-        },
+        "window": window_info,
         "mime_type": "image/png",
         "width": width,
         "height": height,
@@ -341,6 +359,8 @@ def _unavailable(mode, message, detected_session, include_env_probe):
 
 
 def _detected_session():
+    if sys.platform == "win32":
+        return "win32"
     if _env_present("WAYLAND_DISPLAY"):
         return "wayland"
     if _env_present("DISPLAY"):
@@ -506,6 +526,271 @@ def _wayland_capture_png():
     return proc.stdout, None
 
 
+def _normalize_dpi_rect(left, top, right, bottom, dpi=96):
+    """Normalize a physical Win32 window rectangle into logical coordinates."""
+    try:
+        l_px = int(left)
+        t_px = int(top)
+        r_px = int(right)
+        b_px = int(bottom)
+    except (TypeError, ValueError):
+        return None
+    width_px = r_px - l_px
+    height_px = b_px - t_px
+    if width_px <= 0 or height_px <= 0:
+        return None
+    try:
+        dpi_val = int(dpi)
+    except (TypeError, ValueError):
+        dpi_val = 96
+    if dpi_val < 48 or dpi_val > 768:
+        dpi_val = 96
+    scale = round(dpi_val / 96.0, 4)
+    return {
+        "physical_rect": {
+            "left": l_px,
+            "top": t_px,
+            "right": r_px,
+            "bottom": b_px,
+            "width": width_px,
+            "height": height_px,
+        },
+        "logical_rect": {
+            "left": int(round(l_px / scale)),
+            "top": int(round(t_px / scale)),
+            "right": int(round(r_px / scale)),
+            "bottom": int(round(b_px / scale)),
+            "width": max(1, int(round(width_px / scale))),
+            "height": max(1, int(round(height_px / scale))),
+        },
+        "dpi": dpi_val,
+        "dpi_scale": scale,
+    }
+
+
+def _encode_rgb_png(width, height, rgb_bytes):
+    """Encode top-down 24-bit RGB scanlines as a valid PNG with stdlib only."""
+    w = int(width)
+    h = int(height)
+    stride = w * 3
+    if w <= 0 or h <= 0 or len(rgb_bytes) != stride * h:
+        return None
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)
+        start = y * stride
+        rows.extend(rgb_bytes[start : start + stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _enable_win32_dpi_awareness(user32):
+    # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    try:
+        import ctypes
+
+        fn = getattr(user32, "SetProcessDpiAwarenessContext", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = ctypes.c_bool
+            if fn(ctypes.c_void_p(-4)):
+                return
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _win32_active_window():
+    if sys.platform != "win32":
+        return None, None, "win32 backend requires Windows"
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    _enable_win32_dpi_awareness(user32)
+
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None, None, "no foreground Win32 window is active"
+
+    title_buf = ctypes.create_unicode_buffer(1024)
+    user32.GetWindowTextW(hwnd, title_buf, len(title_buf))
+    title = title_buf.value.strip()
+
+    class_buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, class_buf, len(class_buf))
+    app_class = class_buf.value.strip() or "unknown"
+
+    app_name = app_class
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value:
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if handle:
+            try:
+                path_buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(len(path_buf))
+                if kernel32.QueryFullProcessImageNameW(
+                    handle, 0, path_buf, ctypes.byref(size)
+                ):
+                    exe = os.path.basename(path_buf.value.strip())
+                    if exe:
+                        app_name = exe
+            finally:
+                kernel32.CloseHandle(handle)
+
+    rect = wintypes.RECT()
+    got_rect = False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        # DWMWA_EXTENDED_FRAME_BOUNDS = 9
+        hr = dwmapi.DwmGetWindowAttribute(
+            hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)
+        )
+        got_rect = hr == 0
+    except Exception:
+        got_rect = False
+    if not got_rect:
+        got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+
+    dpi = 96
+    try:
+        fn = getattr(user32, "GetDpiForWindow", None)
+        if fn is not None:
+            detected_dpi = int(fn(hwnd))
+            if detected_dpi > 0:
+                dpi = detected_dpi
+    except Exception:
+        dpi = 96
+
+    window = {
+        "app_name": app_name,
+        "app_class": app_class,
+        "title": title or "[Untitled]",
+    }
+    if got_rect:
+        geometry = _normalize_dpi_rect(
+            rect.left, rect.top, rect.right, rect.bottom, dpi
+        )
+        if geometry is not None:
+            window["geometry"] = geometry
+    return window, hwnd, None
+
+
+def _win32_capture_png(hwnd, geometry=None):
+    if sys.platform != "win32":
+        return None, "win32 capture requires Windows"
+    if not hwnd:
+        return None, "missing Win32 window handle"
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    _enable_win32_dpi_awareness(user32)
+
+    if isinstance(geometry, dict) and isinstance(geometry.get("physical_rect"), dict):
+        phys = geometry["physical_rect"]
+        width = int(phys.get("width") or 0)
+        height = int(phys.get("height") or 0)
+    else:
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None, "GetWindowRect failed for active Win32 window"
+        width = int(rect.right - rect.left)
+        height = int(rect.bottom - rect.top)
+    if width <= 0 or height <= 0:
+        return None, "active Win32 window has empty bounds"
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", ctypes.c_long),
+            ("biHeight", ctypes.c_long),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", ctypes.c_long),
+            ("biYPelsPerMeter", ctypes.c_long),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+    wnd_dc = user32.GetDC(hwnd)
+    if not wnd_dc:
+        return None, "GetDC failed for active Win32 window"
+    mem_dc = None
+    bitmap = None
+    old_obj = None
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(wnd_dc)
+        if not mem_dc:
+            return None, "CreateCompatibleDC failed"
+        bitmap = gdi32.CreateCompatibleBitmap(wnd_dc, width, height)
+        if not bitmap:
+            return None, "CreateCompatibleBitmap failed"
+        old_obj = gdi32.SelectObject(mem_dc, bitmap)
+        # PW_RENDERFULLCONTENT = 2; SRCCOPY = 0x00CC0020
+        ok = bool(user32.PrintWindow(hwnd, mem_dc, 2))
+        if not ok:
+            ok = bool(gdi32.BitBlt(mem_dc, 0, 0, width, height, wnd_dc, 0, 0, 0x00CC0020))
+        if not ok:
+            return None, "PrintWindow and BitBlt failed for active Win32 window"
+
+        row_stride = ((width * 3 + 3) // 4) * 4
+        buf_size = row_stride * height
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 24
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+        bmi.bmiHeader.biSizeImage = buf_size
+
+        dib_buf = ctypes.create_string_buffer(buf_size)
+        # DIB_RGB_COLORS = 0
+        lines = gdi32.GetDIBits(mem_dc, bitmap, 0, height, dib_buf, ctypes.byref(bmi), 0)
+        if lines != height:
+            return None, "GetDIBits returned incomplete frame"
+
+        raw_bgr = dib_buf.raw
+        rgb = bytearray(width * height * 3)
+        dst = 0
+        for y in range(height):
+            row = raw_bgr[y * row_stride : y * row_stride + width * 3]
+            rgb[dst : dst + width * 3 : 3] = row[2::3]
+            rgb[dst + 1 : dst + width * 3 : 3] = row[1::3]
+            rgb[dst + 2 : dst + width * 3 : 3] = row[0::3]
+            dst += width * 3
+        png_bytes = _encode_rgb_png(width, height, bytes(rgb))
+        if png_bytes is None:
+            return None, "failed to encode captured Win32 frame as PNG"
+        return png_bytes, None
+    finally:
+        if old_obj and mem_dc:
+            gdi32.SelectObject(mem_dc, old_obj)
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(hwnd, wnd_dc)
+
+
 def _handle_request(data):
     mode = data.get("mode", "summary")
     if mode not in ("summary", "capture"):
@@ -513,9 +798,10 @@ def _handle_request(data):
             "INVALID_MODE", "mode must be 'summary' or 'capture'"
         )
     backend = data.get("backend", "auto")
-    if backend not in ("auto", "mock", "x11", "wayland"):
+    if backend not in ("auto", "mock", "x11", "wayland", "win32"):
         return _error_response(
-            "INVALID_BACKEND", "backend must be 'auto', 'mock', 'x11', or 'wayland'"
+            "INVALID_BACKEND",
+            "backend must be 'auto', 'mock', 'x11', 'wayland', or 'win32'",
         )
     include_env_probe = data.get("include_env_probe", False) is True
     mock_scene = data.get("mock_scene", "normal")
@@ -580,6 +866,22 @@ def _handle_request(data):
         if error is not None:
             return _unavailable(mode, error, detected, include_env_probe)
         return _capture_success("wayland", window, raw_image, include_env_probe)
+
+    if resolved == "win32":
+        window, hwnd, error = _win32_active_window()
+        if error is not None:
+            return _unavailable(mode, error, detected, include_env_probe)
+        category = classify_sensitive_window(
+            window["app_name"], window["app_class"], window["title"]
+        )
+        if mode == "summary":
+            return _summary_success("win32", window, category, include_env_probe)
+        if category is not None:
+            return _denied_capture(window, category, include_env_probe)
+        raw_image, error = _win32_capture_png(hwnd, window.get("geometry"))
+        if error is not None:
+            return _unavailable(mode, error, detected, include_env_probe)
+        return _capture_success("win32", window, raw_image, include_env_probe)
 
     return _unavailable(
         mode,

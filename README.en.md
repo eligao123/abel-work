@@ -2,7 +2,7 @@
 
 **English** | [中文](README.md)
 
-Current Version: v3.6.2
+Current Version: v3.6.3
 
 **Abel Work** is a privacy-first, ready-to-use **Android autonomous AI assistant + end-to-end encrypted computer control** runtime.
 
@@ -24,8 +24,11 @@ No root required: on your phone, Abel uses Android Accessibility Services to aut
 | **Encrypted PC Control (`/pc`)** | `/pc run -- echo "hello"`, run scripts/builds/log checks, optional read-only desktop screenshots | `iroh` P2P encrypted tunnel (**zero cloud account, zero API key required**), QR fingerprint verification, live streaming logs |
 | **Offline Mode & BYOK Privacy** | Offline chat, offline speech recognition, local knowledge retrieval | API keys stored strictly in Android Keystore; supports `Sherpa-ONNX` offline ASR and GGUF local LLMs |
 
-### What's New in v3.6.2
+### What's New in v3.6.3
 
+- **Native Windows `DesktopEye` Read-Only Observer & High-DPI Normalization (Stage B)**
+  - Added a pure-stdlib `ctypes` `win32` backend to [desktop_eye.py](extensions/desktop-eye/desktop_eye.py): Per-Monitor-V2 DPI awareness, `DwmGetWindowAttribute` physical/logical rectangle normalization, `PrintWindow` / `BitBlt` single-window capture (pure-Python PNG encoder, zero pip dependencies), and fail-closed refusal for Windows sensitive windows (UAC `consent.exe`, `CredentialUIBroker` / Windows Hello, `BitLocker`, `InPrivate`, Credential Manager) before capture begins.
+  - Updated `abel-hostd`'s extension runner for native Windows `.py` execution via `python`, a minimal Windows OS env allowlist, and `taskkill /T /F` emergency-stop cleanup.
 - **Native Windows Pairing & `/pc` Job Control (Stage A)**
   - Added cross-platform `cfg(unix)` / `cfg(windows)` abstractions and fail-closed guards across `abel-hostd` (`uds_ipc`, `proxy/server`, `uds_bridge`, `agent_runner`, `sandbox/readback`, and `supervisor` `taskkill` process-tree cleanup).
   - Updated public-beta CI/release workflow templates with a `windows-latest` job and `abel-hostd-windows-x86_64.zip` packaging (Windows `DesktopEye` GUI observation/control and Linux `bwrap` coding sandbox remain Stage B / Linux-only and fail closed on Windows).
@@ -64,9 +67,9 @@ Abel separates "autonomous execution" from "strict authority limits" with two ha
 | --- | --- | --- |
 | **Abel Work Beta APK (`work.abel.beta`)** | Android 12+ (API 31+), `arm64-v8a` | Can coexist alongside the standard build |
 | **`abel-hostd` Host Daemon** | Linux `x86_64` / Windows `x86_64` (Native Beta) | Full features on Linux; pairing, `/pc` jobs, and streaming logs on Windows (`bwrap` coding sandbox is Linux-only) |
-| **`DesktopEye` Extension (Optional)** | Linux `x86_64` native desktop session | Read-only window summary / single-window capture; runs in `mock` mode on WSL2 without a native desktop CLI |
+| **`DesktopEye` Extension (Optional)** | Linux `x86_64` / Windows `x86_64` (Read-Only Beta) | Read-only active window summary & high-DPI normalized single-window capture with sensitive-window fail-closed filtering; runs in `mock` mode on WSL2 |
 
-macOS hosts, native Windows `DesktopEye` desktop control (planned for Stage B), Android x86 emulators, and 32-bit devices are not yet supported. On WSL2, `/pc` jobs and streaming logs work normally while `DesktopEye` falls back to `mock` output without reading your real desktop.
+macOS hosts, Windows keyboard/mouse input injection, Android x86 emulators, and 32-bit devices are not yet supported. On WSL2, `/pc` jobs and streaming logs work normally while `DesktopEye` falls back to `mock` output without reading your real desktop.
 
 ---
 
@@ -74,7 +77,7 @@ macOS hosts, native Windows `DesktopEye` desktop control (planned for Stage B), 
 
 ### Scenario A: Standalone Android Use (AI Chat + Phone Control)
 
-1. Download and install `abel-work-v3.6.2-arm64.apk` from the **Releases** page (allow "Install unknown apps").
+1. Download and install `abel-work-v3.6.3-arm64.apk` from the **Releases** page (allow "Install unknown apps").
 2. Open the app and go to **Settings → Connection Status Bar (Models & Orchestration)** (or tap **`+`** in chat → top model bar). Enter your OpenAI-compatible HTTPS Base URL and API Key, then tap **Save & Test Connection**.
 3. Once connected, select your primary model directly (or switch anytime from the chat `+` panel).
 4. Enable the **Abel Accessibility Service** when prompted on the home screen to start chatting, snapping photos, making real-time voice calls, or delegating phone workflows.
@@ -86,7 +89,7 @@ macOS hosts, native Windows `DesktopEye` desktop control (planned for Stage B), 
 Download these files from the **Releases** page into the same directory:
 
 - Linux host: `abel-hostd-linux-x86_64.tar.gz` — or Windows host: `abel-hostd-windows-x86_64.zip`
-- `abel-work-v3.6.2-arm64.apk`
+- `abel-work-v3.6.3-arm64.apk`
 - `desktop-eye-v0.1.0.tar.gz` (optional, Linux desktop observation only)
 - `SHA256SUMS.txt`
 
@@ -180,7 +183,7 @@ cargo test  --offline --manifest-path abel-embed-jni/Cargo.toml
 2. Follow the host extension workflow: `ext.stage` → `ext.verify` → `ext.promote`. Both `stage` and `promote` require reviewing a summary on your phone and approving a single-use `preview_token`; expired or replayed tokens fail closed.
 3. Open the **DesktopEye** panel, pick **Window Summary** or **Single-Window Capture**, and confirm the single-use preview token to execute.
 
-**Privacy Refusal Rules**: Before running any screenshot command, the extension checks the active window's app name, class name, and title. Password managers, private/incognito browsers, authentication prompts, and unlock dialogs trigger an immediate fail-closed refusal with the title replaced by `[REDACTED_SENSITIVE_WINDOW]`. Never confirm captures of windows containing passwords, OTP codes, private chats, or financial data.
+**Privacy Refusal Rules**: Before running any screenshot command or Win32 capture call, the extension checks the active window's app name, class name, and title. Password managers, private/incognito browsers, authentication prompts, and unlock dialogs (including Linux `pinentry`/`polkit` and Windows UAC `consent.exe`, Windows Hello, `BitLocker`, and `InPrivate`) trigger an immediate fail-closed refusal with the title replaced by `[REDACTED_SENSITIVE_WINDOW]`. Never confirm captures of windows containing passwords, OTP codes, private chats, or financial data.
 
 ---
 

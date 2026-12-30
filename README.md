@@ -2,7 +2,7 @@
 
 **中文** | [English](README.en.md)
 
-当前版本：v3.6.2
+当前版本：v3.6.3
 
 **Abel Work** 是一个隐私优先、开箱即用的 **Android 自主 AI 助手 + 端到端加密电脑控制** 工具。
 
@@ -24,8 +24,11 @@
 | **端到端加密控电脑（`/pc`）** | `/pc run -- echo "hello"`、跑脚本/编译/查日志、可选只读桌面截图 | `iroh` P2P 加密直连（**零云端账号、零 API Key**），扫码核对指纹配对、实时流式回传日志 |
 | **离线运行与 BYOK 隐私** | 断网对话、离线语音识别、本地知识检索 | API Key 仅存本机 Android Keystore；支持 `Sherpa-ONNX` 离线 ASR 与 GGUF 离线大模型 |
 
-### 本版亮点（v3.6.2）
+### 本版亮点（v3.6.3）
 
+- **Windows 原生 `DesktopEye` 只读桌面观测与高 DPI 归一化（阶段 B）**
+  - [desktop_eye.py](extensions/desktop-eye/desktop_eye.py) 新增纯标准库 `ctypes` 的 `win32` 后端：Per-Monitor-V2 DPI 感知、`DwmGetWindowAttribute` 物理/逻辑双坐标归一化、`PrintWindow` / `BitBlt` 单窗抓屏（纯 Python PNG 编码，零第三方依赖），以及 Windows 敏感窗口（UAC `consent.exe`、`CredentialUIBroker` / Windows Hello、`BitLocker`、`InPrivate` 等）抓屏前 fail-closed 拦截。
+  - `abel-hostd` 扩展执行器补齐 Windows `.py` 直调 `python`、最小系统环境变量白名单与 `taskkill /T /F` 急停回收。
 - **原生 Windows 配对与 `/pc` 任务控制（阶段 A）**
   - 完成 `abel-hostd` 在 `x86_64-pc-windows-msvc` 下的跨平台抽象与 fail-closed 边界（`uds_ipc`、`proxy/server`、`uds_bridge`、`agent_runner`、`sandbox/readback` 与 `supervisor` `taskkill` 进程树回收）。
   - 公开仓 CI/Release 工作流模板新增 `windows-latest` 构建与 `abel-hostd-windows-x86_64.zip` 打包流程（Windows 桌面观测 `DesktopEye` 与 Linux `bwrap` 编码沙盒暂归阶段 B，当前在 Windows 上 fail-closed）。
@@ -64,9 +67,9 @@ Abel 将「能自主干活」与「绝不越权」拆成两层硬隔离：
 | --- | --- | --- |
 | **Abel Work Beta APK（`work.abel.beta`）** | Android 12+（API 31+），`arm64-v8a` | 可与正式版同机共存 |
 | **`abel-hostd` 主机端** | Linux `x86_64` / Windows `x86_64`（Native Beta） | Linux 支持完整能力；Windows 支持配对、`/pc` 命令与流式日志（`bwrap` 编码沙盒仅 Linux） |
-| **`DesktopEye` 扩展（可选）** | Linux `x86_64` 原生桌面会话 | 只读窗口摘要 / 单窗截图；WSL2 无原生桌面 CLI 时走 `mock` 模式，不读取真实桌面 |
+| **`DesktopEye` 扩展（可选）** | Linux `x86_64` / Windows `x86_64`（只读 Beta） | 只读活动窗口摘要与高 DPI 归一化单窗截图（含敏感窗口 fail-closed 拦截）；WSL2 无原生桌面 CLI 时走 `mock` 模式 |
 
-当前暂不支持 macOS 主机、原生 Windows `DesktopEye` 桌面操控（阶段 B 规划中）、Android x86 模拟器或 32 位设备。WSL2 环境下可正常使用 `/pc` 任务与流式日志，`DesktopEye` 会以 `mock` 模式返回模拟结果。
+当前暂不支持 macOS 主机、Windows 键鼠自动注入操控、Android x86 模拟器或 32 位设备。WSL2 环境下可正常使用 `/pc` 任务与流式日志，`DesktopEye` 会以 `mock` 模式返回模拟结果。
 
 ---
 
@@ -74,7 +77,7 @@ Abel 将「能自主干活」与「绝不越权」拆成两层硬隔离：
 
 ### 场景 A：Android 手机独立使用（AI 对话 + 自主控机）
 
-1. 从本仓库 **Releases** 页面下载 `abel-work-v3.6.2-arm64.apk` 并安装（允许“安装未知应用”）。
+1. 从本仓库 **Releases** 页面下载 `abel-work-v3.6.3-arm64.apk` 并安装（允许“安装未知应用”）。
 2. 打开应用，进入 **设置 → 顶部连接状态栏（模型与智能编排）**（或点对话框左侧 `+` → 顶部模型条），填入兼容 OpenAI 的 HTTPS Base URL 与 API Key，点击 **「保存并检测连接」**。
 3. 检测通过后，直接点击 **「主力模型」**（或在聊天页 `+` 面板顶部）选择模型。
 4. 按首页提示开启 **Abel 无障碍服务**，即可开始对话、拍照发图、实时语音通话或让 Abel 代操作手机。
@@ -86,7 +89,7 @@ Abel 将「能自主干活」与「绝不越权」拆成两层硬隔离：
 从本仓库 **Releases** 页面下载以下文件到同一目录：
 
 - Linux 主机：`abel-hostd-linux-x86_64.tar.gz`；或 Windows 主机：`abel-hostd-windows-x86_64.zip`
-- `abel-work-v3.6.2-arm64.apk`
+- `abel-work-v3.6.3-arm64.apk`
 - `desktop-eye-v0.1.0.tar.gz`（可选，仅 Linux 安装桌面观测扩展时需要）
 - `SHA256SUMS.txt`
 
@@ -180,7 +183,7 @@ cargo test  --offline --manifest-path abel-embed-jni/Cargo.toml
 2. 在主机扩展管理流程中依次完成 `ext.stage` → `ext.verify` → `ext.promote`。其中 `stage` 与 `promote` 均需先在手机端预览摘要并确认单次 `preview_token`；票据过期或重放会立即失败关闭。
 3. 打开 **DesktopEye** 面板选择「窗口摘要」或「单窗截图」，确认单次预览票据后执行。
 
-**隐私拒拍规则**：调用任何截图命令前，扩展会检查活动窗口的应用名、类名与标题；命中密码管理器、隐私/无痕浏览、认证或解锁对话框时立即 Fail-Closed 拒拍，并将标题替换为 `[REDACTED_SENSITIVE_WINDOW]`。请勿在预览中确认包含密码、验证码、私聊或财务信息的窗口截图。
+**隐私拒拍规则**：调用任何截图命令或 Win32 抓屏前，扩展会检查活动窗口的应用名、类名与标题；命中密码管理器、隐私/无痕浏览、认证或解锁对话框（含 Linux `pinentry`/`polkit` 与 Windows UAC `consent.exe`、Windows Hello、`BitLocker`、`InPrivate`）时立即 Fail-Closed 拒拍，并将标题替换为 `[REDACTED_SENSITIVE_WINDOW]`。请勿在预览中确认包含密码、验证码、私聊或财务信息的窗口截图。
 
 ---
 

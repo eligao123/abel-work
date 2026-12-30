@@ -279,5 +279,116 @@ class DesktopEyeEntrypointTests(unittest.TestCase):
         self.assertNotIn("super-secret-token-value", rendered)
 
 
+class WindowsDesktopEyeTests(unittest.TestCase):
+    def test_windows_sensitive_window_rules(self):
+        cases = [
+            ("consent.exe", "Credential Dialog Xaml Host", "User Account Control", "auth_dialog"),
+            ("consent.exe", "UAC", "用户帐户控制", "auth_dialog"),
+            ("CredentialUIBroker.exe", "CredDialog", "Windows Hello", "auth_dialog"),
+            ("explorer.exe", "CabinetWClass", "BitLocker Drive Encryption", "auth_dialog"),
+            ("msedge.exe", "Chrome_WidgetWin_1", "InPrivate - Microsoft Edge", "private_browsing"),
+            ("Windows", "ControlPanel", "Credential Manager", "password_manager"),
+        ]
+        for app_name, app_class, title, expected in cases:
+            with self.subTest(app_name=app_name, title=title):
+                self.assertEqual(
+                    desktop_eye.classify_sensitive_window(app_name, app_class, title),
+                    expected,
+                )
+
+    def test_normalize_dpi_rect_across_scales_and_invalid_bounds(self):
+        g96 = desktop_eye._normalize_dpi_rect(100, 200, 1100, 800, 96)
+        self.assertEqual(g96["dpi"], 96)
+        self.assertEqual(g96["dpi_scale"], 1.0)
+        self.assertEqual(g96["physical_rect"], g96["logical_rect"])
+
+        g144 = desktop_eye._normalize_dpi_rect(150, 300, 1650, 1200, 144)
+        self.assertEqual(g144["dpi"], 144)
+        self.assertEqual(g144["dpi_scale"], 1.5)
+        self.assertEqual(g144["physical_rect"]["width"], 1500)
+        self.assertEqual(g144["logical_rect"]["left"], 100)
+        self.assertEqual(g144["logical_rect"]["top"], 200)
+        self.assertEqual(g144["logical_rect"]["width"], 1000)
+        self.assertEqual(g144["logical_rect"]["height"], 600)
+
+        g192 = desktop_eye._normalize_dpi_rect(0, 0, 3840, 2160, 192)
+        self.assertEqual(g192["dpi_scale"], 2.0)
+        self.assertEqual(g192["logical_rect"]["width"], 1920)
+        self.assertEqual(g192["logical_rect"]["height"], 1080)
+
+        self.assertIsNone(desktop_eye._normalize_dpi_rect(10, 10, 10, 50, 96))
+        self.assertIsNone(desktop_eye._normalize_dpi_rect(50, 20, 10, 80, 144))
+
+    def test_encode_rgb_png_produces_valid_rgb_png(self):
+        rgb = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
+        raw = desktop_eye._encode_rgb_png(2, 2, rgb)
+        self.assertIsNotNone(raw)
+        self.assertTrue(raw.startswith(desktop_eye.PNG_SIGNATURE))
+        self.assertEqual(desktop_eye._png_dimensions(raw), (2, 2))
+        self.assertIsNone(desktop_eye._encode_rgb_png(2, 2, b"short"))
+
+    def test_win32_backend_summary_and_capture_include_normalized_geometry(self):
+        geometry = desktop_eye._normalize_dpi_rect(0, 0, 1500, 900, 144)
+        fake_window = {
+            "app_name": "Code.exe",
+            "app_class": "Chrome_WidgetWin_1",
+            "title": "README.md - Visual Studio Code",
+            "geometry": geometry,
+        }
+        fake_png = desktop_eye._build_mock_png(8, 8)
+        with (
+            mock.patch.object(
+                desktop_eye,
+                "_win32_active_window",
+                return_value=(fake_window, 12345, None),
+            ),
+            mock.patch.object(
+                desktop_eye,
+                "_win32_capture_png",
+                return_value=(fake_png, None),
+            ) as mock_capture,
+        ):
+            summary = desktop_eye._handle_request({"mode": "summary", "backend": "win32"})
+            self.assertEqual(summary["status"], "ok")
+            self.assertEqual(summary["backend"], "win32")
+            self.assertFalse(summary["active_window"]["sensitive"])
+            self.assertEqual(summary["active_window"]["geometry"]["dpi_scale"], 1.5)
+            mock_capture.assert_not_called()
+
+            capture = desktop_eye._handle_request({"mode": "capture", "backend": "win32"})
+            self.assertEqual(capture["status"], "ok")
+            self.assertEqual(capture["backend"], "win32")
+            self.assertEqual(capture["window"]["geometry"]["logical_rect"]["width"], 1000)
+            self.assertEqual(capture["sha256"], hashlib.sha256(fake_png).hexdigest())
+            mock_capture.assert_called_once_with(12345, geometry)
+
+    def test_win32_sensitive_window_denies_before_capture(self):
+        uac_window = {
+            "app_name": "consent.exe",
+            "app_class": "Credential Dialog Xaml Host",
+            "title": "User Account Control - Approve Elevation",
+            "geometry": desktop_eye._normalize_dpi_rect(100, 100, 900, 700, 144),
+        }
+        with (
+            mock.patch.object(
+                desktop_eye,
+                "_win32_active_window",
+                return_value=(uac_window, 999, None),
+            ),
+            mock.patch.object(
+                desktop_eye,
+                "_win32_capture_png",
+                side_effect=AssertionError("must never capture sensitive Win32 window"),
+            ),
+        ):
+            denied = desktop_eye._handle_request({"mode": "capture", "backend": "win32"})
+        self.assertEqual(denied["status"], "denied")
+        self.assertEqual(denied["error_code"], "SENSITIVE_WINDOW_DENIED")
+        self.assertEqual(denied["denied_reason"], "auth_dialog")
+        self.assertEqual(denied["window"]["title"], "[REDACTED_SENSITIVE_WINDOW]")
+        self.assertNotIn("Approve Elevation", json.dumps(denied, ensure_ascii=False))
+        self.assertNotIn("image_base64", denied)
+
+
 if __name__ == "__main__":
     unittest.main()

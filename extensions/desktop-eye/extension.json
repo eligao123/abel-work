@@ -6,5 +6,5 @@
   "effect_tier": "gated",
   "timeout_ms": 10000,
   "capabilities": ["desktop_read"],
-  "description": "Read-only Linux desktop observer with sensitive-window Fail-Closed filtering"
+  "description": "Read-only Linux and Windows desktop observer with high-DPI normalization and sensitive-window Fail-Closed filtering"
 }

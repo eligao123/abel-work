@@ -991,7 +991,22 @@ fn kill_process_group(pgid: u32) -> Result<(), String> {
     Err(format!("failed to signal extension process group: {error}"))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_process_group(pgid: u32) -> Result<(), String> {
+    if pgid == 0 || pgid == std::process::id() {
+        return Err(format!("refusing to signal invalid pid={pgid}"));
+    }
+    let pid = pgid.to_string();
+    let _ = Command::new("taskkill")
+        .args(["/PID", pid.as_str(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_process_group(_pgid: u32) -> Result<(), String> {
     Err("process group kill is unsupported on this platform".to_string())
 }
@@ -1731,11 +1746,41 @@ impl ExtManager {
             }
         }
         let timeout_ms = record.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+        #[cfg(windows)]
+        let mut command = {
+            let is_python = abs_entrypoint
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+            if is_python {
+                let mut cmd = Command::new("python");
+                cmd.arg(&abs_entrypoint);
+                cmd
+            } else {
+                Command::new(&abs_entrypoint)
+            }
+        };
+        #[cfg(not(windows))]
         let mut command = Command::new(&abs_entrypoint);
         command.current_dir(&data_dir);
         command.env_clear();
-        command.env("PATH", "/usr/bin:/bin");
-        command.env("LC_ALL", "C.UTF-8");
+        #[cfg(unix)]
+        {
+            command.env("PATH", "/usr/bin:/bin");
+            command.env("LC_ALL", "C.UTF-8");
+        }
+        #[cfg(windows)]
+        {
+            command.env("PYTHONUTF8", "1");
+            command.env("PYTHONIOENCODING", "utf-8");
+            for &key in &["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "PATH"] {
+                if let Some(value) = std::env::var_os(key) {
+                    if !value.is_empty() {
+                        command.env(key, value);
+                    }
+                }
+            }
+        }
         command.env("ABEL_EXT_ID", &ext_id);
         command.env("ABEL_EXT_VERSION", &active_version);
         command.env("ABEL_EXT_DATA_DIR", &data_dir);
@@ -1759,6 +1804,12 @@ impl ExtManager {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
         let mut active_table = lock_mutex(&self.inner.active_processes);
         let mut child = match command.spawn() {
