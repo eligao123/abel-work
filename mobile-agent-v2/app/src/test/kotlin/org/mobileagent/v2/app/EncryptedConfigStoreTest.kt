@@ -285,14 +285,15 @@ class EncryptedConfigStoreTest {
             assertEquals(FIXTURE_KEY, saved.apiKey)
             assertEquals(maxOf(123_456L, tier.tokenLimit.toLong()), saved.dailyTokenLimit)
         }
-        assertEquals(2_000_000L, config.saveTaskTokenBudgetTier(TaskTokenBudgetTier.STANDARD_100K).dailyTokenLimit)
+        assertEquals(20_000_000L, config.saveTaskTokenBudgetTier(TaskTokenBudgetTier.STANDARD_100K).dailyTokenLimit)
     }
 
     @Test
-    fun `legacy 32 and 128 step limits migrate to 64 and 512 while explicit post-migration limits stay intact`() {
+    fun `legacy 32-64 and 128-512 step limits migrate to 128 and 1024 while explicit post-migration limits stay intact`() {
         val defaults = EncryptedConfigStore.CloudSettings()
-        assertEquals(64L, defaults.taskStepLimit)
-        assertEquals(512L, defaults.dailyStepLimit)
+        assertEquals(128L, defaults.taskStepLimit)
+        assertEquals(1_024L, defaults.dailyStepLimit)
+        assertEquals(50_000_000L, defaults.dailyTokenLimit)
 
         val legacyFile = directory.resolve("legacy-step-limits")
         val legacyPayload = """
@@ -308,14 +309,14 @@ class EncryptedConfigStoreTest {
         Files.write(legacyFile, Base64.getEncoder().encode(ciphertext))
 
         val migrated = store(legacyFile).load()
-        assertEquals(64L, migrated.taskStepLimit)
-        assertEquals(512L, migrated.dailyStepLimit)
+        assertEquals(128L, migrated.taskStepLimit)
+        assertEquals(1_024L, migrated.dailyStepLimit)
 
-        // Saving explicit 32 / 128 on v2 schema must be preserved without re-migrating.
-        val v2File = directory.resolve("explicit-step-limits")
+        // Saving explicit 32 / 128 on v3 schema must be preserved without re-migrating.
+        val v3File = directory.resolve("explicit-step-limits")
         val custom = EncryptedConfigStore.CloudSettings(taskStepLimit = 32L, dailyStepLimit = 128L)
-        store(v2File).save(custom, FIXTURE_KEY)
-        val reloaded = store(v2File).load()
+        store(v3File).save(custom, FIXTURE_KEY)
+        val reloaded = store(v3File).load()
         assertEquals(32L, reloaded.taskStepLimit)
         assertEquals(128L, reloaded.dailyStepLimit)
     }

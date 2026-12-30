@@ -6,6 +6,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mobileagent.v2.app.buildQuickModelChoices
 import org.mobileagent.v2.app.formatChatModelSummary
+import org.mobileagent.v2.app.orchestration.MarsRootOrchestrator
+import org.mobileagent.v2.app.video.VideoAspectRatio
+import org.mobileagent.v2.app.video.VideoRenderProgress
+import org.mobileagent.v2.app.video.VideoRenderStage
 import org.mobileagent.v2.app.ui.motion.MarsPerformanceMode
 import org.mobileagent.v2.app.ui.motion.MarsSpringPhysics
 import org.mobileagent.v2.app.ui.theme.MarsDimens
@@ -159,5 +163,43 @@ class UiRedesignMotionAndModelCheckTest {
             timeline.contains("timelineRoot.background = AmbientSheenDrawable"),
             "ambient sheen must render on timelineRoot behind the particle planet",
         )
+    }
+
+    @Test
+    fun `structural ids stay intact, video follow-up stays in chat, and progress card computes percent safely`() {
+        val chatStore = source("chat/ChatHistoryStore.kt")
+        assertTrue(chatStore.contains("STRUCTURAL_ID_FIELD"))
+        assertTrue(chatStore.contains("findSessionByIdOrPrefix"))
+        assertTrue(chatStore.contains("createInheritedSession"))
+
+        val orchestrator = source("terminal/WorkstationAgentOrchestrator.kt")
+        assertTrue(orchestrator.contains("[REDACTED_PHONE]"))
+        assertTrue(orchestrator.contains("DEFAULT_MAX_ROUNDS: Int = 40"))
+
+        assertTrue(MarsRootOrchestrator.shouldKeepVideoRenderInChat("OK 没问题", "《侠女的诞生》6页竖屏分镜渲染管线"))
+        assertTrue(MarsRootOrchestrator.shouldKeepVideoRenderInChat("继续生成视频", null))
+        assertFalse(MarsRootOrchestrator.shouldKeepVideoRenderInChat("帮我写一个 python 脚本调用 ffmpeg 剪视频", "视频脚本"))
+
+        val progress = VideoRenderProgress(
+            videoId = "vid_test",
+            title = "侠女的诞生",
+            aspectRatio = VideoAspectRatio.PORTRAIT_9_16,
+            stage = VideoRenderStage.RENDERING,
+            progress = 1.4f,
+            currentSlide = 3,
+            totalSlides = 6,
+            detail = "正在逐帧渲染编码",
+            startedAtMs = 1_000L,
+            updatedAtMs = 15_200L,
+        )
+        assertEquals(100, progress.percent)
+        assertEquals(2, progress.stage.stepIndex)
+        assertEquals("渲染", progress.stage.labelZh)
+        assertEquals(0, progress.copy(progress = -0.5f).percent)
+
+        val progressCard = source("video/VideoRenderProgressCardView.kt")
+        assertTrue(progressCard.contains("VideoAspectRatio.PORTRAIT_9_16"))
+        assertTrue(progressCard.contains("VideoAspectRatio.LANDSCAPE_16_9"))
+        assertTrue(progressCard.contains("VideoAspectRatio.SQUARE_1_1"))
     }
 }

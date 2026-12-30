@@ -138,6 +138,50 @@ class ChatHistoryStore(
 
     fun listSessions(): List<ChatSession> = store.transaction { query(SESSION_LIST).map(::decodeSession) }
 
+    fun findSessionByIdOrPrefix(idOrPrefix: String): ChatSession? {
+        val cleaned = idOrPrefix.trim().removePrefix("conversation://").trim()
+        if (cleaned.isEmpty()) return null
+        val sessions = listSessions()
+        sessions.firstOrNull { it.sessionId.equals(cleaned, ignoreCase = true) }?.let { return it }
+        if (cleaned.length < 6) return null
+        return sessions.firstOrNull { it.sessionId.startsWith(cleaned, ignoreCase = true) }
+    }
+
+    fun buildInheritedContextPrompt(
+        source: ChatSession,
+        maxMessages: Int = 8,
+        maxChars: Int = 2_400,
+    ): String {
+        val recent = loadMessages(source.sessionId, limit = (maxMessages * 2).coerceAtLeast(16))
+            .filter { (it.role == ChatRole.USER || it.role == ChatRole.ASSISTANT) && it.kind == ChatMessageKind.TEXT && it.content.isNotBlank() }
+            .takeLast(maxMessages)
+        val header = "【继承自旧对话】标题：${source.title}\n来源会话 ID：${source.sessionId}\n"
+        if (recent.isEmpty()) return "${header}暂无可摘要的文本消息，你可以继续在此对话中推进。"
+        val lines = mutableListOf<String>()
+        var used = header.length + 24
+        for (msg in recent) {
+            val speaker = if (msg.role == ChatRole.USER) "用户" else "Abel"
+            val snippet = msg.content.replace(Regex("\\s+"), " ").trim().take(280)
+            val line = "- $speaker：$snippet"
+            if (used + line.length + 1 > maxChars && lines.isNotEmpty()) break
+            lines += line
+            used += line.length + 1
+        }
+        return buildString {
+            append(header)
+            append("\n近期关键上下文：\n")
+            append(lines.joinToString("\n"))
+        }
+    }
+
+    fun createInheritedSession(sourceSessionIdOrPrefix: String): Pair<ChatSession, ChatSession>? {
+        val source = findSessionByIdOrPrefix(sourceSessionIdOrPrefix) ?: return null
+        val summary = buildInheritedContextPrompt(source)
+        val created = createSession("续接 · ${source.title.take(24)}")
+        appendMessage(created.sessionId, ChatRole.ASSISTANT, ChatMessageKind.TEXT, summary)
+        return created to source
+    }
+
     /** 创建 24h 临时旁路会话（session_kind = SIDE，不进入主会话列表）。 */
     fun createSideSession(
         parentSessionId: String,
@@ -681,6 +725,9 @@ class ChatHistoryStore(
             """(?:密码|口令|密钥)(?:是|为|[：:＝=])\s*["'“‘]?[^\s，。；"'”’]+""",
         )
         private val PRIVATE_KEY = Regex("(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\z)")
+        private val STRUCTURAL_ID_FIELD = Regex(
+            "^(?:runId|approvalId|sessionId|parentSessionId|videoId|taskId|messageId|assetId|jobId|cardId)$",
+        )
         private val CREDENTIAL_FIELD = Regex(
             "(?i)authorization|bearer|x-goog-api-key|api[-_ ]?key|password|passcode|pin|otp|secret|cvv|ssn|private[-_ ]?key|" +
                 "(?:access|refresh|auth|session)[-_ ]?token|密码|口令|密钥|验证码",
@@ -708,7 +755,11 @@ class ChatHistoryStore(
         private fun redactJson(value: Any?): Any? = when (value) {
             is Map<*, *> -> value.entries.associate { (key, item) ->
                 val label = key as String
-                clean(label) to if (item != null && CREDENTIAL_FIELD.matches(label)) "[REDACTED]" else redactJson(item)
+                clean(label) to when {
+                    item != null && CREDENTIAL_FIELD.matches(label) -> "[REDACTED]"
+                    item is String && STRUCTURAL_ID_FIELD.matches(label) -> item
+                    else -> redactJson(item)
+                }
             }
             is List<*> -> value.map(::redactJson)
             is String -> clean(value)

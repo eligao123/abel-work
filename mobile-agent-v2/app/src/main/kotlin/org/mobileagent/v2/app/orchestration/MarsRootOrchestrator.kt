@@ -581,7 +581,14 @@ class MarsRootOrchestrator(
             }
             is SemanticRoutingOutcome.Routed ->
                 if (!isCurrentTurn()) halted(outcome.result.usage)
-                else routeModelResult(outcome.result, handoff, request.routeContext, canDispatch).also { decision ->
+                else routeModelResult(
+                    outcome.result,
+                    handoff,
+                    request,
+                    isCurrentTurn,
+                    canDispatch,
+                    resolvedVariant,
+                ).also { decision ->
                     if (resolvedVariant != null && !resolvedVariant.isGeneral) {
                         val status = if (decision is OrchestrationDecision.Blocked) {
                             VariantTurnOutcome.TIMEOUT_OR_ERROR
@@ -603,9 +610,12 @@ class MarsRootOrchestrator(
     private fun routeModelResult(
         result: SemanticRouteResult,
         original: SlowBrainHandoffRequest,
-        context: FastBrainRouteContext,
+        request: OrchestrationRequest,
+        isCurrentTurn: () -> Boolean,
         canDispatch: () -> Boolean,
+        resolvedVariant: ResolvedVariant? = null,
     ): OrchestrationDecision {
+        val context = request.routeContext
         val usage = result.usage.takeIf(TokenUsage::isExactAndNonNegative)
             ?: return OrchestrationDecision.Blocked("SEMANTIC_USAGE_INVALID", "语义路由未提供有效用量，任务未派发。")
         val purchaseGoal = result.normalizedGoal?.takeIf(PurchasePreparation::matches)
@@ -641,10 +651,16 @@ class MarsRootOrchestrator(
             result.targetApp.isNullOrBlank() &&
             !TextConversationIntent.requestsDeviceControl(original.originalGoal) &&
             (WebResearchPlan.isTechnicalResearch(original.originalGoal) || TextConversationIntent.isExplicitWebSearch(original.originalGoal))
+        val videoRenderFollowUp = result.route == OrchestrationRoute.WORKSTATION &&
+            shouldKeepVideoRenderInChat(original.originalGoal, result.normalizedGoal)
         val route = when {
             purchaseGoal != null -> OrchestrationRoute.MODE1_GUI
+            videoRenderFollowUp -> OrchestrationRoute.CHAT
             useWebResearch || preferBackgroundResearch -> OrchestrationRoute.WEB_RESEARCH
             else -> result.route
+        }
+        if (videoRenderFollowUp) {
+            return chat(request, original.originalGoal, isCurrentTurn, resolvedVariant)
         }
         val task = when (route) {
             OrchestrationRoute.MODE1_GUI -> result.normalizedGoal?.takeIf(String::isNotBlank)?.let { goal ->
@@ -863,6 +879,13 @@ class MarsRootOrchestrator(
             RegexOption.IGNORE_CASE,
         )
         private val VARIANT_CORRECTION_CUES = listOf("不对", "错了", "重来", "重新来", "搞错了", "不是这样")
+        private val VIDEO_RENDER_CUES = Regex("(?i)(?:视频|分镜|短片|出片|mp4|渲染管线|video_render)")
+        private val EXPLICIT_CODE_CUES = Regex("(?i)(?:/pc|写脚本|写代码|python|ffmpeg|node|bash|shell|单元测试)")
+
+        internal fun shouldKeepVideoRenderInChat(originalGoal: String, normalizedGoal: String?): Boolean {
+            val combined = "${originalGoal} ${normalizedGoal.orEmpty()}"
+            return VIDEO_RENDER_CUES.containsMatchIn(combined) && !EXPLICIT_CODE_CUES.containsMatchIn(originalGoal)
+        }
     }
 
 }

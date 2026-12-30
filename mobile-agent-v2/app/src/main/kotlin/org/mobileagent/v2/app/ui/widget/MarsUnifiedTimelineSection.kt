@@ -38,6 +38,8 @@ import org.mobileagent.v2.app.swarm.SwarmRunSummaryCodec
 import org.mobileagent.v2.app.chat.ChatCopySanitizer
 import org.mobileagent.v2.app.video.VideoDeliveryCardPayload
 import org.mobileagent.v2.app.video.VideoDeliveryCardView
+import org.mobileagent.v2.app.video.VideoRenderProgress
+import org.mobileagent.v2.app.video.VideoRenderProgressCardView
 import org.mobileagent.v2.app.video.VideoGalleryExporter
 import org.mobileagent.v2.app.video.VideoPlayerDialog
 import org.mobileagent.v2.app.chat.ChatMessage
@@ -293,6 +295,7 @@ internal class MarsUnifiedTimelineSection(
     private val pinnedWorkstreamsProvider: () -> List<WorkstreamState> = { emptyList() },
     private val onResumeWorkstream: (WorkstreamState) -> Unit = {},
     private val voiceDuplexArbiter: VoiceDuplexLevelArbiter = VoiceDuplexLevelArbiter(),
+    private val onStopVideoRender: () -> Unit = {},
 ) {
     private var developerMode = showDeveloperEntries(developerModeEnabled, elderCare)
     private val density = activity.resources.displayMetrics.density
@@ -332,6 +335,8 @@ internal class MarsUnifiedTimelineSection(
     private val jumpToBottomButton = TextView(activity)
     private val persistedList = LinearLayout(activity)
     private val liveTaskHost = LinearLayout(activity)
+    private val liveVideoProgressCard = VideoRenderProgressCardView(activity) { onResetEmergencyStopOrCancelVideo() }
+    private fun onResetEmergencyStopOrCancelVideo() = onStopVideoRender()
     private val liveTaskCard = MarsTaskCardView(activity)
     private val liveTimeoutCopy = TextView(activity)
     private val liveTraceDisclosure = ExecutionTraceDisclosure()
@@ -517,6 +522,10 @@ internal class MarsUnifiedTimelineSection(
             visibility = View.GONE
         }
         container.addView(timelineStatus, matchWrap())
+
+        // Live video render progress card (shown during active local MP4 render, hidden when delivered/stopped)
+        liveVideoProgressCard.visibility = View.GONE
+        container.addView(liveVideoProgressCard, matchWrap().apply { topMargin = dp(MarsDimens.TIMELINE_ITEM_GAP_DP) })
 
         // Live foreground control card (TASK_CARD) + collapsible trace + in-place amber handoff
         liveTaskHost.apply {
@@ -814,6 +823,7 @@ internal class MarsUnifiedTimelineSection(
         }
         jumpToBottomButton.setTextColor(next.textPrimary)
         jumpToBottomButton.background = MarsDrawables.matteCapsule(activity, next.surfaceElevated, next.borderSubtle, 1f)
+        liveVideoProgressCard.applyPalette(next)
         val statusTextSize = if (runtime.elderCare) 23f else MarsType.BODY_SP
         emptyGreeting.setTextColor(next.textPrimary)
         emptyHint.setTextColor(next.textSecondary)
@@ -2337,11 +2347,19 @@ internal class MarsUnifiedTimelineSection(
 
             val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
             if (payload.status == ReviewDecisionStatus.PENDING) {
-                val confirm = cardActionButton("确认保留", MarsSemantic.SUCCESS) {
+                lateinit var confirm: TextView
+                lateinit var rollback: TextView
+                confirm = cardActionButton("确认保留", MarsSemantic.SUCCESS) {
+                    confirm.isEnabled = false
+                    rollback.isEnabled = false
+                    confirm.text = "确认中…"
                     onConfirmProjectDelivery(payload.runId)
                 }
                 actionButtons += confirm to MarsSemantic.SUCCESS
-                val rollback = cardActionButton("一键回滚", MarsSemantic.DANGER) {
+                rollback = cardActionButton("一键回滚", MarsSemantic.DANGER) {
+                    confirm.isEnabled = false
+                    rollback.isEnabled = false
+                    rollback.text = "回滚中…"
                     onRollbackProjectDelivery(payload.runId)
                 }
                 actionButtons += rollback to MarsSemantic.DANGER
@@ -2868,6 +2886,27 @@ internal class MarsUnifiedTimelineSection(
     fun updatePinnedWorkstreams(items: List<WorkstreamState>) {
         pinnedWorkstreamsCache = items
         bindPinnedWorkstreamCapsules()
+    }
+
+    fun updateVideoRenderProgress(progress: VideoRenderProgress?) {
+        val wasVisible = liveVideoProgressCard.visibility == View.VISIBLE
+        if (progress == null) {
+            if (wasVisible) {
+                org.mobileagent.v2.app.ui.motion.MarsMotionKit.beginSpringTransition(container)
+                liveVideoProgressCard.visibility = View.GONE
+            }
+            return
+        }
+        liveVideoProgressCard.bind(progress)
+        if (!wasVisible) {
+            org.mobileagent.v2.app.ui.motion.MarsMotionKit.beginSpringTransition(container)
+            liveVideoProgressCard.visibility = View.VISIBLE
+            if (!userScrolledUp) {
+                scrollView.post {
+                    if (!activity.isDestroyed) scrollView.fullScroll(View.FOCUS_DOWN)
+                }
+            }
+        }
     }
 
     fun refreshPinnedWorkstreams() {

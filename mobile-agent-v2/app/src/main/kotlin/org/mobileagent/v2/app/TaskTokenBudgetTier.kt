@@ -5,13 +5,13 @@ import org.mobileagent.v2.spi.Clock
 import org.mobileagent.v2.spi.SqliteStore
 
 enum class TaskTokenBudgetTier(val label: String, val tokenLimit: Int) {
-    STANDARD_100K("100k", 100_000),
-    EXTENDED_300K("300k", 300_000),
-    UNLIMITED("不限", 2_000_000);
+    STANDARD_100K("500k", 500_000),
+    EXTENDED_300K("2M", 2_000_000),
+    UNLIMITED("不限", 20_000_000);
 
     internal val stopMessage: String
         get() = when (this) {
-            UNLIMITED -> "已触发防死循环高水位保护（200 万 Token），任务已安全停止。"
+            UNLIMITED -> "已触发防死循环高水位保护（2000 万 Token），任务已安全停止。"
             else -> "已达当前单任务 Token 档位上限（$label），可在设置 → 高级中调高档位。"
         }
 

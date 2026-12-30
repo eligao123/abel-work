@@ -30,6 +30,14 @@ interface VideoStoryboardRenderer {
         outputDir: File,
         isCancelled: () -> Boolean,
     ): VideoRenderOutcome
+
+    fun render(
+        request: VideoStoryboardRequest,
+        sessionId: String?,
+        outputDir: File,
+        isCancelled: () -> Boolean,
+        onProgress: (VideoRenderProgress) -> Unit,
+    ): VideoRenderOutcome = render(request, sessionId, outputDir, isCancelled)
 }
 
 /**
@@ -57,8 +65,46 @@ class AndroidNativeVideoRenderer(
         sessionId: String?,
         outputDir: File,
         isCancelled: () -> Boolean,
+    ): VideoRenderOutcome = render(request, sessionId, outputDir, isCancelled) {}
+
+    override fun render(
+        request: VideoStoryboardRequest,
+        sessionId: String?,
+        outputDir: File,
+        isCancelled: () -> Boolean,
+        onProgress: (VideoRenderProgress) -> Unit,
     ): VideoRenderOutcome {
         val startedAtMs = System.currentTimeMillis()
+        var lastEmitMs = 0L
+        val totalSlides = request.slides.size.coerceAtLeast(1)
+        fun emit(
+            stage: VideoRenderStage,
+            fraction: Float,
+            currentSlide: Int,
+            detail: String,
+            force: Boolean = false,
+        ) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastEmitMs < 180L) return
+            lastEmitMs = now
+            runCatching {
+                onProgress(
+                    VideoRenderProgress(
+                        videoId = request.videoId,
+                        title = request.title,
+                        aspectRatio = request.aspectRatio,
+                        stage = stage,
+                        progress = fraction.coerceIn(0f, 1f),
+                        currentSlide = currentSlide,
+                        totalSlides = totalSlides,
+                        detail = detail,
+                        startedAtMs = startedAtMs,
+                        updatedAtMs = now,
+                    ),
+                )
+            }
+        }
+        emit(VideoRenderStage.ASSETS, 0.05f, 1, "正在准备分镜素材…", force = true)
         if (isCancelled() || emergencyStopBus.isKilled()) {
             return VideoRenderOutcome.Failure(VideoJobStatus.CANCELLED_ESTOP, VideoStoryboardPolicy.ERR_ESTOP, "已急停，取消渲染。")
         }
@@ -140,6 +186,7 @@ class AndroidNativeVideoRenderer(
             val shouldSpeak = effectiveRequest.enableNarration &&
                 effectiveRequest.voiceStyle != VideoVoiceStyle.SILENT &&
                 effectiveRequest.slides.any { it.narration.isNotBlank() }
+            emit(VideoRenderStage.AUDIO, 0.30f, 0, if (shouldSpeak) "正在合成旁白配音…" else "正在准备背景音轨…", force = true)
             val slideAudioPcm = if (shouldSpeak) {
                 runCatching {
                     narrationSynthesizer.synthesizeSlides(
@@ -196,6 +243,7 @@ class AndroidNativeVideoRenderer(
             }
 
             // 4. Pre-encode AAC packets so muxer never stalls waiting for dual track formats.
+            emit(VideoRenderStage.AUDIO, 0.42f, 0, "正在混音并编码音轨…", force = true)
             val aacTrack = if (finalAudioPcm.isNotEmpty()) {
                 runCatching { encodeAacPackets(finalAudioPcm, WavPcmParser.TARGET_SAMPLE_RATE, isCancelled) }.getOrNull()
             } else {
@@ -206,6 +254,7 @@ class AndroidNativeVideoRenderer(
             }
 
             // 5. Render video frames (try hardware InputSurface direct-draw first, else graceful YUV420 fallback).
+            emit(VideoRenderStage.RENDERING, 0.48f, 1, "正在初始化画布与编码器…", force = true)
             val width = effectiveRequest.aspectRatio.widthPx
             val height = effectiveRequest.aspectRatio.heightPx
             val fps = effectiveRequest.fps
@@ -321,6 +370,10 @@ class AndroidNativeVideoRenderer(
                             slideRenderer = slideRenderer,
                             aacTrack = aacTrack,
                             isCancelled = isCancelled,
+                            onFrameProgress = { frameIdx, slideIdx ->
+                                val f = 0.48f + 0.44f * (frameIdx.toFloat() / totalFrames.toFloat()).coerceIn(0f, 1f)
+                                emit(VideoRenderStage.RENDERING, f, slideIdx + 1, "正在逐帧渲染编码 (${frameIdx + 1}/$totalFrames)")
+                            },
                         )
                     }.getOrNull()
                 } else {
@@ -341,6 +394,10 @@ class AndroidNativeVideoRenderer(
                             slideRenderer = slideRenderer,
                             aacTrack = aacTrack,
                             isCancelled = isCancelled,
+                            onFrameProgress = { frameIdx, slideIdx ->
+                                val f = 0.48f + 0.44f * (frameIdx.toFloat() / totalFrames.toFloat()).coerceIn(0f, 1f)
+                                emit(VideoRenderStage.RENDERING, f, slideIdx + 1, "正在逐帧渲染编码 (${frameIdx + 1}/$totalFrames)")
+                            },
                         )
                     }.getOrNull()
                 } else {
@@ -363,6 +420,10 @@ class AndroidNativeVideoRenderer(
                         slideRenderer = slideRenderer,
                         aacTrack = aacTrack,
                         isCancelled = isCancelled,
+                        onFrameProgress = { frameIdx, slideIdx ->
+                            val f = 0.48f + 0.44f * (frameIdx.toFloat() / totalFrames.toFloat()).coerceIn(0f, 1f)
+                            emit(VideoRenderStage.RENDERING, f, slideIdx + 1, "正在逐帧渲染编码 (${frameIdx + 1}/$totalFrames)")
+                        },
                     )
                 }
             } finally {
@@ -375,6 +436,7 @@ class AndroidNativeVideoRenderer(
                 tempFile.delete()
                 return VideoRenderOutcome.Failure(VideoJobStatus.CANCELLED_ESTOP, VideoStoryboardPolicy.ERR_ESTOP, "已急停，已清理临时文件。")
             }
+            emit(VideoRenderStage.MUXING, 0.95f, totalSlides, "正在封装 MP4 并校验完整性…", force = true)
             val length = tempFile.length()
             if (length <= 0L || length > VideoStoryboardPolicy.MAX_OUTPUT_BYTES || !hasMp4FtypHeader(tempFile)) {
                 tempFile.delete()
@@ -465,6 +527,7 @@ class AndroidNativeVideoRenderer(
         slideRenderer: VideoSlideCanvasRenderer,
         aacTrack: EncodedAacTrack?,
         isCancelled: () -> Boolean,
+        onFrameProgress: (Int, Int) -> Unit = { _, _ -> },
     ): Boolean {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -501,6 +564,7 @@ class AndroidNativeVideoRenderer(
                 }
                 val slideFrames = slideFrameCounts[currentSlideIdx].coerceAtLeast(1)
                 val localFrame = (frameIdx - slideStartFrames[currentSlideIdx]).coerceAtLeast(0)
+                onFrameProgress(frameIdx, currentSlideIdx)
                 val slideProgress = (localFrame.toFloat() / slideFrames.toFloat()).coerceIn(0f, 1f)
                 val globalProgress = (frameIdx.toFloat() / (totalFrames - 1).coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                 val prevIdx = if (currentSlideIdx > 0 && localFrame < transitionFrames) currentSlideIdx - 1 else null
@@ -518,6 +582,7 @@ class AndroidNativeVideoRenderer(
                 )
                 val ptsUs = (frameIdx.toLong() * 1_000_000L) / fps.toLong()
                 check(pusher.drawBitmapAndSwap(bmp, ptsUs)) { "EGL frame swap failed" }
+                onFrameProgress(frameIdx, currentSlideIdx)
                 drainVideoEncoder(
                     videoCodec,
                     bufferInfo,
@@ -603,6 +668,7 @@ class AndroidNativeVideoRenderer(
         slideRenderer: VideoSlideCanvasRenderer,
         aacTrack: EncodedAacTrack?,
         isCancelled: () -> Boolean,
+        onFrameProgress: (Int, Int) -> Unit = { _, _ -> },
     ): Boolean {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -634,6 +700,7 @@ class AndroidNativeVideoRenderer(
                 }
                 val slideFrames = slideFrameCounts[currentSlideIdx].coerceAtLeast(1)
                 val localFrame = (frameIdx - slideStartFrames[currentSlideIdx]).coerceAtLeast(0)
+                onFrameProgress(frameIdx, currentSlideIdx)
                 val slideProgress = (localFrame.toFloat() / slideFrames.toFloat()).coerceIn(0f, 1f)
                 val globalProgress = (frameIdx.toFloat() / (totalFrames - 1).coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                 val prevIdx = if (currentSlideIdx > 0 && localFrame < transitionFrames) currentSlideIdx - 1 else null
@@ -654,6 +721,7 @@ class AndroidNativeVideoRenderer(
                 } finally {
                     inputSurface.unlockCanvasAndPost(canvas)
                 }
+                onFrameProgress(frameIdx, currentSlideIdx)
 
                 drainVideoEncoder(
                     videoCodec,
@@ -719,6 +787,7 @@ class AndroidNativeVideoRenderer(
         slideRenderer: VideoSlideCanvasRenderer,
         aacTrack: EncodedAacTrack?,
         isCancelled: () -> Boolean,
+        onFrameProgress: (Int, Int) -> Unit = { _, _ -> },
     ): Boolean {
         val yPlane = ByteArray(width * height)
         val uPlane = ByteArray((width / 2) * (height / 2))
@@ -743,6 +812,7 @@ class AndroidNativeVideoRenderer(
                 }
                 val slideFrames = slideFrameCounts[currentSlideIdx].coerceAtLeast(1)
                 val localFrame = (frameIdx - slideStartFrames[currentSlideIdx]).coerceAtLeast(0)
+                onFrameProgress(frameIdx, currentSlideIdx)
                 val slideProgress = (localFrame.toFloat() / slideFrames.toFloat()).coerceIn(0f, 1f)
                 val globalProgress = (frameIdx.toFloat() / (totalFrames - 1).coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
                 val prevIdx = if (currentSlideIdx > 0 && localFrame < transitionFrames) currentSlideIdx - 1 else null

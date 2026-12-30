@@ -138,6 +138,28 @@ internal class RuntimeCoreAssembler(
     private val managedPhoneToolStore: Lazy<ManagedPhoneStore> = lazy { ManagedPhoneStore.open(appContext) }
     private val hostAgentChatGateway: Lazy<V36ModuleChatTools.HostAgentChatGateway> =
         lazy { V36ModuleChatTools.AppHostAgentChatGateway(appContext) }
+    private val liveVideoProgressBySession = java.util.concurrent.ConcurrentHashMap<String, org.mobileagent.v2.app.video.VideoRenderProgress>()
+    private val videoProgressListeners = java.util.concurrent.CopyOnWriteArraySet<(String, org.mobileagent.v2.app.video.VideoRenderProgress?) -> Unit>()
+
+    fun currentVideoProgress(sessionId: String?): org.mobileagent.v2.app.video.VideoRenderProgress? =
+        sessionId?.let { liveVideoProgressBySession[it] }
+
+    fun addVideoProgressListener(listener: (String, org.mobileagent.v2.app.video.VideoRenderProgress?) -> Unit) {
+        videoProgressListeners.add(listener)
+    }
+
+    fun removeVideoProgressListener(listener: (String, org.mobileagent.v2.app.video.VideoRenderProgress?) -> Unit) {
+        videoProgressListeners.remove(listener)
+    }
+
+    private fun publishVideoProgress(sessionId: String?, progress: org.mobileagent.v2.app.video.VideoRenderProgress?) {
+        val sid = sessionId?.takeIf { it.isNotBlank() } ?: return
+        if (progress == null) liveVideoProgressBySession.remove(sid) else liveVideoProgressBySession[sid] = progress
+        taskHandler.post {
+            videoProgressListeners.forEach { it(sid, progress) }
+        }
+    }
+
     val webResearchJobs = WebResearchJobs(::notifyTimelineChanged, ::releaseEmbeddedNodeIfIdle)
 
     val activeTaskSteering: ActiveTaskSteering by lazy {
@@ -837,6 +859,7 @@ internal class RuntimeCoreAssembler(
             },
             frameSampler = videoPreviewFrameSampler,
             visionCritic = videoVisionPhysicsCritic,
+            onVideoProgress = ::publishVideoProgress,
         )
         org.mobileagent.v2.app.chat.tool.ChatImageGenerationTool.register(
             registry = serviceRegistry.chatToolRegistry,

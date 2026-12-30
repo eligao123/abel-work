@@ -157,4 +157,37 @@ class ChatHistoryStoreAndSoulTest {
             assertEquals(CloudSlowBrainProtocol.buildSemanticRouteRequestJson("fixture", "查天气"), onlyConsumer)
         }
     }
+
+    @Test
+    fun structuralRunIdSurvivesRedactionAndSessionInheritFindsByIdOrPrefix() {
+        JdbcSqliteStore.open(tempDir.resolve("inherit.db").toString()).use { db ->
+            val history = ChatHistoryStore(db)
+            val source = history.createSession("侠女的诞生")
+            val payload = StrictJsonCodec.encode(
+                mapOf(
+                    "runId" to "run_f8f47580046f",
+                    "sessionId" to source.sessionId,
+                    "note" to "联系电话 13800138000",
+                ),
+            )
+            history.appendMessage(source.sessionId, ChatRole.USER, ChatMessageKind.TEXT, "做个 6 页竖屏分镜视频")
+            history.appendMessage(source.sessionId, ChatRole.ASSISTANT, ChatMessageKind.WORKSTATION_DELIVERY_CARD, "交付完成", payload)
+
+            val savedPayload = history.loadMessages(source.sessionId)
+                .single { it.kind == ChatMessageKind.WORKSTATION_DELIVERY_CARD }.cardJson.orEmpty()
+            assertTrue(savedPayload.contains("run_f8f47580046f"), "structural runId must not be redacted: $savedPayload")
+            assertFalse(savedPayload.contains("13800138000"), "real phone number in free text must still be redacted")
+
+            assertEquals(source.sessionId, history.findSessionByIdOrPrefix("conversation://${source.sessionId}")?.sessionId)
+            assertEquals(source.sessionId, history.findSessionByIdOrPrefix(source.sessionId.take(8))?.sessionId)
+            assertNull(history.findSessionByIdOrPrefix(source.sessionId.take(4)))
+
+            val (created, resolvedSource) = checkNotNull(history.createInheritedSession(source.sessionId.take(8)))
+            assertEquals(source.sessionId, resolvedSource.sessionId)
+            assertTrue(created.title.startsWith("续接 · "))
+            val contextMsg = history.loadMessages(created.sessionId).single().content
+            assertTrue(contextMsg.contains(source.sessionId))
+            assertTrue(contextMsg.contains("做个 6 页竖屏分镜视频"))
+        }
+    }
 }

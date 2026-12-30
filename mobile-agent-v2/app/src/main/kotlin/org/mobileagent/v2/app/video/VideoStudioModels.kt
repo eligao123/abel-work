@@ -98,6 +98,29 @@ enum class VideoJobStatus(val labelZh: String) {
         get() = this == READY || this == FAILED || this == CANCELLED_ESTOP || this == CLOUD_PROPOSED
 }
 
+enum class VideoRenderStage(val stepIndex: Int, val labelZh: String) {
+    ASSETS(0, "素材"),
+    AUDIO(1, "配音"),
+    RENDERING(2, "渲染"),
+    MUXING(3, "封装"),
+}
+
+data class VideoRenderProgress(
+    val videoId: String,
+    val title: String,
+    val aspectRatio: VideoAspectRatio,
+    val stage: VideoRenderStage,
+    val progress: Float,
+    val currentSlide: Int,
+    val totalSlides: Int,
+    val detail: String,
+    val startedAtMs: Long,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+) {
+    val percent: Int
+        get() = (progress.coerceIn(0f, 1f) * 100f).toInt()
+}
+
 /** Eye-care warm ARGB palettes used by the video frame renderer (never pure black/white). */
 data class VideoThemeColors(
     val canvas: Int,

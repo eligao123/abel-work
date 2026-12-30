@@ -65,6 +65,7 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
     private val clearSearchButton = ImageView(context)
     private val searchResultsBox = LinearLayout(context)
     private val newSessionButton = TextView(context)
+    private val inheritByIdButton = TextView(context)
     private val groupModeToggle = TextView(context)
     private val topicFilterScroll = HorizontalScrollView(context)
     private val topicFilterRow = LinearLayout(context)
@@ -89,6 +90,7 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
 
     var onSearchSubmit: ((String) -> Unit)? = null
     var onCreateSession: (() -> Unit)? = null
+    var onInheritSessionById: (() -> Unit)? = null
     var onSelectSession: ((ChatSession) -> Unit)? = null
     var onManageSession: ((ChatSession) -> Unit)? = null
     var onOpenSearchHit: ((ChatSearchHit) -> Unit)? = null
@@ -159,17 +161,41 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         )
         headerArea.addView(headerTopRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
+        val createRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         newSessionButton.apply {
             text = "+ 新建对话"
-            contentDescription = "新建对话"
+            contentDescription = "新建对话，长按可按 ID 继承旧对话"
             setTouchTarget(MarsType.CAPTION_SP)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { onCreateSession?.invoke() }
+            setOnLongClickListener {
+                onInheritSessionById?.invoke()
+                true
+            }
         }
-        headerArea.addView(
+        inheritByIdButton.apply {
+            text = "按 ID 继承"
+            contentDescription = "粘贴旧对话 ID 新建并继承上下文"
+            setTouchTarget(MarsType.CAPTION_SP)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { onInheritSessionById?.invoke() }
+        }
+        createRow.addView(
             newSessionButton,
+            LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) },
+        )
+        createRow.addView(
+            inheritByIdButton,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+        )
+        headerArea.addView(
+            createRow,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) },
         )
 
@@ -463,6 +489,8 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
         groupModeToggle.background = MarsDrawables.matteCapsule(context, next.surfaceContainer, next.borderSubtle, 0.85f)
         newSessionButton.setTextColor(next.textPrimary)
         newSessionButton.background = MarsDrawables.matteCapsule(context, next.primaryActionFill, next.borderSubtle, 0.85f)
+        inheritByIdButton.setTextColor(next.textSecondary)
+        inheritByIdButton.background = MarsDrawables.matteCapsule(context, next.surfaceContainer, next.borderSubtle, 0.85f)
         themeSegment.applyPalette(next)
         if (sessionListBox.childCount != 0) {
             renderSessions(lastSessions, lastActiveSessionId)
@@ -608,8 +636,13 @@ internal class MarsWorkbenchDrawerView(context: Context) : FrameLayout(context) 
                 if (selected) typeface = Typeface.DEFAULT_BOLD
                 setTextColor(palette.textPrimary)
             }
-            val subText = session.topicSummary.takeIf { it.isNotBlank() && it != session.title }
-                ?: session.topicCategory.labelZh
+            val subText = buildString {
+                append(
+                    session.topicSummary.takeIf { it.isNotBlank() && it != session.title }
+                        ?: session.topicCategory.labelZh,
+                )
+                if (selected) append(" · ID ${session.sessionId.take(8)}（长按复制/继承）")
+            }
             val subView = TextView(context).apply {
                 text = subText
                 textSize = sizedText(MarsType.BADGE_SP)

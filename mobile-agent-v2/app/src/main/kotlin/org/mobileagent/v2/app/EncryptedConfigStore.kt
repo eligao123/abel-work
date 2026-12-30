@@ -54,7 +54,7 @@ class EncryptedConfigStore internal constructor(
         val baseUrl: String = "https://api.openai.com/v1",
         val model: String = "gpt-4o-mini",
         val taskStepLimit: Long = DEFAULT_TASK_STEP_LIMIT,
-        val dailyTokenLimit: Long = 2_000_000L,
+        val dailyTokenLimit: Long = DEFAULT_DAILY_TOKEN_LIMIT,
         val dailyStepLimit: Long = DEFAULT_DAILY_STEP_LIMIT,
         val apiKey: String? = null,
         val reasoningEffort: ReasoningEffort = ReasoningEffort.AUTO,
@@ -507,18 +507,26 @@ class EncryptedConfigStore internal constructor(
         val rawTaskStepLimit = values.getValue("taskStepLimit").toLong().also { require(it >= 0) }
         val rawDailyStepLimit = values.getValue("dailyStepLimit").toLong().also { require(it >= 0) }
         val taskStepLimit = if (stepLimitVersion < STEP_LIMIT_SCHEMA_VERSION &&
-            rawTaskStepLimit == LEGACY_DEFAULT_TASK_STEP_LIMIT
+            (rawTaskStepLimit == LEGACY_DEFAULT_TASK_STEP_LIMIT || rawTaskStepLimit == PREV_DEFAULT_TASK_STEP_LIMIT)
         ) {
             DEFAULT_TASK_STEP_LIMIT
         } else {
             rawTaskStepLimit
         }
         val dailyStepLimit = if (stepLimitVersion < STEP_LIMIT_SCHEMA_VERSION &&
-            rawDailyStepLimit == LEGACY_DEFAULT_DAILY_STEP_LIMIT
+            (rawDailyStepLimit == LEGACY_DEFAULT_DAILY_STEP_LIMIT || rawDailyStepLimit == PREV_DEFAULT_DAILY_STEP_LIMIT)
         ) {
             DEFAULT_DAILY_STEP_LIMIT
         } else {
             rawDailyStepLimit
+        }
+        val rawDailyTokenLimit = values.getValue("dailyTokenLimit").toLong().also { require(it >= 0) }
+        val dailyTokenLimit = if (stepLimitVersion < STEP_LIMIT_SCHEMA_VERSION &&
+            rawDailyTokenLimit == LEGACY_DEFAULT_DAILY_TOKEN_LIMIT
+        ) {
+            DEFAULT_DAILY_TOKEN_LIMIT
+        } else {
+            rawDailyTokenLimit
         }
         val decodedEmbeddingBaseUrl = values["embeddingBaseUrl"]?.takeIf { it.isNotEmpty() }?.let(::decodeField).orEmpty()
         val decodedEmbeddingApiKey = values["embeddingApiKey"]?.takeIf { it.isNotEmpty() }?.let(::decodeField).orEmpty()
@@ -531,7 +539,7 @@ class EncryptedConfigStore internal constructor(
             baseUrl = baseUrl,
             model = model,
             taskStepLimit = taskStepLimit,
-            dailyTokenLimit = values.getValue("dailyTokenLimit").toLong().also { require(it >= 0) },
+            dailyTokenLimit = dailyTokenLimit,
             dailyStepLimit = dailyStepLimit,
             apiKey = values["apiKey"]?.takeIf { it.isNotEmpty() }?.let { decodeField(it) },
             reasoningEffort = values["reasoningEffort"]?.let { value ->
@@ -720,13 +728,17 @@ class EncryptedConfigStore internal constructor(
     }
 
     companion object {
-        internal const val DEFAULT_TASK_STEP_LIMIT = 64L
-        internal const val DEFAULT_DAILY_STEP_LIMIT = 512L
+        internal const val DEFAULT_TASK_STEP_LIMIT = 128L
+        internal const val DEFAULT_DAILY_STEP_LIMIT = 1_024L
+        internal const val DEFAULT_DAILY_TOKEN_LIMIT = 50_000_000L
         const val DEFAULT_MARS_OPS_BASE_URL = "http://127.0.0.1:9100"
         val DEFAULT_GITHUB_OTA_REPO: String = BuildConfig.DEFAULT_GITHUB_OTA_REPO
         private const val LEGACY_DEFAULT_TASK_STEP_LIMIT = 32L
+        private const val PREV_DEFAULT_TASK_STEP_LIMIT = 64L
         private const val LEGACY_DEFAULT_DAILY_STEP_LIMIT = 128L
-        private const val STEP_LIMIT_SCHEMA_VERSION = 2
+        private const val PREV_DEFAULT_DAILY_STEP_LIMIT = 512L
+        private const val LEGACY_DEFAULT_DAILY_TOKEN_LIMIT = 2_000_000L
+        private const val STEP_LIMIT_SCHEMA_VERSION = 3
         private const val CONFIG_FILE = "v2-cloud-config.enc"
         private const val KEY_ALIAS = "org.mobileagent.v2.app.cloud-config.aes"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"

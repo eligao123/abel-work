@@ -235,6 +235,7 @@ internal object VideoStudioChatTools {
         onVideoDelivered: (sessionId: String?, payload: VideoDeliveryCardPayload) -> Unit = { _, _ -> },
         frameSampler: HtmlSlideFrameSampler? = null,
         visionCritic: VisionPhysicsCriticClient? = null,
+        onVideoProgress: (sessionId: String?, progress: VideoRenderProgress?) -> Unit = { _, _ -> },
     ) {
         registry.register(DIRECTOR_GUIDE_SPEC, { true }) { call, _ -> executeDirectorGuide(call) }
         registry.register(PREVIEW_CHECK_SPEC, { !emergencyStopBus.isKilled() }) { call, _ ->
@@ -259,6 +260,7 @@ internal object VideoStudioChatTools {
                     emergencyStopBus = emergencyStopBus,
                     elderCareProvider = elderCareProvider,
                     onVideoDelivered = onVideoDelivered,
+                    onVideoProgress = onVideoProgress,
                 )
             },
         )
@@ -276,6 +278,7 @@ internal object VideoStudioChatTools {
                     emergencyStopBus = emergencyStopBus,
                     elderCareProvider = elderCareProvider,
                     onVideoDelivered = onVideoDelivered,
+                    onVideoProgress = onVideoProgress,
                 )
             },
         )
@@ -510,6 +513,7 @@ internal object VideoStudioChatTools {
         emergencyStopBus: EmergencyStopBus,
         elderCareProvider: () -> Boolean,
         onVideoDelivered: (sessionId: String?, payload: VideoDeliveryCardPayload) -> Unit,
+        onVideoProgress: (sessionId: String?, progress: VideoRenderProgress?) -> Unit = { _, _ -> },
     ): ChatToolExecutionResult {
         if (emergencyStopBus.isKilled()) {
             return error("blocked_estop", VideoStoryboardPolicy.ERR_ESTOP, "当前处于急停状态，已禁止生成视频。")
@@ -577,12 +581,31 @@ internal object VideoStudioChatTools {
             }
         }
 
-        val outcome = renderer.render(
-            request = validated,
-            sessionId = context.sessionId,
-            outputDir = outputDir,
-            isCancelled = { emergencyStopBus.isKilled() || !context.isCurrent() },
+        onVideoProgress(
+            context.sessionId,
+            VideoRenderProgress(
+                videoId = validated.videoId,
+                title = validated.title,
+                aspectRatio = validated.aspectRatio,
+                stage = VideoRenderStage.ASSETS,
+                progress = 0.04f,
+                currentSlide = 1,
+                totalSlides = validated.slides.size,
+                detail = "已创建渲染任务，准备素材…",
+                startedAtMs = System.currentTimeMillis(),
+            ),
         )
+        val outcome = try {
+            renderer.render(
+                request = validated,
+                sessionId = context.sessionId,
+                outputDir = outputDir,
+                isCancelled = { emergencyStopBus.isKilled() || !context.isCurrent() },
+                onProgress = { progress -> onVideoProgress(context.sessionId, progress) },
+            )
+        } finally {
+            onVideoProgress(context.sessionId, null)
+        }
         return when (outcome) {
             is VideoRenderOutcome.Success -> {
                 val saved = store.upsert(outcome.artifact)
@@ -642,6 +665,7 @@ internal object VideoStudioChatTools {
         emergencyStopBus: EmergencyStopBus,
         elderCareProvider: () -> Boolean,
         onVideoDelivered: (sessionId: String?, payload: VideoDeliveryCardPayload) -> Unit,
+        onVideoProgress: (sessionId: String?, progress: VideoRenderProgress?) -> Unit = { _, _ -> },
     ): ChatToolExecutionResult {
         if (emergencyStopBus.isKilled()) {
             return error("blocked_estop", VideoStoryboardPolicy.ERR_ESTOP, "当前处于急停状态，已禁止修改视频。")
@@ -693,12 +717,31 @@ internal object VideoStudioChatTools {
                 return error(status, v.errorCode, v.message)
             }
         }
-        val outcome = renderer.render(
-            request = validated,
-            sessionId = context.sessionId,
-            outputDir = outputDir,
-            isCancelled = { emergencyStopBus.isKilled() || !context.isCurrent() },
+        onVideoProgress(
+            context.sessionId,
+            VideoRenderProgress(
+                videoId = validated.videoId,
+                title = validated.title,
+                aspectRatio = validated.aspectRatio,
+                stage = VideoRenderStage.ASSETS,
+                progress = 0.04f,
+                currentSlide = 1,
+                totalSlides = validated.slides.size,
+                detail = "已创建渲染任务，准备素材…",
+                startedAtMs = System.currentTimeMillis(),
+            ),
         )
+        val outcome = try {
+            renderer.render(
+                request = validated,
+                sessionId = context.sessionId,
+                outputDir = outputDir,
+                isCancelled = { emergencyStopBus.isKilled() || !context.isCurrent() },
+                onProgress = { progress -> onVideoProgress(context.sessionId, progress) },
+            )
+        } finally {
+            onVideoProgress(context.sessionId, null)
+        }
         return when (outcome) {
             is VideoRenderOutcome.Success -> {
                 val saved = store.upsert(outcome.artifact)

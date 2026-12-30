@@ -1,5 +1,7 @@
 package org.mobileagent.v2.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.app.AlertDialog
 import android.os.Handler
@@ -164,19 +166,84 @@ internal class ChatSessionUiController(
 
     fun showManageSessionDialog(session: ChatSession) {
         dialogHost.panelDialog()
-            .setTitle(session.title)
-            .setThemedItems(listOf("重命名", "更改 Topic 分类", if (session.pinned) "取消置顶" else "置顶", "删除会话")) { which ->
+            .setTitle("${session.title}\nID: ${session.sessionId.take(12)}…")
+            .setThemedItems(
+                listOf(
+                    "复制对话 ID",
+                    "新对话继承此对话",
+                    "重命名",
+                    "更改 Topic 分类",
+                    if (session.pinned) "取消置顶" else "置顶",
+                    "删除会话",
+                ),
+            ) { which ->
                 when (which) {
-                    0 -> showRenameSessionDialog(session)
-                    1 -> showSessionTopicDialog(session)
-                    2 -> runtime.runChatIo {
+                    0 -> {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("Abel Conversation ID", session.sessionId))
+                        host.showToast("已复制对话 ID：${session.sessionId.take(8)}…")
+                    }
+                    1 -> inheritSessionAsync(session.sessionId)
+                    2 -> showRenameSessionDialog(session)
+                    3 -> showSessionTopicDialog(session)
+                    4 -> runtime.runChatIo {
                         runtime.chatHistory.setPinned(session.sessionId, !session.pinned)
                         mainHandler.post { if (host.isUiAlive()) refreshDrawerSessionsAsync() }
                     }
-                    3 -> showDeleteSessionDialog(session)
+                    5 -> showDeleteSessionDialog(session)
                 }
             }
             .let { dialogHost.showThemed(it) }
+    }
+
+    fun promptInheritSessionById() {
+        val clipText = (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+            ?.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+        val prefill = if (Regex("^(?:conversation://)?[0-9a-fA-F-]{6,}$").matches(clipText)) clipText else ""
+        val input = EditText(context).apply {
+            setSingleLine()
+            minHeight = context.dp(48)
+            hint = "粘贴对话 ID（或前 6 位以上）"
+            if (prefill.isNotEmpty()) {
+                setText(prefill)
+                setSelection(prefill.length)
+            }
+        }
+        dialogHost.panelDialog()
+            .setTitle("按 ID 继承旧对话")
+            .setMessage("新建对话并自动带入旧对话的标题、来源 ID 与近期上下文摘要（原对话保留不动）。")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("新建并继承") { _, _ ->
+                val raw = input.text?.toString()?.trim().orEmpty()
+                if (raw.length < 6) {
+                    host.showToast("请输入至少 6 位对话 ID")
+                } else {
+                    inheritSessionAsync(raw)
+                }
+            }
+            .let { dialogHost.showThemed(it) }
+    }
+
+    private fun inheritSessionAsync(sourceIdOrPrefix: String) {
+        runtime.runChatIo {
+            val pair = runCatching { runtime.chatHistory.createInheritedSession(sourceIdOrPrefix) }.getOrNull()
+            mainHandler.post {
+                if (!host.isUiAlive()) return@post
+                if (pair == null) {
+                    host.showToast("未找到对应对话 ID")
+                    return@post
+                }
+                val (created, source) = pair
+                runtime.selectChatSession(created.sessionId)
+                if (host.isDrawerOpen()) host.closeDrawer()
+                host.onSessionChanged(created.sessionId)
+                host.setTopicTitle(created.title)
+                host.showChatPage()
+                host.showToast("已继承「${source.title.take(12)}」")
+                reloadChatTimelineAsync()
+            }
+        }
     }
 
     fun adoptSoulCardAsync(message: ChatMessage) {

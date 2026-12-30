@@ -1403,6 +1403,11 @@ internal class TaskRuntime private constructor(context: Context) {
     fun signer(): AndroidBiometricTokenSigner = securityTooling.signer()
     fun rotateSigner(): AndroidBiometricTokenSigner = securityTooling.rotateSigner()
     fun budgetGuard(settings: EncryptedConfigStore.CloudSettings) = securityTooling.budgetGuard(settings)
+    fun currentVideoProgress(sessionId: String?) = runtimeCore.currentVideoProgress(sessionId)
+    fun addVideoProgressListener(listener: (String, org.mobileagent.v2.app.video.VideoRenderProgress?) -> Unit) =
+        runtimeCore.addVideoProgressListener(listener)
+    fun removeVideoProgressListener(listener: (String, org.mobileagent.v2.app.video.VideoRenderProgress?) -> Unit) =
+        runtimeCore.removeVideoProgressListener(listener)
 
     companion object {
         private var instance: TaskRuntime? = null

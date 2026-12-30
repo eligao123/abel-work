@@ -22,8 +22,8 @@ class TaskTokenBudgetTierTest {
         }
         assertEquals(TaskTokenBudgetTier.EXTENDED_300K, TaskTokenBudgetTier.fromPersisted(null, "invalid"))
         assertEquals(TaskTokenBudgetTier.UNLIMITED, TaskTokenBudgetTier.fromPersisted("UNLIMITED", "100000"))
-        assertEquals(listOf("100k", "300k", "不限"), TaskTokenBudgetTier.entries.map { it.label })
-        assertEquals(listOf(100_000, 300_000, 2_000_000), TaskTokenBudgetTier.entries.map { it.tokenLimit })
+        assertEquals(listOf("500k", "2M", "不限"), TaskTokenBudgetTier.entries.map { it.label })
+        assertEquals(listOf(500_000, 2_000_000, 20_000_000), TaskTokenBudgetTier.entries.map { it.tokenLimit })
     }
 
     @Test
@@ -48,9 +48,9 @@ class TaskTokenBudgetTierTest {
     @Test
     fun defaultDailyAndStepBudgetsStillApplyToTasks() {
         val settings = EncryptedConfigStore.CloudSettings()
-        assertEquals(300_000, settings.perTaskTokenBudget)
-        assertEquals(64L, settings.taskStepLimit)
-        assertEquals(512L, settings.dailyStepLimit)
+        assertEquals(2_000_000, settings.perTaskTokenBudget)
+        assertEquals(128L, settings.taskStepLimit)
+        assertEquals(1_024L, settings.dailyStepLimit)
         assertTrue(settings.dailyTokenLimit >= TaskTokenBudgetTier.UNLIMITED.tokenLimit)
         val deny = listOf(settings.copy(taskStepLimit = 0), settings.copy(dailyStepLimit = 0), settings.copy(dailyTokenLimit = 0))
         deny.forEach { configured ->
@@ -70,11 +70,11 @@ class TaskTokenBudgetTierTest {
         }
         val unlimited = TaskTokenBudgetTier.UNLIMITED
         assertEquals(
-            "已触发防死循环高水位保护（200 万 Token），任务已安全停止。",
-            unlimited.stopMessageFor("BUDGET_EXHAUSTED", 2_000_000),
+            "已触发防死循环高水位保护（2000 万 Token），任务已安全停止。",
+            unlimited.stopMessageFor("BUDGET_EXHAUSTED", 20_000_000),
         )
         assertNull(unlimited.stopMessageFor("BUDGET_EXHAUSTED", 100_000))
-        assertNull(unlimited.stopMessageFor("LLM_TIMEOUT", 2_000_000))
+        assertNull(unlimited.stopMessageFor("LLM_TIMEOUT", 20_000_000))
     }
 
     private val clock = object : Clock { override fun monotonicNanos() = 100L }

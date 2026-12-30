@@ -318,7 +318,7 @@ class WorkstationAgentOrchestratorTest {
 
         // 2. Max rounds hard cap
         val loopLlm = ScriptedLlmClient(
-            (1..30).map { i -> toolReply("list_tree", mapOf("path" to ".", "max_depth" to "${(i % 3) + 1}")) },
+            (1..50).map { i -> toolReply("list_tree", mapOf("path" to ".", "max_depth" to "${(i % 3) + 1}")) },
         )
         val maxRoundOrch = WorkstationAgentOrchestrator(
             workspaceRoot = workspace,
@@ -544,6 +544,60 @@ class WorkstationAgentOrchestratorTest {
         val card = orchestrator.chatItems().filterIsInstance<WorkstationChatItem.L2ApprovalCard>().single()
         assertEquals(longCommand, card.pending.targetDisplay)
         assertEquals(0, gateway.spawnCalls)
+    }
+
+    @Test
+    fun `confirm and rollback final review accept legacy redacted runId and preserve real runId`(@TempDir tempDir: Path) {
+        val workspace = tempDir.resolve("ws").toFile().apply { mkdirs() }
+        val filesDir = tempDir.resolve("files").toFile().apply { mkdirs() }
+        File(workspace, "a.txt").writeText("before-a", StandardCharsets.UTF_8)
+        File(workspace, "b.txt").writeText("before-b", StandardCharsets.UTF_8)
+
+        val confirmLlm = ScriptedLlmClient(
+            listOf(
+                toolReply("apply_patch", mapOf("path" to "a.txt", "old_text" to "before-a", "new_text" to "after-a")),
+                finalReply("updated a.txt", "ok"),
+            ),
+        )
+        val confirmOrch = WorkstationAgentOrchestrator(
+            workspaceRoot = workspace,
+            policyGate = WorkstationPolicyGate(workspace),
+            snapshotManager = WorkstationSnapshotManager(filesDir),
+            llmClientProvider = { confirmLlm },
+            gatewayProvider = { ScriptedTerminalGateway() },
+            shellEnvProvider = { "/bin/sh" to emptyMap() },
+            ioExecutor = inlineExecutor,
+            emergencyStopBus = EmergencyStopBus { 42L },
+        )
+        confirmOrch.startTask("修改 a.txt")
+        val confirmReview = confirmOrch.state() as AgentRunState.PendingFinalReview
+        confirmOrch.confirmFinalReview("run_f8f[REDACTED_PHONE]f")
+        val confirmed = confirmOrch.state() as AgentRunState.Completed
+        assertEquals(confirmReview.runId, confirmed.runId)
+        assertEquals("after-a", File(workspace, "a.txt").readText(StandardCharsets.UTF_8))
+
+        val rollbackLlm = ScriptedLlmClient(
+            listOf(
+                toolReply("apply_patch", mapOf("path" to "b.txt", "old_text" to "before-b", "new_text" to "after-b")),
+                finalReply("updated b.txt", "ok"),
+            ),
+        )
+        val rollbackOrch = WorkstationAgentOrchestrator(
+            workspaceRoot = workspace,
+            policyGate = WorkstationPolicyGate(workspace),
+            snapshotManager = WorkstationSnapshotManager(filesDir),
+            llmClientProvider = { rollbackLlm },
+            gatewayProvider = { ScriptedTerminalGateway() },
+            shellEnvProvider = { "/bin/sh" to emptyMap() },
+            ioExecutor = inlineExecutor,
+            emergencyStopBus = EmergencyStopBus { 43L },
+        )
+        rollbackOrch.startTask("修改 b.txt")
+        val rollbackReview = rollbackOrch.state() as AgentRunState.PendingFinalReview
+        rollbackOrch.rollbackFinalReview("run_f8f[REDACTED_PHONE]f")
+        val rolledBack = rollbackOrch.state() as AgentRunState.Completed
+        assertEquals(rollbackReview.runId, rolledBack.runId)
+        assertEquals("before-b", File(workspace, "b.txt").readText(StandardCharsets.UTF_8))
     }
 
     private fun toolReply(

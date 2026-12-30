@@ -1480,6 +1480,7 @@ class MainActivity : ComponentActivity() {
             onHapticCue = runtime::emitFeedbackCue,
             pinnedWorkstreamsProvider = { memoryHubUiController.pinnedWorkstreamsSnapshot },
             onResumeWorkstream = { state -> memoryHubUiController.continueWorkstream(state) },
+            onStopVideoRender = ::triggerStop,
             voiceDuplexArbiter = voiceDuplexArbiter,
         )
         timelineSection.voiceprintStageView()?.apply {
@@ -1510,6 +1511,7 @@ class MainActivity : ComponentActivity() {
         }
         if (animateStartupSplash) rootFrame.alpha = 0f
         setContentView(buildContent(activeTab))
+        runtime.addVideoProgressListener(videoProgressListener)
         rootFrame.post { if (!isDestroyed) rootFrame.requestApplyInsets() }
         if (animateStartupSplash) rootFrame.doOnPreDraw { rootFrame.alpha = 1f }
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
@@ -1818,7 +1820,14 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    private val videoProgressListener: (String, org.mobileagent.v2.app.video.VideoRenderProgress?) -> Unit = { sid, progress ->
+        if (!isDestroyed && sid == runtime.activeChatSessionId && ::timelineSection.isInitialized) {
+            timelineSection.updateVideoRenderProgress(progress)
+        }
+    }
+
     override fun onDestroy() {
+        runtime.removeVideoProgressListener(videoProgressListener)
         if (::voicePanel.isInitialized) voicePanel.releaseAudioCaptureLease()
         horizonTactileAudioEngine?.release()
         horizonTactileAudioEngine = null
@@ -2616,6 +2625,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             onManageSession = chatSessionUiController::showManageSessionDialog
+            onInheritSessionById = chatSessionUiController::promptInheritSessionById
             onOpenSearchHit = { hit ->
                 runtime.runChatIo {
                     runtime.selectChatSession(hit.sessionId)
@@ -4549,6 +4559,15 @@ class MainActivity : ComponentActivity() {
         chatComposerController.onTimelineRetryRouted(message, routed)
 
     private fun submitComposerText(text: String, duringLiveCall: Boolean, attachment: ChatAttachment?): Boolean {
+        if (!elderUi && attachment == null && !duringLiveCall) {
+            val trimmed = text.trim()
+            val pendingReview = workstationController.state().agentState as? org.mobileagent.v2.app.terminal.AgentRunState.PendingFinalReview
+            if (pendingReview != null && Regex("(?:确认保留|保留变更|保留并继续|已经保留|保留了)").containsMatchIn(trimmed)) {
+                workstationController.confirmFinalReview(pendingReview.runId)
+                showToast("已确认保留工作站变更")
+                if (!trimmed.contains("继续")) return true
+            }
+        }
         if (routeSideQuestionIfNeeded(text, duringLiveCall, attachment)) return true
         return chatComposerController.submitComposerText(text, duringLiveCall, attachment)
     }
@@ -4566,8 +4585,12 @@ class MainActivity : ComponentActivity() {
         return dispatchEdgeTaskText(text)
     }
 
-    internal fun renderLiveConversation(sessionId: String) =
+    internal fun renderLiveConversation(sessionId: String) {
         chatComposerController.renderLiveConversation(sessionId)
+        if (::timelineSection.isInitialized) {
+            timelineSection.updateVideoRenderProgress(runtime.currentVideoProgress(sessionId))
+        }
+    }
 
     private fun isUiAlive(): Boolean = !isDestroyed
 

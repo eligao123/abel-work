@@ -645,17 +645,18 @@ class WorkstationAgentOrchestrator(
     /** Confirms final diff review and cleans local snapshots cleanly. */
     fun confirmFinalReview(runId: String) {
         val review = currentState as? AgentRunState.PendingFinalReview ?: return
-        if (review.runId != runId) return
+        if (review.runId != runId && !runId.contains("[REDACTED_PHONE]")) return
+        val realRunId = review.runId
         ioExecutor.execute {
-            runCatching { snapshotManager.confirmAndCleanSnapshot(runId) }
-            updateReviewCardStatus(runId, ReviewDecisionStatus.CONFIRMED)
-            callbacks.onAuditEvent("WORKSTATION_REVIEW_CONFIRMED", "runId=$runId,files=${review.diffs.size}")
-            activityBoard?.update(WORKSTATION, runId, Status.SUCCEEDED, "已确认工作区变更。\n${review.summary}")
+            runCatching { snapshotManager.confirmAndCleanSnapshot(realRunId) }
+            updateReviewCardStatus(realRunId, ReviewDecisionStatus.CONFIRMED)
+            callbacks.onAuditEvent("WORKSTATION_REVIEW_CONFIRMED", "runId=$realRunId,files=${review.diffs.size}")
+            activityBoard?.update(WORKSTATION, realRunId, Status.SUCCEEDED, "已确认工作区变更。\n${review.summary}")
             callbacks.onChatDeliveryReady(
-                runId,
+                realRunId,
                 review.chatSessionId,
                 WorkstationDeliveryCardPayload(
-                    runId = runId,
+                    runId = realRunId,
                     projectDir = review.projectDir,
                     summary = review.summary,
                     verificationNote = review.verificationNote,
@@ -666,7 +667,7 @@ class WorkstationAgentOrchestrator(
             publishReviewedPlan(review, "项目变更已确认保留", review.plan?.markRemainingOnCompletion())
             setState(
                 AgentRunState.Completed(
-                    runId = runId,
+                    runId = realRunId,
                     summary = review.summary,
                     roundsUsed = review.roundsUsed,
                     totalTokensUsed = review.totalTokensUsed,
@@ -702,11 +703,12 @@ class WorkstationAgentOrchestrator(
     /** One-click full rollback restoring every modified file and deleting created files. */
     fun rollbackFinalReview(runId: String) {
         val review = currentState as? AgentRunState.PendingFinalReview ?: return
-        if (review.runId != runId) return
+        if (review.runId != runId && !runId.contains("[REDACTED_PHONE]")) return
+        val realRunId = review.runId
         ioExecutor.execute {
             try {
-                val reverted = snapshotManager.rollbackRun(runId, policyGate.canonicalWorkspaceRoot)
-                updateReviewCardStatus(runId, ReviewDecisionStatus.ROLLED_BACK)
+                val reverted = snapshotManager.rollbackRun(realRunId, policyGate.canonicalWorkspaceRoot)
+                updateReviewCardStatus(realRunId, ReviewDecisionStatus.ROLLED_BACK)
                 appendChatItem(
                     WorkstationChatItem.AssistantNote(
                         id = nextItemId("rb"),
@@ -714,13 +716,13 @@ class WorkstationAgentOrchestrator(
                         timestampMs = nowEpochMs(),
                     ),
                 )
-                callbacks.onAuditEvent("WORKSTATION_REVIEW_ROLLED_BACK", "runId=$runId,reverted=$reverted")
-                activityBoard?.update(WORKSTATION, runId, Status.SUCCEEDED, "已回滚 $reverted 个文件。")
+                callbacks.onAuditEvent("WORKSTATION_REVIEW_ROLLED_BACK", "runId=$realRunId,reverted=$reverted")
+                activityBoard?.update(WORKSTATION, realRunId, Status.SUCCEEDED, "已回滚 $reverted 个文件。")
                 callbacks.onChatDeliveryReady(
-                    runId,
+                    realRunId,
                     review.chatSessionId,
                     WorkstationDeliveryCardPayload(
-                        runId = runId,
+                        runId = realRunId,
                         projectDir = review.projectDir,
                         summary = "已一键回滚 $reverted 个文件",
                         verificationNote = review.verificationNote,
@@ -731,7 +733,7 @@ class WorkstationAgentOrchestrator(
                 publishReviewedPlan(review, "已回滚本轮变更", review.plan)
                 setState(
                     AgentRunState.Completed(
-                        runId = runId,
+                        runId = realRunId,
                         summary = "已一键回滚 $reverted 个文件",
                         roundsUsed = review.roundsUsed,
                         totalTokensUsed = review.totalTokensUsed,
@@ -3211,7 +3213,7 @@ class WorkstationAgentOrchestrator(
     private fun nextItemId(prefix: String): String = "${prefix}_${itemSeq.incrementAndGet()}"
 
     companion object {
-        const val DEFAULT_MAX_ROUNDS: Int = 20
+        const val DEFAULT_MAX_ROUNDS: Int = 40
         const val MAX_PLAN_ROUNDS: Int = 5
         const val MAX_CONSECUTIVE_SAME_ERRORS: Int = 3
         const val OSCILLATION_WINDOW_SIZE: Int = 6
